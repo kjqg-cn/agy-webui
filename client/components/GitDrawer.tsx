@@ -2,23 +2,40 @@ import React, { useEffect, useRef, useState } from 'react';
 import { GitBranch, Loader2, RefreshCw, X } from 'lucide-react';
 import type { GitStatusSummary } from '@shared/protocol';
 import { api } from '../lib/api';
+import { isCaseInsensitiveWorkspace, resolveMatchingGitFilePath } from '../lib/fileLinks';
+
+export interface GitDrawerTargetFile {
+  path: string | null;
+  seq: number;
+}
 
 interface GitDrawerProps {
   open: boolean;
   cwd: string;
   gitStatus: GitStatusSummary | null;
+  targetFile?: GitDrawerTargetFile | null;
   onRefreshStatus: () => void;
   onClose: () => void;
 }
 
-export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: GitDrawerProps) {
-  const [selectedFile, setSelectedFile] = useState<string | undefined>(undefined);
+function normalizeGitRelPath(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+export function GitDrawer({ open, cwd, gitStatus, targetFile, onRefreshStatus, onClose }: GitDrawerProps) {
+  const caseInsensitiveWs = isCaseInsensitiveWorkspace(cwd);
+  const [selectedFile, setSelectedFile] = useState<string | undefined>(() =>
+    targetFile?.path ? resolveMatchingGitFilePath(targetFile.path, gitStatus?.files, cwd) || undefined : undefined
+  );
+  const [appliedTargetSeq, setAppliedTargetSeq] = useState<number>(() => targetFile?.seq ?? 0);
   const [diffData, setDiffData] = useState<{ diff: string; stagedDiff: string }>({ diff: '', stagedDiff: '' });
   const [diffError, setDiffError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [entered, setEntered] = useState(false);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const fileBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevCwdRef = useRef(cwd);
 
   useEffect(() => {
     if (!open) {
@@ -42,13 +59,45 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
     if (el) el.inert = !open;
   }, [open]);
 
-  // Reset selected file filter whenever workspace changes
+  // Reset selected file filter only when workspace actually changes (preserve initial targetFile on first mount)
   useEffect(() => {
-    setSelectedFile(undefined);
+    if (prevCwdRef.current !== cwd) {
+      prevCwdRef.current = cwd;
+      setSelectedFile(undefined);
+    }
   }, [cwd]);
+
+  // Apply external targetFile focus requests (e.g. from TurnChangesBar "查看 Diff" or TopBar "全部改动")
+  useEffect(() => {
+    if (!open || !targetFile || targetFile.seq === appliedTargetSeq) return;
+    setAppliedTargetSeq(targetFile.seq);
+    setSelectedFile(
+      targetFile.path ? resolveMatchingGitFilePath(targetFile.path, gitStatus?.files, cwd) || undefined : undefined
+    );
+    setRefreshTick((t) => t + 1);
+  }, [open, targetFile, appliedTargetSeq, gitStatus?.files, cwd]);
+
+  // Align selectedFile casing when fresh gitStatus arrives after drawer opens (Windows only)
+  useEffect(() => {
+    if (!open || !selectedFile || !gitStatus?.files?.length) return;
+    const matched = resolveMatchingGitFilePath(selectedFile, gitStatus.files, cwd);
+    if (matched && matched !== selectedFile) {
+      setSelectedFile(matched);
+    }
+  }, [open, selectedFile, gitStatus?.files, cwd]);
+
+  // Scroll the focused file chip into view when opened or selection changes
+  useEffect(() => {
+    if (!open || !selectedFile) return;
+    const btn = fileBtnRefs.current.get(selectedFile);
+    if (btn && typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [open, selectedFile, gitStatus?.files]);
 
   useEffect(() => {
     if (!open || !cwd) return;
+    if (targetFile && targetFile.seq !== appliedTargetSeq) return;
     let cancelled = false;
     setLoading(true);
     setDiffError(null);
@@ -72,7 +121,7 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
     return () => {
       cancelled = true;
     };
-  }, [open, cwd, selectedFile, refreshTick]);
+  }, [open, cwd, selectedFile, refreshTick, targetFile, appliedTargetSeq]);
 
   useEffect(() => {
     if (!open) return;
@@ -160,6 +209,10 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
             {(gitStatus?.files || []).map((f) => (
               <button
                 key={f.path}
+                ref={(el) => {
+                  if (el) fileBtnRefs.current.set(f.path, el);
+                  else fileBtnRefs.current.delete(f.path);
+                }}
                 type="button"
                 onClick={() => setSelectedFile(f.path)}
                 className={`flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-[11px] transition ${
@@ -187,7 +240,41 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
               {diffError}
             </div>
           ) : !combinedDiff ? (
-            <div className="p-3 text-slate-500 dark:text-slate-400">当前无已追踪文件的文本差异（未追踪的新文件可在文件列表中查看）。</div>
+            <div className="space-y-2 p-3 font-sans text-xs text-slate-500 dark:text-slate-400">
+              {selectedFile ? (
+                <>
+                  <div>
+                    {gitStatus?.files.some((f) => {
+                      const normFile = normalizeGitRelPath(f.path);
+                      const normSelected = normalizeGitRelPath(selectedFile);
+                      const pathMatches = caseInsensitiveWs
+                        ? normFile.toLowerCase() === normSelected.toLowerCase()
+                        : normFile === normSelected;
+                      return pathMatches && f.status.includes('?');
+                    }) ? (
+                      <>
+                        文件 <code className="font-mono text-slate-700 dark:text-slate-200">{selectedFile}</code>{' '}
+                        为未追踪的新文件，暂无 Git Diff（可在回合变更列表中点击「查看文件」预览）。
+                      </>
+                    ) : (
+                      <>
+                        文件 <code className="font-mono text-slate-700 dark:text-slate-200">{selectedFile}</code>{' '}
+                        当前无未提交差异（可能已被 .gitignore 忽略、已提交、已还原或无文本变更）。
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFile(undefined)}
+                    className="inline-flex items-center rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    查看全部改动
+                  </button>
+                </>
+              ) : (
+                <div>当前无已追踪文件的文本差异（未追踪的新文件可在文件列表中查看）。</div>
+              )}
+            </div>
           ) : (
             <div className="w-max min-w-full py-3">
               {combinedDiff.split('\n').map((line, i) => {

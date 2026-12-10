@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -11,6 +11,7 @@ import {
   Clock,
   Copy,
   Download,
+  FileDiff,
   FileText,
   Image as ImageIcon,
   ListChecks,
@@ -37,6 +38,7 @@ import {
 } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
+import { extractTurnChangedFiles, type TurnChangedFile } from '../lib/turnChanges';
 import {
   formatDuration,
   formatFullLocalTime,
@@ -272,6 +274,8 @@ interface ChatAreaProps {
   onLoadOlderMessages: () => Promise<boolean> | void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
+  isGitRepo?: boolean;
+  onOpenGitDiff?: (filePath: string) => void;
 }
 
 export function ChatArea({
@@ -286,6 +290,8 @@ export function ChatArea({
   onLoadOlderMessages,
   onOpenFile,
   onPreviewImage,
+  isGitRepo = false,
+  onOpenGitDiff,
 }: ChatAreaProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -830,7 +836,9 @@ export function ChatArea({
                 message={msg}
                 cwd={session.cwd}
                 clockOffsetMs={clockOffsetMs}
+                isGitRepo={isGitRepo}
                 onOpenFile={onOpenFile}
+                onOpenGitDiff={onOpenGitDiff}
                 onPreviewImage={onPreviewImage}
               />
             ))
@@ -904,16 +912,25 @@ const MessageBubble = React.memo(function MessageBubble({
   message,
   cwd,
   clockOffsetMs,
+  isGitRepo,
   onOpenFile,
+  onOpenGitDiff,
   onPreviewImage,
 }: {
   sessionId: string;
   message: ChatMessage;
   cwd: string;
   clockOffsetMs: number;
+  isGitRepo: boolean;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onOpenGitDiff?: (filePath: string) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
 }) {
+  const changedFiles = useMemo(
+    () => (message.role === 'assistant' ? extractTurnChangedFiles(message.blocks, cwd) : []),
+    [message.role, message.blocks, cwd]
+  );
+
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
@@ -1100,6 +1117,15 @@ const MessageBubble = React.memo(function MessageBubble({
         }
         return null;
       })}
+      {changedFiles.length > 0 && (
+        <TurnChangesBar
+          files={changedFiles}
+          cwd={cwd}
+          isGitRepo={isGitRepo}
+          onOpenFile={onOpenFile}
+          onOpenGitDiff={onOpenGitDiff}
+        />
+      )}
       {turnSummaryLabel && (
         <div className="flex items-center px-1 pt-0.5">
           <TimingPopover
@@ -1473,6 +1499,173 @@ const ToolCard = React.memo(function ToolCard({
               </pre>
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const CHANGE_KIND_META: Record<
+  TurnChangedFile['changeKind'],
+  { label: string; badgeClass: string }
+> = {
+  created: {
+    label: '新增',
+    badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  },
+  modified: {
+    label: '修改',
+    badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+  },
+  deleted: {
+    label: '删除',
+    badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+  },
+};
+
+const TurnChangesBar = React.memo(function TurnChangesBar({
+  files,
+  cwd,
+  isGitRepo,
+  onOpenFile,
+  onOpenGitDiff,
+}: {
+  files: TurnChangedFile[];
+  cwd: string;
+  isGitRepo: boolean;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onOpenGitDiff?: (filePath: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  let createdCount = 0;
+  let modifiedCount = 0;
+  let deletedCount = 0;
+  for (const f of files) {
+    if (f.changeKind === 'created') createdCount += 1;
+    else if (f.changeKind === 'deleted') deletedCount += 1;
+    else modifiedCount += 1;
+  }
+  const hasNonModify = createdCount > 0 || deletedCount > 0;
+  const summaryTitle = hasNonModify
+    ? `本轮变更了 ${files.length} 个文件`
+    : `本轮修改了 ${files.length} 个文件`;
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/60">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-slate-100/80 dark:hover:bg-slate-800/60"
+      >
+        <FileDiff className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+        <span className="min-w-0 truncate font-medium text-slate-700 dark:text-slate-200">
+          {summaryTitle}
+        </span>
+        {hasNonModify && (
+          <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] font-medium">
+            {createdCount > 0 && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+                +{createdCount}
+              </span>
+            )}
+            {modifiedCount > 0 && (
+              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
+                ~{modifiedCount}
+              </span>
+            )}
+            {deletedCount > 0 && (
+              <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">
+                -{deletedCount}
+              </span>
+            )}
+          </span>
+        )}
+        <span className="ml-auto flex shrink-0 items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500">
+          <span className="hidden sm:inline">{expanded ? '收起' : '展开'}</span>
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" />
+          )}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="divide-y divide-slate-200/70 border-t border-slate-200/80 bg-white/75 dark:divide-slate-800/70 dark:border-slate-800 dark:bg-slate-950/35">
+          {files.map((item) => {
+            const meta = CHANGE_KIND_META[item.changeKind];
+            const canPreview = item.changeKind !== 'deleted';
+            const canDiff = isGitRepo && item.inWorkspace && Boolean(onOpenGitDiff);
+            return (
+              <div
+                key={item.path}
+                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2 text-xs sm:flex-nowrap"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
+                  >
+                    {meta.label}
+                  </span>
+                  <span
+                    className={`min-w-0 truncate font-mono text-[11px] text-slate-700 dark:text-slate-200 ${
+                      item.changeKind === 'deleted' ? 'line-through opacity-75' : ''
+                    }`}
+                    title={item.path}
+                  >
+                    {item.displayPath}
+                  </span>
+                  {!item.inWorkspace && (
+                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                      工作区外
+                    </span>
+                  )}
+                  {item.editCount > 1 && (
+                    <span
+                      className="shrink-0 rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                      title={`本轮共变更 ${item.editCount} 次`}
+                    >
+                      ×{item.editCount}
+                    </span>
+                  )}
+                </div>
+
+                {(canPreview || canDiff) && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {canPreview && (
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          onOpenFile(
+                            {
+                              path: item.path,
+                              cwd,
+                              ...(item.startLine ? { startLine: item.startLine, endLine: item.startLine } : {}),
+                            },
+                            e.currentTarget
+                          )
+                        }
+                        className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 active:scale-95 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                      >
+                        查看文件
+                      </button>
+                    )}
+                    {canDiff && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenGitDiff?.(item.displayPath)}
+                        className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/20 active:scale-95 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                      >
+                        查看 Diff
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

@@ -17,7 +17,42 @@ import {
   type UsageSummary,
 } from '@shared/protocol';
 import { ApiError, ReconnectingWsClient, api } from '../lib/api';
-import { playNotificationChime, showBrowserNotification } from '../lib/format';
+import {
+  DESKTOP_NOTIFICATION_STORAGE_KEY,
+  parseDesktopNotificationEnabled,
+  playNotificationChime,
+  readStoredDesktopNotificationEnabled,
+  readStoredNotificationVolume,
+  showBrowserNotification,
+  writeStoredDesktopNotificationEnabled,
+  writeStoredNotificationVolume,
+  type NotificationVolume,
+} from '../lib/format';
+import {
+  applySessionListRefresh,
+  applySessionRead,
+  applySessionRunState,
+  applySessionRunSync,
+  clearSessionUnread,
+  createInitialSessionActivity,
+  markSessionLocallyRunning,
+  parseStoredUnreadSessions,
+  removeStoredSessionUnread,
+  syncUnreadFromStorage,
+  UNREAD_SESSIONS_STORAGE_KEY,
+  writeStoredUnreadSessions,
+  type SessionActivityState,
+  type UnreadFinishStatus,
+} from '../lib/sessionActivity';
+
+export interface BackgroundSessionNotice {
+  id: string;
+  sessionId: string;
+  title: string;
+  workspaceName?: string;
+  cwd?: string;
+  status: UnreadFinishStatus;
+}
 
 function getAdaptiveMessageLimit(): 'auto' | 'auto-desktop' {
   return typeof window !== 'undefined' && window.innerWidth >= 768 ? 'auto-desktop' : 'auto';
@@ -344,6 +379,9 @@ export function useAgyWebUI() {
   const [showAllWorkspacesSessions, setShowAllWorkspacesSessions] = useState(false);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionActivity, setSessionActivity] = useState<SessionActivityState>(() =>
+    createInitialSessionActivity()
+  );
   const [activeSession, setActiveSession] = useState<SessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -355,16 +393,19 @@ export function useAgyWebUI() {
   const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
+  const [backgroundNotice, setBackgroundNotice] = useState<BackgroundSessionNotice | null>(null);
   const [infoModalTab, setInfoModalTab] = useState<InfoModalTab>(null);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('agy_webui_sound') !== '0';
-    } catch {
-      return true;
-    }
-  });
+  const [soundVolume, setSoundVolume] = useState<NotificationVolume>(() => readStoredNotificationVolume());
+  const [desktopNotificationsEnabled, setDesktopNotificationsEnabled] = useState<boolean>(() =>
+    readStoredDesktopNotificationEnabled()
+  );
 
   const wsRef = useRef<ReconnectingWsClient | null>(null);
+  const sessionsRef = useRef<SessionSummary[]>(sessions);
+  const sessionActivityRef = useRef<SessionActivityState>(sessionActivity);
+  const backgroundNoticeTimerRef = useRef<number | null>(null);
+  const lastMarkReadSentRef = useRef<{ sessionId: string; atMs: number } | null>(null);
+  const openSessionRef = useRef<((sessionId: string, cwd?: string) => Promise<void>) | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const activeSessionMetaRef = useRef<{ title: string; cwd: string }>({ title: '', cwd: '' });
   const activeSessionConfigRef = useRef<AcpConfigOption[]>([]);
@@ -373,12 +414,16 @@ export function useAgyWebUI() {
   const openRequestIdRef = useRef(0);
   const draftWorkspaceEpochRef = useRef(0);
   const sessionsReqIdRef = useRef(0);
+  const runStateEpochRef = useRef(0);
+  const runStateSyncEpochRef = useRef(0);
+  const runStateSessionEpochRef = useRef<Map<string, number>>(new Map());
   const gitStatusReqIdRef = useRef(0);
   const loadingOlderRef = useRef(false);
   const olderMessagesReqIdRef = useRef(0);
   const clockOffsetMsRef = useRef(0);
   const hasClockCalibrationRef = useRef(false);
-  const soundEnabledRef = useRef(soundEnabled);
+  const soundVolumeRef = useRef<NotificationVolume>(soundVolume);
+  const desktopNotificationsEnabledRef = useRef<boolean>(desktopNotificationsEnabled);
   const prevRunningRef = useRef(false);
   const versionTrackerRef = useRef<SessionStateVersionTracker>(new SessionStateVersionTracker());
   const wsBootEpochRef = useRef(0);
@@ -412,6 +457,75 @@ export function useAgyWebUI() {
     }
   }, []);
 
+  const recordSessionRunEpoch = useCallback((sessionId?: string) => {
+    const seq = ++runStateEpochRef.current;
+    if (sessionId) {
+      const map = runStateSessionEpochRef.current;
+      map.delete(sessionId);
+      map.set(sessionId, seq);
+      if (map.size > 500) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+    } else {
+      runStateSyncEpochRef.current = seq;
+    }
+  }, []);
+
+  const updateSessionActivity = useCallback(
+    (updater: (prev: SessionActivityState) => SessionActivityState): SessionActivityState => {
+      const next = updater(sessionActivityRef.current);
+      if (next === sessionActivityRef.current) return next;
+      sessionActivityRef.current = next;
+      setSessionActivity(next);
+      return next;
+    },
+    []
+  );
+
+  const dismissBackgroundNotice = useCallback(() => {
+    if (backgroundNoticeTimerRef.current !== null) {
+      window.clearTimeout(backgroundNoticeTimerRef.current);
+      backgroundNoticeTimerRef.current = null;
+    }
+    setBackgroundNotice(null);
+  }, []);
+
+  const showBackgroundNotice = useCallback((notice: Omit<BackgroundSessionNotice, 'id'>) => {
+    if (backgroundNoticeTimerRef.current !== null) {
+      window.clearTimeout(backgroundNoticeTimerRef.current);
+    }
+    const id = `${notice.sessionId}:${Date.now()}`;
+    setBackgroundNotice({ ...notice, id });
+    backgroundNoticeTimerRef.current = window.setTimeout(() => {
+      backgroundNoticeTimerRef.current = null;
+      setBackgroundNotice((curr) => (curr?.id === id ? null : curr));
+    }, 7000);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (backgroundNoticeTimerRef.current !== null) {
+        window.clearTimeout(backgroundNoticeTimerRef.current);
+        backgroundNoticeTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  const notifySessionRead = useCallback((sessionId: string | null | undefined, force = false) => {
+    if (!sessionId) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const now = Date.now();
+    const last = lastMarkReadSentRef.current;
+    if (!force && last && last.sessionId === sessionId && now - last.atMs < 400) {
+      return;
+    }
+    if (wsRef.current?.send({ type: 'mark_read', sessionId })) {
+      lastMarkReadSentRef.current = { sessionId, atMs: now };
+    }
+  }, []);
+
   const setActiveSessionSync = useCallback(
     (snap: SessionSnapshot | null) => {
       invalidateOlderMessagesLoad();
@@ -421,9 +535,15 @@ export function useAgyWebUI() {
       activeSessionIdRef.current = snap?.sessionId || null;
       activeSessionMetaRef.current = snap ? { title: snap.title, cwd: snap.cwd } : { title: '', cwd: '' };
       activeSessionConfigRef.current = snap?.configOptions || [];
+      if (snap?.sessionId) {
+        updateSessionActivity((prev) => clearSessionUnread(prev, snap.sessionId));
+        removeStoredSessionUnread(snap.sessionId);
+        notifySessionRead(snap.sessionId);
+        setBackgroundNotice((curr) => (curr?.sessionId === snap.sessionId ? null : curr));
+      }
       setActiveSession(snap);
     },
-    [invalidateOlderMessagesLoad, updateClockOffset]
+    [invalidateOlderMessagesLoad, notifySessionRead, updateClockOffset, updateSessionActivity]
   );
 
   const syncPendingFromSnapshot = useCallback((snap: SessionSnapshot) => {
@@ -438,13 +558,22 @@ export function useAgyWebUI() {
   }, []);
 
   useEffect(() => {
-    soundEnabledRef.current = soundEnabled;
-    try {
-      localStorage.setItem('agy_webui_sound', soundEnabled ? '1' : '0');
-    } catch {
-      // ignore
-    }
-  }, [soundEnabled]);
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    writeStoredUnreadSessions(sessionActivity.unreadBySession, undefined, sessionActivity.unreadAtBySession);
+  }, [sessionActivity.unreadBySession, sessionActivity.unreadAtBySession]);
+
+  useEffect(() => {
+    soundVolumeRef.current = soundVolume;
+    writeStoredNotificationVolume(soundVolume);
+  }, [soundVolume]);
+
+  useEffect(() => {
+    desktopNotificationsEnabledRef.current = desktopNotificationsEnabled;
+    writeStoredDesktopNotificationEnabled(desktopNotificationsEnabled);
+  }, [desktopNotificationsEnabled]);
 
   useEffect(() => {
     if (usage) {
@@ -520,6 +649,7 @@ export function useAgyWebUI() {
         return;
       }
       const reqId = ++sessionsReqIdRef.current;
+      const runEpochBefore = runStateEpochRef.current;
       setSessionsLoading(true);
       try {
         const res = await api.listSessions(all ? undefined : workspace, force);
@@ -528,8 +658,28 @@ export function useAgyWebUI() {
         if (!all && selectedWorkspaceRef.current && workspace !== selectedWorkspaceRef.current) {
           return;
         }
-        setSessions(res.sessions);
+        const skipRunStateMerge = runStateSyncEpochRef.current > runEpochBefore;
+        const protectedSessionIds = new Set<string>();
+        if (!skipRunStateMerge) {
+          for (const [sid, seq] of runStateSessionEpochRef.current.entries()) {
+            if (seq > runEpochBefore) protectedSessionIds.add(sid);
+          }
+        }
         const currentId = activeSessionIdRef.current;
+        const nextActivity = updateSessionActivity((prev) =>
+          applySessionListRefresh(prev, res.sessions, {
+            isAllWorkspaces: all,
+            activeSessionId: currentId,
+            protectedSessionIds,
+            skipRunStateMerge,
+          })
+        );
+        setSessions(
+          res.sessions.map((s) => {
+            const liveRunning = Boolean(nextActivity.runningIds[s.sessionId]);
+            return s.isRunning === liveRunning ? s : { ...s, isRunning: liveRunning };
+          })
+        );
         if (currentId) {
           const matched = res.sessions.find((s) => s.sessionId === currentId);
           if (matched?.title) {
@@ -551,7 +701,7 @@ export function useAgyWebUI() {
         }
       }
     },
-    []
+    [updateSessionActivity]
   );
 
   const refreshStatus = useCallback(async () => {
@@ -817,8 +967,11 @@ export function useAgyWebUI() {
             if (turnJustFinished) {
               const turnError =
                 msg.patch.kind === 'running_state' && msg.patch.lastError ? msg.patch.lastError : null;
-              if (soundEnabledRef.current) playNotificationChime(turnError ? 'permission' : 'done');
-              if (document.hidden) {
+              if (!document.hidden) {
+                notifySessionRead(msg.sessionId, true);
+              }
+              playNotificationChime(turnError ? 'permission' : 'done', soundVolumeRef.current);
+              if (document.hidden && desktopNotificationsEnabledRef.current) {
                 showBrowserNotification(
                   turnError ? 'AGY 执行出错' : 'AGY 任务完成',
                   turnError || activeSessionMetaRef.current.title || '会话已执行完成'
@@ -836,10 +989,97 @@ export function useAgyWebUI() {
             );
           }
           if (msg.patch.kind === 'running_state') {
+            recordSessionRunEpoch(msg.sessionId);
             const running = msg.patch.isRunning;
             setSessions((prev) =>
               prev.map((s) => (s.sessionId === msg.sessionId ? { ...s, isRunning: running } : s))
             );
+          }
+          break;
+        }
+        case 'session_run_sync': {
+          recordSessionRunEpoch();
+          const synced = updateSessionActivity((prev) =>
+            applySessionRunSync(
+              prev,
+              {
+                runningSessionIds: msg.runningSessionIds,
+                recentFinishes: msg.recentFinishes,
+                recentReads: msg.recentReads,
+                bootId: msg.bootId,
+              },
+              activeSessionIdRef.current
+            )
+          );
+          setSessions((prev) =>
+            prev.map((s) => {
+              const running = Boolean(synced.runningIds[s.sessionId]);
+              return s.isRunning === running ? s : { ...s, isRunning: running };
+            })
+          );
+          break;
+        }
+        case 'session_read': {
+          recordSessionRunEpoch(msg.sessionId);
+          updateSessionActivity((prev) =>
+            applySessionRead(prev, { sessionId: msg.sessionId, readAt: msg.readAt })
+          );
+          removeStoredSessionUnread(msg.sessionId);
+          setBackgroundNotice((curr) => (curr?.sessionId === msg.sessionId ? null : curr));
+          break;
+        }
+        case 'session_run_state': {
+          recordSessionRunEpoch(msg.sessionId);
+          const activeId = activeSessionIdRef.current;
+          const prevActivity = sessionActivityRef.current;
+          const { next, newlyUnreadStatus } = applySessionRunState(
+            prevActivity,
+            {
+              sessionId: msg.sessionId,
+              isRunning: msg.isRunning,
+              turnStatus: msg.turnStatus,
+              updatedAt: msg.updatedAt,
+              bootId: msg.bootId,
+            },
+            activeId
+          );
+          if (next !== prevActivity) {
+            sessionActivityRef.current = next;
+            setSessionActivity(next);
+          }
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.sessionId === msg.sessionId
+                ? {
+                    ...s,
+                    isRunning: msg.isRunning,
+                    ...(msg.updatedAt ? { updatedAt: msg.updatedAt } : {}),
+                  }
+                : s
+            )
+          );
+          // Background session finished (non-active session only; active session chimes via session_delta)
+          if (newlyUnreadStatus && msg.sessionId !== activeId) {
+            const matched = sessionsRef.current.find((s) => s.sessionId === msg.sessionId);
+            const resolvedTitle = matched?.title || msg.title || '后台会话';
+            const resolvedWsName = matched?.workspaceName || msg.workspaceName;
+            showBackgroundNotice({
+              sessionId: msg.sessionId,
+              title: resolvedTitle,
+              workspaceName: resolvedWsName,
+              cwd: matched?.cwd,
+              status: newlyUnreadStatus,
+            });
+            playNotificationChime(newlyUnreadStatus === 'failed' ? 'permission' : 'done', soundVolumeRef.current);
+            if (document.hidden && desktopNotificationsEnabledRef.current) {
+              showBrowserNotification(
+                newlyUnreadStatus === 'failed' ? 'AGY 后台任务出错' : 'AGY 后台任务完成',
+                resolvedWsName ? `${resolvedWsName} · ${resolvedTitle}` : resolvedTitle,
+                () => {
+                  void openSessionRef.current?.(msg.sessionId, matched?.cwd);
+                }
+              );
+            }
           }
           break;
         }
@@ -860,11 +1100,13 @@ export function useAgyWebUI() {
             if (prev.pendingPermissions.some((p) => p.requestId === msg.permission.requestId)) return prev;
             return { ...prev, pendingPermissions: [...prev.pendingPermissions, msg.permission] };
           });
-          if (soundEnabledRef.current) playNotificationChime('permission');
-          showBrowserNotification(
-            'AGY 需要权限审批',
-            msg.permission.toolCall.title || '请确认是否允许执行该操作'
-          );
+          playNotificationChime('permission', soundVolumeRef.current);
+          if (desktopNotificationsEnabledRef.current) {
+            showBrowserNotification(
+              'AGY 需要权限审批',
+              msg.permission.toolCall.title || '请确认是否允许执行该操作'
+            );
+          }
           break;
         case 'permission_resolved':
           setGlobalPermissions((prev) => prev.filter((p) => p.requestId !== msg.requestId));
@@ -905,11 +1147,13 @@ export function useAgyWebUI() {
               pendingElicitations: [...(prev.pendingElicitations || []), msg.elicitation],
             };
           });
-          if (soundEnabledRef.current) playNotificationChime('permission');
-          showBrowserNotification(
-            'AGY 需要你回答问题',
-            msg.elicitation.message || '请在控制台选择或填写回答'
-          );
+          playNotificationChime('permission', soundVolumeRef.current);
+          if (desktopNotificationsEnabledRef.current) {
+            showBrowserNotification(
+              'AGY 需要你回答问题',
+              msg.elicitation.message || '请在控制台选择或填写回答'
+            );
+          }
           break;
         case 'elicitation_resolved':
           setGlobalElicitations((prev) => prev.filter((e) => e.requestId !== msg.requestId));
@@ -948,6 +1192,7 @@ export function useAgyWebUI() {
             messageLimit: getAdaptiveMessageLimit(),
             preferredConfig: readSessionConfigPrefs(activeSessionIdRef.current),
           });
+          notifySessionRead(activeSessionIdRef.current);
         }
       },
       () => {
@@ -971,6 +1216,9 @@ export function useAgyWebUI() {
       client.probeOrReconnect();
       client.send({ type: 'sync_quota' });
       if (activeSessionIdRef.current) {
+        updateSessionActivity((prev) => clearSessionUnread(prev, activeSessionIdRef.current));
+        removeStoredSessionUnread(activeSessionIdRef.current);
+        notifySessionRead(activeSessionIdRef.current);
         client.send({
           type: 'subscribe',
           sessionId: activeSessionIdRef.current,
@@ -979,22 +1227,60 @@ export function useAgyWebUI() {
         });
       }
     };
+    const onWindowFocus = () => {
+      if (activeSessionIdRef.current) {
+        updateSessionActivity((prev) => clearSessionUnread(prev, activeSessionIdRef.current));
+        removeStoredSessionUnread(activeSessionIdRef.current);
+        notifySessionRead(activeSessionIdRef.current);
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === DESKTOP_NOTIFICATION_STORAGE_KEY || e.key === null) {
+        const nextEnabled = parseDesktopNotificationEnabled(e.newValue);
+        desktopNotificationsEnabledRef.current = nextEnabled;
+        setDesktopNotificationsEnabled(nextEnabled);
+      }
+      if (e.key !== null && e.key !== UNREAD_SESSIONS_STORAGE_KEY) return;
+      const incoming = parseStoredUnreadSessions(e.newValue);
+      const activeId = activeSessionIdRef.current;
+      const { next, shouldClearActiveInStorage } = syncUnreadFromStorage(
+        sessionActivityRef.current,
+        incoming,
+        { activeSessionId: activeId, isDocumentVisible: !document.hidden }
+      );
+      if (next !== sessionActivityRef.current) {
+        sessionActivityRef.current = next;
+        setSessionActivity(next);
+      }
+      if (shouldClearActiveInStorage && activeId) {
+        removeStoredSessionUnread(activeId);
+      }
+      setBackgroundNotice((curr) => (curr && !(curr.sessionId in incoming) ? null : curr));
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('storage', onStorage);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('storage', onStorage);
       client.disconnect();
       wsRef.current = null;
     };
   }, [
     authenticated,
     invalidateOlderMessagesLoad,
+    notifySessionRead,
+    recordSessionRunEpoch,
     refreshBootstrap,
     refreshGitStatus,
     setActiveSessionSync,
+    showBackgroundNotice,
     showError,
     syncPendingFromSnapshot,
     updateClockOffset,
+    updateSessionActivity,
   ]);
 
   // Reload sessions + git status whenever workspace or filter changes
@@ -1066,6 +1352,11 @@ export function useAgyWebUI() {
       statusDefaultsRef.current = { configOptions: [], modes: null };
       draftOverridesRef.current = {};
       setSessions([]);
+      runStateSessionEpochRef.current.clear();
+      recordSessionRunEpoch();
+      updateSessionActivity(() => ({ runningIds: {}, unreadBySession: {}, bootId: null }));
+      writeStoredUnreadSessions({});
+      dismissBackgroundNotice();
       setGlobalPermissions([]);
       setGlobalElicitations([]);
       setGitStatus(null);
@@ -1079,7 +1370,7 @@ export function useAgyWebUI() {
       }
       return { ok: true };
     },
-    [invalidateOlderMessagesLoad, setActiveSessionSync, showError]
+    [dismissBackgroundNotice, invalidateOlderMessagesLoad, recordSessionRunEpoch, setActiveSessionSync, showError, updateSessionActivity]
   );
 
   /**
@@ -1202,6 +1493,10 @@ export function useAgyWebUI() {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
     await openSession(sid, activeSessionMetaRef.current.cwd || undefined, true);
+  }, [openSession]);
+
+  useEffect(() => {
+    openSessionRef.current = openSession;
   }, [openSession]);
 
   const loadOlderMessages = useCallback(async (): Promise<boolean> => {
@@ -1511,6 +1806,9 @@ export function useAgyWebUI() {
         });
       }
       if (!ackBootMismatch && shouldApplyRunningFromAck) {
+        recordSessionRunEpoch(sid);
+        updateSessionActivity((prev) => markSessionLocallyRunning(prev, sid));
+        removeStoredSessionUnread(sid);
         setSessions((prev) =>
           prev.map((s) => (s.sessionId === sid ? { ...s, isRunning: true } : s))
         );
@@ -1545,8 +1843,10 @@ export function useAgyWebUI() {
       draftModes,
       refreshSessions,
       refreshStatus,
+      recordSessionRunEpoch,
       setActiveSessionSync,
       showError,
+      updateSessionActivity,
     ]
   );
 
@@ -1735,6 +2035,8 @@ export function useAgyWebUI() {
     sessions,
     sessionsLoading,
     refreshSessions,
+    runningSessionIds: sessionActivity.runningIds,
+    unreadBySession: sessionActivity.unreadBySession,
     activeSession,
     sessionLoading,
     loadingOlderMessages,
@@ -1760,9 +2062,13 @@ export function useAgyWebUI() {
     toastError,
     showError,
     dismissError: () => setToastError(null),
+    backgroundNotice,
+    dismissBackgroundNotice,
     infoModalTab,
     setInfoModalTab,
-    soundEnabled,
-    setSoundEnabled,
+    soundVolume,
+    setSoundVolume,
+    desktopNotificationsEnabled,
+    setDesktopNotificationsEnabled,
   };
 }

@@ -297,6 +297,16 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     elicitations: pending.elicitations,
   });
 
+  // Immediately hydrate active running sessions, recent finishes & recent cross-device reads across trusted workspaces
+  const runSync = sessions.getRunningSessionsSync();
+  sendWs(ws, {
+    type: 'session_run_sync',
+    runningSessionIds: runSync.runningSessionIds,
+    recentFinishes: runSync.recentFinishes,
+    recentReads: runSync.recentReads,
+    bootId,
+  });
+
   // Also hydrate the latest in-memory cached quota on WS connect/reconnect (zero extra CLI calls)
   // so clients returning from background/other tabs never miss a turn-end quota_updated broadcast.
   const cachedUsage = cli.getCachedUsage();
@@ -327,6 +337,9 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           }
           break;
         }
+        case 'mark_read':
+          sessions.markSessionRead(msg.sessionId);
+          break;
         case 'subscribe':
           await sessions.subscribe(ws, msg.sessionId, msg.skipSnapshot, msg.preferredConfig, msg.messageLimit);
           break;

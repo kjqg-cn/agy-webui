@@ -267,6 +267,12 @@ export function parseClientWsMessage(
     case 'sync_quota':
       return { ok: true, msg: { type: 'sync_quota' } };
 
+    case 'mark_read':
+      if (!isNonEmptyString(parsed.sessionId)) {
+        return { ok: false, error: 'mark_read requires a non-empty string sessionId' };
+      }
+      return { ok: true, msg: { type: 'mark_read', sessionId: parsed.sessionId } };
+
     case 'subscribe': {
       if (!isNonEmptyString(parsed.sessionId)) {
         return { ok: false, error: 'subscribe requires a non-empty string sessionId' };

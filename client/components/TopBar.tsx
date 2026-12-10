@@ -14,6 +14,7 @@ import {
   RefreshCw,
   ShieldAlert,
   Sun,
+  Volume2,
   X,
 } from 'lucide-react';
 import type { ContextUsage, GitStatusSummary, SystemStatus, UsageSummary } from '@shared/protocol';
@@ -22,9 +23,30 @@ import {
   contextBarClass,
   formatResetCountdown,
   formatTokens,
+  playNotificationChime,
   quotaColorClass,
+  type NotificationVolume,
 } from '../lib/format';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+
+const VOLUME_OPTIONS: ReadonlyArray<{ value: NotificationVolume; label: string }> = [
+  { value: 'mute', label: '静音' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+];
+
+const VOLUME_LABELS: Record<NotificationVolume, string> = {
+  mute: '静音',
+  low: '低',
+  medium: '中',
+  high: '高',
+};
+
+function readNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (typeof Notification === 'undefined') return 'unsupported';
+  return Notification.permission;
+}
 
 interface TopBarProps {
   status: SystemStatus | null;
@@ -39,11 +61,16 @@ interface TopBarProps {
   sessionTitle: string;
   wsConnected: boolean;
   dark: boolean;
-  soundEnabled: boolean;
+  soundVolume: NotificationVolume;
+  desktopNotificationsEnabled: boolean;
   pendingPermissionCount: number;
+  backgroundRunningCount?: number;
+  unreadCompletedCount?: number;
+  unreadFailedCount?: number;
   onToggleSidebar: () => void;
   onToggleDark: () => void;
-  onToggleSound: () => void;
+  onChangeSoundVolume: (volume: NotificationVolume) => void;
+  onChangeDesktopNotificationsEnabled: (enabled: boolean) => void;
   onOpenGitDrawer: () => void;
   onOpenInfoModal: (tab: InfoModalTab) => void;
   onRefreshUsage: () => void;
@@ -67,11 +94,16 @@ export function TopBar({
   sessionTitle,
   wsConnected,
   dark,
-  soundEnabled,
+  soundVolume,
+  desktopNotificationsEnabled,
   pendingPermissionCount,
+  backgroundRunningCount = 0,
+  unreadCompletedCount = 0,
+  unreadFailedCount = 0,
   onToggleSidebar,
   onToggleDark,
-  onToggleSound,
+  onChangeSoundVolume,
+  onChangeDesktopNotificationsEnabled,
   onOpenGitDrawer,
   onOpenInfoModal,
   onRefreshUsage,
@@ -80,15 +112,22 @@ export function TopBar({
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const [soundPopoverOpen, setSoundPopoverOpen] = useState(false);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    readNotificationPermission()
+  );
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
   const [logoutSubmittingScope, setLogoutSubmittingScope] = useState<'current' | 'all' | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const logoutAbortRef = useRef<AbortController | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const [soundPopoverPos, setSoundPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const soundButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
+  const isMuted = soundVolume === 'mute';
 
   const computePopoverPos = useCallback((): { top: number; left: number } | null => {
     if (typeof window === 'undefined' || window.innerWidth < 640) return null;
@@ -102,16 +141,44 @@ export function TopBar({
     };
   }, []);
 
+  const computeSoundPopoverPos = useCallback((): { top: number; left: number } | null => {
+    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+    const rect = soundButtonRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const popoverWidth = 288; // matches sm:w-72
+    const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
+    return {
+      top: Math.round(rect.bottom + 8),
+      left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
+    };
+  }, []);
+
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
     setPopoverPos(null);
   }, []);
 
+  const closeSoundPopover = useCallback(() => {
+    setSoundPopoverOpen(false);
+    setSoundPopoverPos(null);
+  }, []);
+
   const toggleInfoPopover = useCallback(() => {
     const next = !infoPopoverOpen;
+    if (next) closeSoundPopover();
     setPopoverPos(next ? computePopoverPos() : null);
     setInfoPopoverOpen(next);
-  }, [infoPopoverOpen, computePopoverPos]);
+  }, [infoPopoverOpen, computePopoverPos, closeSoundPopover]);
+
+  const toggleSoundPopover = useCallback(() => {
+    const next = !soundPopoverOpen;
+    if (next) {
+      closeInfoPopover();
+      setNotificationPermission(readNotificationPermission());
+    }
+    setSoundPopoverPos(next ? computeSoundPopoverPos() : null);
+    setSoundPopoverOpen(next);
+  }, [soundPopoverOpen, computeSoundPopoverPos, closeInfoPopover]);
 
   useEffect(() => {
     if (!infoPopoverOpen) return;
@@ -128,6 +195,22 @@ export function TopBar({
       window.removeEventListener('resize', onResize);
     };
   }, [infoPopoverOpen, computePopoverPos, closeInfoPopover]);
+
+  useEffect(() => {
+    if (!soundPopoverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeSoundPopover();
+    };
+    const onResize = () => {
+      setSoundPopoverPos(computeSoundPopoverPos());
+    };
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [soundPopoverOpen, computeSoundPopoverPos, closeSoundPopover]);
 
   const closeLogoutModal = useCallback(() => {
     logoutAbortRef.current?.abort();
@@ -188,12 +271,26 @@ export function TopBar({
     });
   };
 
-  const handleRequestNotifications = () => {
-    const enabling = !soundEnabled;
-    onToggleSound();
-    if (enabling && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      void Notification.requestPermission().catch(() => {});
+  const handleSelectVolume = (nextVolume: NotificationVolume) => {
+    onChangeSoundVolume(nextVolume);
+    if (nextVolume !== 'mute') {
+      playNotificationChime('done', nextVolume);
     }
+  };
+
+  const handleRequestBrowserNotifications = () => {
+    if (typeof Notification === 'undefined') {
+      setNotificationPermission('unsupported');
+      return;
+    }
+    void Notification.requestPermission()
+      .then((perm) => {
+        setNotificationPermission(perm);
+        if (perm === 'granted') {
+          onChangeDesktopNotificationsEnabled(true);
+        }
+      })
+      .catch(() => setNotificationPermission(readNotificationPermission()));
   };
 
   return (
@@ -206,13 +303,30 @@ export function TopBar({
             onClick={onToggleSidebar}
             className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 lg:hidden"
             aria-label="展开侧边栏"
+            title={
+              pendingPermissionCount > 0
+                ? `展开侧边栏（${pendingPermissionCount} 项待审批/回答）`
+                : unreadFailedCount > 0
+                  ? `展开侧边栏（${unreadFailedCount} 个后台会话出错未读）`
+                  : unreadCompletedCount > 0
+                    ? `展开侧边栏（${unreadCompletedCount} 个后台会话已完成未读）`
+                    : backgroundRunningCount > 0
+                      ? `展开侧边栏（${backgroundRunningCount} 个后台会话运行中）`
+                      : '展开侧边栏'
+            }
           >
             <Menu className="h-5 w-5" />
-            {pendingPermissionCount > 0 && (
+            {pendingPermissionCount > 0 ? (
               <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
                 {pendingPermissionCount}
               </span>
-            )}
+            ) : unreadFailedCount > 0 ? (
+              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-slate-900" />
+            ) : unreadCompletedCount > 0 ? (
+              <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-900" />
+            ) : backgroundRunningCount > 0 ? (
+              <span className="absolute top-1 right-1 h-2 w-2 animate-pulse rounded-full bg-sky-400 ring-2 ring-white dark:ring-slate-900" />
+            ) : null}
           </button>
 
           <div className="flex min-w-0 items-center gap-2">
@@ -319,12 +433,15 @@ export function TopBar({
           )}
 
           <button
+            ref={soundButtonRef}
             type="button"
-            onClick={handleRequestNotifications}
+            onClick={toggleSoundPopover}
             className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-            title={soundEnabled ? '已开启提醒音/通知' : '已静音'}
+            title={`提示音：${VOLUME_LABELS[soundVolume]}（点击调整音量或试听）`}
+            aria-label="提示音与通知设置"
+            aria-expanded={soundPopoverOpen}
           >
-            {soundEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4 opacity-50" />}
+            {isMuted ? <BellOff className="h-4 w-4 opacity-50" /> : <Bell className="h-4 w-4" />}
           </button>
 
           <button
@@ -340,6 +457,7 @@ export function TopBar({
             type="button"
             onClick={() => {
               closeInfoPopover();
+              closeSoundPopover();
               setLogoutError(null);
               setLogoutModalOpen(true);
             }}
@@ -489,6 +607,161 @@ export function TopBar({
                   </div>
                 </>
               )}
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Portal-rendered Notification Sound & Volume Popover */}
+      {soundPopoverOpen &&
+        createPortal(
+          <div className="agy-fade-in fixed inset-0 z-50" onClick={closeSoundPopover}>
+            <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={
+                soundPopoverPos
+                  ? { top: `${soundPopoverPos.top}px`, left: `${soundPopoverPos.left}px`, right: 'auto' }
+                  : undefined
+              }
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-72"
+            >
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  <Volume2 className="h-3.5 w-3.5 text-indigo-500 dark:text-sky-400" />
+                  提示音与通知
+                </span>
+                <button
+                  type="button"
+                  onClick={closeSoundPopover}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  aria-label="关闭声音设置"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <span>提示声音量</span>
+                  <span className="font-mono text-slate-700 dark:text-slate-200">
+                    {VOLUME_LABELS[soundVolume]}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-900/90">
+                  {VOLUME_OPTIONS.map((opt) => {
+                    const active = soundVolume === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => handleSelectVolume(opt.value)}
+                        aria-pressed={active}
+                        className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                          active
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:bg-white/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">试听提示音</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isMuted}
+                    onClick={() => playNotificationChime('done', soundVolume)}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-medium text-slate-700 transition hover:border-indigo-400/60 hover:bg-indigo-500/5 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:hover:border-sky-400/50"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>任务完成</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isMuted}
+                    onClick={() => playNotificationChime('permission', soundVolume)}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-medium text-slate-700 transition hover:border-amber-400/60 hover:bg-amber-500/5 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:hover:border-amber-400/50"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 text-amber-500" />
+                    <span>审批 / 提问</span>
+                  </button>
+                </div>
+                {isMuted && (
+                  <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                    当前为静音状态，切换至低/中/高档位即可试听
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t border-slate-200 pt-2.5 dark:border-slate-700">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    浏览器桌面通知
+                  </span>
+                  {notificationPermission === 'granted' ? (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={desktopNotificationsEnabled}
+                      onClick={() => onChangeDesktopNotificationsEnabled(!desktopNotificationsEnabled)}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-slate-100 dark:hover:bg-slate-700/70"
+                      title={desktopNotificationsEnabled ? '点击关闭系统桌面通知' : '点击开启系统桌面通知'}
+                    >
+                      <span
+                        className={
+                          desktopNotificationsEnabled
+                            ? 'text-emerald-600 dark:text-emerald-300'
+                            : 'text-slate-400 dark:text-slate-500'
+                        }
+                      >
+                        {desktopNotificationsEnabled ? '已开启' : '已关闭'}
+                      </span>
+                      <span
+                        className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                          desktopNotificationsEnabled
+                            ? 'bg-emerald-500'
+                            : 'bg-slate-300 dark:bg-slate-600'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                            desktopNotificationsEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  ) : notificationPermission === 'denied' ? (
+                    <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                      已被拦截
+                    </span>
+                  ) : notificationPermission === 'default' ? (
+                    <button
+                      type="button"
+                      onClick={handleRequestBrowserNotifications}
+                      className="rounded-lg bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500"
+                    >
+                      立即授权
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-slate-400">不支持</span>
+                  )}
+                </div>
+                <div className="mt-1 text-[10px] leading-relaxed text-slate-400 dark:text-slate-500">
+                  {notificationPermission === 'denied'
+                    ? '请在浏览器站点设置中重新允许通知权限；提示音不受影响'
+                    : notificationPermission === 'unsupported'
+                      ? '当前浏览器环境不支持桌面通知，页面提示音仍可正常使用'
+                      : notificationPermission === 'granted' && !desktopNotificationsEnabled
+                        ? '已关闭系统桌面通知，仅保留页面内提示音与顶部浮层提示'
+                        : '切到后台标签页时，回合结束或待审批将弹出浏览器通知'}
+                </div>
+              </div>
             </div>
           </div>,
           document.body

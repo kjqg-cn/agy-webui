@@ -291,13 +291,17 @@ export function createApiRouter(deps: RouteDeps): Router {
           ? cli.getConversationSizes(force, sizeWaitBudgetMs).catch(() => new Map<string, string>())
           : Promise.resolve(new Map<string, string>()),
       ]);
+      const liveList =
+        typeof sessions.refreshLiveSessionListFlags === 'function'
+          ? sessions.refreshLiveSessionListFlags(list)
+          : list;
       const enriched =
         sizeMap.size > 0
-          ? list.map((s) => {
+          ? liveList.map((s) => {
               const size = sizeMap.get(s.sessionId);
               return size ? { ...s, size } : s;
             })
-          : list;
+          : liveList;
       res.json({ sessions: enriched });
     } catch (err) {
       handleRouteError(res, err);

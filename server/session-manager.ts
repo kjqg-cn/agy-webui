@@ -20,12 +20,16 @@ import {
   type PlanEntry,
   type ServerWsMessage,
   type SessionDeltaPatch,
+  type SessionFinishNotice,
   type SessionMessagesPage,
+  type SessionReadNotice,
   type SessionSnapshot,
   type SessionSummary,
+  type SessionUserPromptEntry,
   type ToolCallItem,
   type TurnFinishStatus,
 } from '../shared/protocol.js';
+import { extractToolChangedFileHints, isMutatingToolCall } from '../shared/turn-changes.js';
 import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
 import {
   AttachmentError,
@@ -199,6 +203,8 @@ export const DEFAULT_SESSION_PAGE_LIMIT = 10;
 export type AdaptiveViewportProfile = 'mobile' | 'desktop';
 export type SessionMessageLimit = number | 'auto' | 'auto-desktop' | undefined;
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_RECENT_TURN_FINISHES = 100;
+const MAX_RECENT_SESSION_READS = 200;
 
 const ADAPTIVE_PROFILES: Record<
   AdaptiveViewportProfile,
@@ -864,6 +870,11 @@ export class SessionManager {
   private readonly knownTitles = new Map<string, string>();
   private readonly knownSessionCwds = new Map<string, string>();
   private readonly lastSessionStateVersion = new Map<string, number>();
+  private readonly recentTurnFinishes = new Map<
+    string,
+    { turnStatus: TurnFinishStatus; finishedAt: string; cwd: string }
+  >();
+  private readonly recentSessionReads = new Map<string, { readAt: string; cwd: string }>();
   private readonly sessionPreferredConfig = new Map<string, PreferredSessionConfig>();
   private readonly promptIdempotency = new Map<
     string,
@@ -959,6 +970,7 @@ export class SessionManager {
           }
           syncWaitTimer(s);
           if (s.isRunning) {
+            const disconnectedAt = new Date().toISOString();
             s.lastError = status.error || 'ACP process disconnected';
             this.finalizeActiveTurn(s, 'failed');
             s.isRunning = false;
@@ -975,9 +987,10 @@ export class SessionManager {
                 lastError: s.lastError,
                 stateVersion: s.stateVersion,
                 turnStartedAt: null,
-                serverNow: new Date().toISOString(),
+                serverNow: disconnectedAt,
               },
             });
+            this.broadcastSessionRunState(s, false, 'failed', disconnectedAt);
           }
         }
       }
@@ -1115,6 +1128,8 @@ export class SessionManager {
 
   private revokeUntrustedSession(state: ManagedSessionState): void {
     this.clearTextIdleTimer(state.sessionId);
+    this.recentTurnFinishes.delete(state.sessionId);
+    this.recentSessionReads.delete(state.sessionId);
     this.detachRevokedSessionSubscribers(state);
     this.cancelSessionPendingInteractions(state);
     this.attachments?.revokeBySession(state.sessionId);
@@ -1204,6 +1219,33 @@ export class SessionManager {
     }
 
     return results;
+  }
+
+  /**
+   * Re-reads live in-memory running and pending approval/elicitation counts after slow
+   * sibling operations (such as CLI disk-size enrichment) finish so `/api/sessions` never
+   * returns stale `isRunning` flags from before a turn completed.
+   */
+  refreshLiveSessionListFlags(list: SessionSummary[]): SessionSummary[] {
+    return list.map((s) => {
+      const active = this.sessions.get(s.sessionId);
+      const isRunning = active?.isRunning || false;
+      const pendingPermissionCount = active?.pendingPermissions.size || 0;
+      const pendingElicitationCount = active?.pendingElicitations.size || 0;
+      if (
+        s.isRunning === isRunning &&
+        s.pendingPermissionCount === pendingPermissionCount &&
+        s.pendingElicitationCount === pendingElicitationCount
+      ) {
+        return s;
+      }
+      return {
+        ...s,
+        isRunning,
+        pendingPermissionCount,
+        pendingElicitationCount,
+      };
+    });
   }
 
   /**
@@ -1917,6 +1959,13 @@ export class SessionManager {
           this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
         }
       }
+      if (state.isRunning) {
+        const closedAt = new Date().toISOString();
+        state.isRunning = false;
+        state.activePromptCount = 0;
+        this.finalizeActiveTurn(state, 'cancelled');
+        this.broadcastSessionRunState(state, false, 'cancelled', closedAt);
+      }
       this.sessions.delete(sessionId);
     }
 
@@ -2018,6 +2067,135 @@ export class SessionManager {
       }
     }
     return { permissions, elicitations };
+  }
+
+  /**
+   * Returns currently running trusted sessions and bounded recent turn finishes
+   * for initial WebSocket hydration and reconnect reconciliation.
+   */
+  getRunningSessionsSync(): {
+    runningSessionIds: string[];
+    recentFinishes: SessionFinishNotice[];
+    recentReads: SessionReadNotice[];
+  } {
+    const runningSessionIds: string[] = [];
+    const runningSet = new Set<string>();
+    for (const s of this.sessions.values()) {
+      if (!this.isCwdCurrentlyTrusted(s.cwd)) {
+        this.revokeUntrustedSession(s);
+        continue;
+      }
+      if (s.isRunning) {
+        runningSessionIds.push(s.sessionId);
+        runningSet.add(s.sessionId);
+        this.recentTurnFinishes.delete(s.sessionId);
+      }
+    }
+
+    const recentFinishes: SessionFinishNotice[] = [];
+    for (const [sid, entry] of Array.from(this.recentTurnFinishes.entries())) {
+      if (runningSet.has(sid)) {
+        this.recentTurnFinishes.delete(sid);
+        continue;
+      }
+      if (!this.isCwdCurrentlyTrusted(entry.cwd)) {
+        this.recentTurnFinishes.delete(sid);
+        continue;
+      }
+      recentFinishes.push({
+        sessionId: sid,
+        turnStatus: entry.turnStatus,
+        finishedAt: entry.finishedAt,
+      });
+    }
+
+    const recentReads: SessionReadNotice[] = [];
+    for (const [sid, entry] of Array.from(this.recentSessionReads.entries())) {
+      if (!this.isCwdCurrentlyTrusted(entry.cwd)) {
+        this.recentSessionReads.delete(sid);
+        continue;
+      }
+      recentReads.push({
+        sessionId: sid,
+        readAt: entry.readAt,
+      });
+    }
+
+    return { runningSessionIds, recentFinishes, recentReads };
+  }
+
+  /**
+   * Marks a trusted session as read by an active foreground client and broadcasts `session_read`
+   * across all authorized devices (desktop + mobile) so unread badges clear consistently.
+   */
+  markSessionRead(sessionId: string): boolean {
+    if (!sessionId) return false;
+    const state = this.sessions.get(sessionId);
+    const cwd = state?.cwd || this.knownSessionCwds.get(sessionId) || '';
+    if (!cwd || !this.isCwdCurrentlyTrusted(cwd)) {
+      if (state) this.revokeUntrustedSession(state);
+      this.recentTurnFinishes.delete(sessionId);
+      this.recentSessionReads.delete(sessionId);
+      return false;
+    }
+    const readAt = new Date().toISOString();
+    this.recentTurnFinishes.delete(sessionId);
+    this.recentSessionReads.delete(sessionId);
+    this.recentSessionReads.set(sessionId, { readAt, cwd });
+    while (this.recentSessionReads.size > MAX_RECENT_SESSION_READS) {
+      const oldestKey = this.recentSessionReads.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.recentSessionReads.delete(oldestKey);
+    }
+    this.broadcastGlobal({
+      type: 'session_read',
+      sessionId,
+      readAt,
+    });
+    return true;
+  }
+
+  private recordTurnFinish(
+    sessionId: string,
+    cwd: string,
+    turnStatus: TurnFinishStatus,
+    finishedAt: string
+  ): void {
+    this.recentTurnFinishes.delete(sessionId);
+    this.recentTurnFinishes.set(sessionId, { turnStatus, finishedAt, cwd });
+    while (this.recentTurnFinishes.size > MAX_RECENT_TURN_FINISHES) {
+      const oldestKey = this.recentTurnFinishes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.recentTurnFinishes.delete(oldestKey);
+    }
+  }
+
+  private broadcastSessionRunState(
+    state: ManagedSessionState,
+    isRunning: boolean,
+    turnStatus?: TurnFinishStatus,
+    updatedAt = new Date().toISOString()
+  ): void {
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.revokeUntrustedSession(state);
+      return;
+    }
+    if (isRunning) {
+      this.recentTurnFinishes.delete(state.sessionId);
+    } else if (turnStatus) {
+      this.recordTurnFinish(state.sessionId, state.cwd, turnStatus, updatedAt);
+    }
+    const resolvedTitle = (state.title || this.knownTitles.get(state.sessionId) || '').trim();
+    const workspaceName = state.cwd ? path.basename(state.cwd) || state.cwd : '';
+    this.broadcastGlobal({
+      type: 'session_run_state',
+      sessionId: state.sessionId,
+      isRunning,
+      ...(turnStatus ? { turnStatus } : {}),
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      ...(workspaceName ? { workspaceName } : {}),
+      updatedAt,
+    });
   }
 
   unsubscribe(ws: WebSocket, sessionId: string): void {
@@ -2401,6 +2579,7 @@ export class SessionManager {
       for (const localText of localTextsToSuppress) {
         state.pendingLocalPromptTexts.push(localText);
       }
+      const wasRunningBeforeStart = state.isRunning;
       state.lastActiveAt = promptStartMs;
       state.lastError = null;
       state.activePromptCount += 1;
@@ -2427,6 +2606,9 @@ export class SessionManager {
           serverNow: promptStartIso,
         },
       });
+      if (!wasRunningBeforeStart) {
+        this.broadcastSessionRunState(state, true, undefined, promptStartIso);
+      }
 
       const completion = (async () => {
         try {
@@ -2452,13 +2634,16 @@ export class SessionManager {
           this.broadcastSession(state, { type: 'error', sessionId, message: msg });
         } finally {
           unpinAttachments();
+          const wasRunningBeforeFinish = state.isRunning;
           state.activePromptCount = Math.max(0, state.activePromptCount - 1);
           state.isRunning = state.activePromptCount > 0;
           state.lastActiveAt = Date.now();
+          let finishedStatus: TurnFinishStatus | null = null;
           if (!state.isRunning) {
             state.pendingLocalPromptTexts.length = 0;
-            this.finalizeActiveTurn(state);
+            finishedStatus = this.finalizeActiveTurn(state);
           }
+          const finishedAtIso = new Date().toISOString();
           state.stateVersion += 1;
           this.recordSessionStateVersion(sessionId, state.stateVersion);
           this.broadcastSession(state, {
@@ -2470,9 +2655,14 @@ export class SessionManager {
               lastError: state.lastError,
               stateVersion: state.stateVersion,
               turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
-              serverNow: new Date().toISOString(),
+              serverNow: finishedAtIso,
             },
           });
+          if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
+            const effectiveStatus: TurnFinishStatus =
+              finishedStatus ?? (state.lastError ? 'failed' : 'completed');
+            this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso);
+          }
           if (!state.isRunning && !state.lastError) {
             this.onTurnFinished?.(sessionId);
           }
@@ -3088,10 +3278,13 @@ export class SessionManager {
     }
   }
 
-  private finalizeActiveTurn(state: ManagedSessionState, forcedStatus?: TurnFinishStatus): void {
+  private finalizeActiveTurn(
+    state: ManagedSessionState,
+    forcedStatus?: TurnFinishStatus
+  ): TurnFinishStatus | null {
     this.clearTextIdleTimer(state.sessionId);
     const turn = state.activeTurn;
-    if (!turn) return;
+    if (!turn) return null;
     const endMs = Date.now();
     const endIso = new Date(endMs).toISOString();
     const openThoughtPatches: SessionDeltaPatch[] = [];
@@ -3275,6 +3468,7 @@ export class SessionManager {
 
     state.activeTurn = null;
     state.turnStartedAt = null;
+    return turnStatus;
   }
 
   private async hydrateSessionTiming(state: ManagedSessionState): Promise<void> {
@@ -3630,6 +3824,7 @@ export class SessionManager {
       messages: sliced.map((m) => cloneMessage(m, true)),
       totalMessages,
       hasMoreMessages,
+      recentUserPrompts: extractRecentUserPrompts(state.messages),
       pendingPermissions: Array.from(state.pendingPermissions.values()).map((e) => e.permission),
       pendingElicitations: Array.from(state.pendingElicitations.values()).map((e) => e.elicitation),
       lastError: state.lastError,
@@ -3638,7 +3833,13 @@ export class SessionManager {
 
   private attachBootId(payload: ServerWsMessage): ServerWsMessage {
     if (!this.bootId) return payload;
-    if (payload.type === 'session_delta' || payload.type === 'session_snapshot') {
+    if (
+      payload.type === 'session_delta' ||
+      payload.type === 'session_snapshot' ||
+      payload.type === 'session_run_state' ||
+      payload.type === 'session_run_sync' ||
+      payload.type === 'session_read'
+    ) {
       return { ...payload, bootId: payload.bootId ?? this.bootId };
     }
     return payload;
@@ -3715,17 +3916,68 @@ function normalizeConfigOptions(raw: unknown): AcpConfigOption[] {
     }));
 }
 
+const MAX_RECENT_USER_PROMPTS = 20;
+const MAX_RECENT_USER_PROMPT_CHARS = 16_000;
+
+function extractRecentUserPrompts(messages: readonly ChatMessage[]): SessionUserPromptEntry[] {
+  const deduped: SessionUserPromptEntry[] = [];
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue;
+    const textParts: string[] = [];
+    for (const block of msg.blocks) {
+      if (block.kind === 'text' && block.text) {
+        textParts.push(block.text);
+      }
+    }
+    const combined = textParts.join('\n');
+    if (!combined.trim() || combined.length > MAX_RECENT_USER_PROMPT_CHARS) continue;
+    if (deduped.length > 0 && deduped[deduped.length - 1].text === combined) {
+      // Keep the latest message ID so tail-window ID alignment matches the most recent duplicate
+      deduped[deduped.length - 1] = { id: msg.id, text: combined };
+      continue;
+    }
+    deduped.push({ id: msg.id, text: combined });
+  }
+  return deduped.length > MAX_RECENT_USER_PROMPTS
+    ? deduped.slice(-MAX_RECENT_USER_PROMPTS)
+    : deduped;
+}
+
+const MAX_SNAPSHOT_TOOL_LOCATIONS = 20;
+
 function cloneMessage(msg: ChatMessage, stripToolDetails = false): ChatMessage {
   return {
     ...msg,
     blocks: msg.blocks.map((b) => {
       if (b.kind === 'tool' && stripToolDetails) {
         const t = b.tool;
+        const mutating = isMutatingToolCall(t);
+        const keptLocations =
+          mutating && Array.isArray(t.locations) && t.locations.length > 0
+            ? t.locations
+                .filter((loc): loc is { path: string; line?: number } =>
+                  Boolean(loc && typeof loc.path === 'string' && loc.path.trim())
+                )
+                .slice(0, MAX_SNAPSHOT_TOOL_LOCATIONS)
+                .map((loc) => ({
+                  path: loc.path,
+                  ...(typeof loc.line === 'number' && Number.isInteger(loc.line) && loc.line > 0
+                    ? { line: loc.line }
+                    : {}),
+                }))
+            : undefined;
+        // Preserve compact per-tool changed file hints (paths + operation kinds) before stripping
+        // rawInput/content so patch/move/write tools without ACP locations still summarize on reload (R31-03).
+        const changedFiles = mutating ? extractToolChangedFileHints(t, MAX_SNAPSHOT_TOOL_LOCATIONS) : [];
+        const locationsOmitted =
+          Array.isArray(t.locations) &&
+          t.locations.length > 0 &&
+          (!keptLocations || keptLocations.length < t.locations.length);
         const hasDetail =
           t.rawInput !== undefined ||
           t.rawOutput !== undefined ||
           (Array.isArray(t.content) && t.content.length > 0) ||
-          (Array.isArray(t.locations) && t.locations.length > 0);
+          locationsOmitted;
         return {
           id: b.id,
           kind: 'tool',
@@ -3738,6 +3990,8 @@ function cloneMessage(msg: ChatMessage, stripToolDetails = false): ChatMessage {
             ...(t.startedAt ? { startedAt: t.startedAt } : {}),
             ...(t.completedAt ? { completedAt: t.completedAt } : {}),
             ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+            ...(keptLocations && keptLocations.length > 0 ? { locations: keptLocations } : {}),
+            ...(changedFiles.length > 0 ? { changedFiles } : {}),
             ...(hasDetail ? { detailOmitted: true } : {}),
           },
         };

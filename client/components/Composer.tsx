@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   Cpu,
@@ -19,7 +19,13 @@ import type {
   FilePreviewRequest,
 } from '@shared/protocol';
 import { api } from '../lib/api';
-import { computeCtrlLeftAcrossNewline } from '../lib/composerKeys';
+import {
+  computeCtrlLeftAcrossNewline,
+  INITIAL_COMPOSER_HISTORY_STATE,
+  resolveComposerSessionSwitch,
+  stepComposerHistory,
+  type ComposerHistoryState,
+} from '../lib/composerKeys';
 import { CustomSelect } from './CustomSelect';
 import type { ImagePreviewTarget } from './ImageLightbox';
 
@@ -31,6 +37,7 @@ interface ComposerProps {
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
+  userHistory?: string[];
   onSend: (text: string, files: File[], clientMessageId?: string) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
@@ -60,6 +67,7 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
   'image/avif',
 ]);
 const SAFE_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
+const EMPTY_USER_HISTORY: string[] = [];
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -105,6 +113,7 @@ export function Composer({
   configOptions,
   modes,
   availableCommands,
+  userHistory = EMPTY_USER_HISTORY,
   onSend,
   onCancel,
   onSetConfig,
@@ -124,16 +133,53 @@ export function Composer({
   const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [activeMention, setActiveMention] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [historyState, setHistoryState] = useState<ComposerHistoryState>(INITIAL_COMPOSER_HISTORY_STATE);
+  const historyStateRef = useRef<ComposerHistoryState>(INITIAL_COMPOSER_HISTORY_STATE);
+  const textRef = useRef(text);
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef || internalTextareaRef;
+  const pendingCaretPosRef = useRef<number | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
   const pendingSubmitRef = useRef<{ signature: string; clientMessageId: string } | null>(null);
 
+  const setHistoryStateSync = (next: ComposerHistoryState) => {
+    historyStateRef.current = next;
+    setHistoryState(next);
+  };
+
   useEffect(() => {
+    textRef.current = text;
+  }, [text]);
+
+  useEffect(() => {
+    const prevSid = sessionIdRef.current;
     sessionIdRef.current = sessionId;
+    if (prevSid === sessionId) return;
+    const resolved = resolveComposerSessionSwitch(historyStateRef.current, textRef.current);
+    historyStateRef.current = resolved.state;
+    setHistoryState(resolved.state);
+    if (resolved.restoredDraft) {
+      textRef.current = resolved.nextText;
+      setText(resolved.nextText);
+      setActiveMention(null);
+      setFileSuggestions([]);
+    }
+    setSlashDismissed(false);
   }, [sessionId]);
+
+  useLayoutEffect(() => {
+    const pos = pendingCaretPosRef.current;
+    if (pos === null) return;
+    pendingCaretPosRef.current = null;
+    const el = textareaRef.current;
+    if (!el) return;
+    const clamped = Math.max(0, Math.min(pos, el.value.length));
+    el.setSelectionRange(clamped, clamped, 'none');
+    el.scrollTop = clamped === 0 ? 0 : el.scrollHeight;
+  }, [text, historyState, textareaRef]);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
 
@@ -192,14 +238,14 @@ export function Composer({
   }, [text]);
 
   const matchedCommands = useMemo(() => {
-    if (slashQuery === null) return [];
+    if (slashQuery === null || slashDismissed) return [];
     return availableCommands.filter(
       (c) =>
         c.name.toLowerCase().includes(slashQuery) ||
         c.description.toLowerCase().includes(slashQuery) ||
         (c.aliases || []).some((a) => a.toLowerCase().includes(slashQuery))
     );
-  }, [availableCommands, slashQuery]);
+  }, [availableCommands, slashQuery, slashDismissed]);
 
   // Mirror text for zero-collapse CSS Grid textarea auto-grow (avoids `height = 'auto'` reflow thrash
   // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
@@ -245,10 +291,14 @@ export function Composer({
     const val = e.target.value;
     setText(val);
     setSelectedIndex(0);
+    setSlashDismissed(false);
+    setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     detectMention(val, e.target.selectionStart ?? val.length);
   };
 
   const applySlashCommand = (cmd: AcpSlashCommand) => {
+    setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+    setSlashDismissed(false);
     if (cmd.name === 'resume') {
       setText('');
       onOpenResume();
@@ -269,6 +319,8 @@ export function Composer({
     const cursorPos = el?.selectionStart ?? text.length;
     const next = `${text.slice(0, activeMention.start)}@${relPath} ${text.slice(cursorPos)}`;
     setText(next);
+    setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+    setSlashDismissed(false);
     setActiveMention(null);
     setFileSuggestions([]);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
@@ -280,6 +332,8 @@ export function Composer({
     if (!trimmed && attachments.length === 0) return;
     if (trimmed === '/resume' && attachments.length === 0) {
       setText('');
+      setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+      setSlashDismissed(false);
       onOpenResume();
       return;
     }
@@ -305,6 +359,8 @@ export function Composer({
         setText('');
         setAttachments((prev) => prev.filter((a) => !payloadIds.has(a.id)));
         setActiveMention(null);
+        setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+        setSlashDismissed(false);
       } else {
         // Rebind signature to current sessionId in case a draft submit created a new session before timing out
         const latestSessionId = sessionIdRef.current;
@@ -319,7 +375,7 @@ export function Composer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
 
     // Handle popover keyboard navigation
     if (matchedCommands.length > 0) {
@@ -360,7 +416,42 @@ export function Composer({
 
     if (e.key === 'Escape') {
       setActiveMention(null);
+      setSlashDismissed(true);
       return;
+    }
+
+    // Per-session Up/Down input history navigation (never hijacks menus, selections, modifiers, or mid-multiline lines)
+    if (
+      (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !disabled &&
+      !sending &&
+      !activeMention &&
+      matchedCommands.length === 0 &&
+      userHistory.length > 0
+    ) {
+      const target = e.currentTarget;
+      const step = stepComposerHistory({
+        direction: e.key === 'ArrowUp' ? 'up' : 'down',
+        state: historyState,
+        history: userHistory,
+        currentText: target.value,
+        selectionStart: target.selectionStart ?? 0,
+        selectionEnd: target.selectionEnd ?? 0,
+      });
+      if (step) {
+        e.preventDefault();
+        pendingCaretPosRef.current = step.caretPos;
+        setHistoryStateSync(step.state);
+        setText(step.nextText);
+        setActiveMention(null);
+        setFileSuggestions([]);
+        setSlashDismissed(true);
+        return;
+      }
     }
 
     // Work around Chromium/Windows textarea quirk where Ctrl+ArrowLeft stalls at line start after `\n`

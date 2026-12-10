@@ -240,3 +240,34 @@ export function formatToolCardTitle(
 
   return result.replace(/(^|[\s"'`([{:;,])\/([A-Za-z]:[\\/])/g, '$1$2');
 }
+
+export function isCaseInsensitiveWorkspace(cwd: string | undefined): boolean {
+  if (!cwd) return false;
+  return /^(?:\/)?[A-Za-z]:[\\/]/.test(cwd.trim());
+}
+
+/**
+ * Matches a workspace-relative target path against `git status` file entries.
+ * Always tries an exact path match first; falls back to case-insensitive matching ONLY on
+ * Windows workspaces so case-sensitive POSIX repositories never silently open a sibling file's Diff (R31-04).
+ */
+export function resolveMatchingGitFilePath(
+  targetPath: string,
+  files: ReadonlyArray<{ status: string; path: string }> | undefined,
+  cwd?: string
+): string {
+  const normTarget = targetPath.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normTarget) return '';
+  if (!files || files.length === 0) return normTarget;
+
+  const exact = files.find((f) => f.path.trim().replace(/\\/g, '/').replace(/^\.\//, '') === normTarget);
+  if (exact) return exact.path;
+
+  if (!isCaseInsensitiveWorkspace(cwd)) return normTarget;
+
+  const lower = normTarget.toLowerCase();
+  const ci = files.find(
+    (f) => f.path.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase() === lower
+  );
+  return ci ? ci.path : normTarget;
+}

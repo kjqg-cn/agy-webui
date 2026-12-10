@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
 import { ChatArea } from './components/ChatArea';
 import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
-import { GitDrawer } from './components/GitDrawer';
+import { GitDrawer, type GitDrawerTargetFile } from './components/GitDrawer';
 import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightbox';
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
@@ -13,6 +13,7 @@ import { PermissionBar } from './components/PermissionBar';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
+import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
 
@@ -72,6 +73,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
   const [gitDrawerMounted, setGitDrawerMounted] = useState(false);
+  const [gitTargetFile, setGitTargetFile] = useState<GitDrawerTargetFile | null>(null);
+  const gitTargetSeqRef = useRef(0);
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
@@ -110,6 +113,18 @@ export default function App() {
       setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
     },
     [clearFileReturnFlash]
+  );
+  const refreshGitStatus = ui.refreshGitStatus;
+  const openGitDrawer = React.useCallback(
+    (filePath?: string) => {
+      const cwd = activeCwdRef.current;
+      if (cwd) void refreshGitStatus(cwd);
+      gitTargetSeqRef.current += 1;
+      setGitTargetFile({ path: filePath || null, seq: gitTargetSeqRef.current });
+      setGitDrawerMounted(true);
+      setGitDrawerOpen(true);
+    },
+    [refreshGitStatus]
   );
   const closeGitDrawer = React.useCallback(() => {
     setGitDrawerOpen(false);
@@ -191,6 +206,29 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [displayUsageState.nextResetAtMs, effectiveQuotaNowMs]);
 
+  const activeSessionId = ui.activeSession?.sessionId || null;
+  const sidebarBadgeCounts = useMemo(() => {
+    let backgroundRunningCount = 0;
+    let unreadCompletedCount = 0;
+    let unreadFailedCount = 0;
+    for (const sid of Object.keys(ui.runningSessionIds)) {
+      if (sid !== activeSessionId) backgroundRunningCount += 1;
+    }
+    for (const [sid, status] of Object.entries(ui.unreadBySession)) {
+      if (sid === activeSessionId || ui.runningSessionIds[sid]) continue;
+      if (status === 'failed') unreadFailedCount += 1;
+      else unreadCompletedCount += 1;
+    }
+    return { backgroundRunningCount, unreadCompletedCount, unreadFailedCount };
+  }, [ui.runningSessionIds, ui.unreadBySession, activeSessionId]);
+
+  const activeSessionMessages = ui.activeSession?.messages;
+  const activeRecentUserPrompts = ui.activeSession?.recentUserPrompts;
+  const activeUserHistory = useMemo(
+    () => mergeSessionUserHistory(activeRecentUserPrompts, activeSessionMessages),
+    [activeRecentUserPrompts, activeSessionMessages]
+  );
+
   if (!ui.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
@@ -251,7 +289,9 @@ export default function App() {
         onToggleShowAll={ui.setShowAllWorkspacesSessions}
         sessions={ui.sessions}
         sessionsLoading={ui.sessionsLoading}
-        activeSessionId={ui.activeSession?.sessionId || null}
+        runningSessionIds={ui.runningSessionIds}
+        unreadBySession={ui.unreadBySession}
+        activeSessionId={activeSessionId}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
         onCreateSession={() => {
           ui.startDraftSession();
@@ -265,7 +305,7 @@ export default function App() {
         searchInputRef={searchInputRef}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopBar
           status={ui.status}
           usage={displayUsageState.usage}
@@ -279,16 +319,17 @@ export default function App() {
           sessionTitle={ui.activeSession?.title || ''}
           wsConnected={ui.wsConnected}
           dark={dark}
-          soundEnabled={ui.soundEnabled}
+          soundVolume={ui.soundVolume}
+          desktopNotificationsEnabled={ui.desktopNotificationsEnabled}
           pendingPermissionCount={ui.globalPermissions.length + ui.globalElicitations.length}
+          backgroundRunningCount={sidebarBadgeCounts.backgroundRunningCount}
+          unreadCompletedCount={sidebarBadgeCounts.unreadCompletedCount}
+          unreadFailedCount={sidebarBadgeCounts.unreadFailedCount}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onToggleDark={() => setDark((v) => !v)}
-          onToggleSound={() => ui.setSoundEnabled((v) => !v)}
-          onOpenGitDrawer={() => {
-            if (activeCwd) void ui.refreshGitStatus(activeCwd);
-            setGitDrawerMounted(true);
-            setGitDrawerOpen(true);
-          }}
+          onChangeSoundVolume={ui.setSoundVolume}
+          onChangeDesktopNotificationsEnabled={ui.setDesktopNotificationsEnabled}
+          onOpenGitDrawer={() => openGitDrawer()}
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
@@ -309,6 +350,58 @@ export default function App() {
           </div>
         )}
 
+        {ui.backgroundNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="agy-pop-down pointer-events-auto absolute top-21 right-3 left-3 z-40 flex items-center gap-2.5 rounded-2xl border border-slate-300/90 bg-white/95 px-3.5 py-2.5 text-xs shadow-xl shadow-slate-900/15 backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-black/50 sm:top-14 sm:right-4 sm:left-auto sm:w-96"
+          >
+            {ui.backgroundNotice.status === 'failed' ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                <span>
+                  {ui.backgroundNotice.status === 'failed' ? '后台会话执行出错' : '后台会话已完成'}
+                </span>
+                {ui.backgroundNotice.workspaceName && (
+                  <span className="truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                    {ui.backgroundNotice.workspaceName}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                {ui.backgroundNotice.title}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const target = ui.backgroundNotice;
+                ui.dismissBackgroundNotice();
+                if (target) void ui.openSession(target.sessionId, target.cwd);
+              }}
+              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white transition active:scale-95 ${
+                ui.backgroundNotice.status === 'failed'
+                  ? 'bg-rose-600 hover:bg-rose-500'
+                  : 'bg-indigo-600 hover:bg-indigo-500'
+              }`}
+            >
+              查看
+            </button>
+            <button
+              type="button"
+              onClick={ui.dismissBackgroundNotice}
+              className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              aria-label="关闭后台完成提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <ChatArea
             session={ui.activeSession}
@@ -322,6 +415,8 @@ export default function App() {
             onLoadOlderMessages={ui.loadOlderMessages}
             onOpenFile={openFilePreview}
             onPreviewImage={setPreviewImage}
+            isGitRepo={Boolean(ui.gitStatus?.isRepo)}
+            onOpenGitDiff={openGitDrawer}
           />
 
           <PermissionBar
@@ -347,6 +442,7 @@ export default function App() {
           configOptions={effectiveConfigOptions}
           modes={effectiveModes}
           availableCommands={effectiveCommands}
+          userHistory={activeUserHistory}
           onSend={ui.sendPrompt}
           onCancel={ui.cancelTurn}
           onSetConfig={ui.setConfigOption}
@@ -364,6 +460,7 @@ export default function App() {
           open={gitDrawerOpen}
           cwd={activeCwd}
           gitStatus={ui.gitStatus}
+          targetFile={gitTargetFile}
           onRefreshStatus={() => {
             if (activeCwd) void ui.refreshGitStatus(activeCwd);
           }}

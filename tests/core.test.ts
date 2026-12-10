@@ -12,18 +12,61 @@ import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { api, ApiError } from '../client/lib/api.js';
 import { resolveNextChatPinnedState, resolvePrependScrollAction } from '../client/lib/chatScroll.js';
-import { computeCtrlLeftAcrossNewline } from '../client/lib/composerKeys.js';
+import {
+  computeCtrlLeftAcrossNewline,
+  extractSessionUserHistory,
+  INITIAL_COMPOSER_HISTORY_STATE,
+  isCaretOnFirstLine,
+  isCaretOnLastLine,
+  mergeSessionUserHistory,
+  resolveComposerSessionSwitch,
+  stepComposerHistory,
+} from '../client/lib/composerKeys.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
-import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
+import {
+  formatToolCardTitle,
+  isCaseInsensitiveWorkspace,
+  parseFileLinkHref,
+  resolveMatchingGitFilePath,
+  toDisplayRelativePath,
+} from '../client/lib/fileLinks.js';
 import {
   computeNextQuotaTimerDelayMs,
+  DEFAULT_NOTIFICATION_VOLUME,
+  DESKTOP_NOTIFICATION_STORAGE_KEY,
   formatDuration,
   formatFullLocalTime,
   formatLiveDuration,
   formatMessageTime,
   formatResetCountdown,
+  LEGACY_SOUND_STORAGE_KEY,
+  NOTIFICATION_VOLUME_STORAGE_KEY,
+  notificationVolumeToGain,
+  parseDesktopNotificationEnabled,
+  parseNotificationVolume,
+  readStoredDesktopNotificationEnabled,
+  readStoredNotificationVolume,
   resolveDisplayUsage,
+  writeStoredDesktopNotificationEnabled,
+  writeStoredNotificationVolume,
 } from '../client/lib/format.js';
+import {
+  applySessionListRefresh,
+  applySessionRead,
+  applySessionRunState,
+  applySessionRunSync,
+  clearSessionUnread,
+  createInitialSessionActivity,
+  markSessionLocallyRunning,
+  MAX_STORED_UNREAD_SESSIONS,
+  readStoredUnreadSessions,
+  removeStoredSessionUnread,
+  syncUnreadFromStorage,
+  UNREAD_SESSIONS_STORAGE_KEY,
+  writeStoredUnreadSessions,
+} from '../client/lib/sessionActivity.js';
+import { extractTurnChangedFiles, isCompletedMutatingTool } from '../client/lib/turnChanges.js';
+import type { ChatBlock, ChatMessage, ToolCallItem } from '../shared/protocol.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
   AuthService,
@@ -2828,4 +2871,888 @@ test('resolveDisplayUsage locally restores elapsed 5H/7D buckets to 100% without
   assert.equal(freshRes.hasLocalReset, false);
   assert.equal(freshRes.nextResetAtMs, null);
   assert.equal(formatResetCountdown(bUnconsumed.resetTime, afterAllMs), '未消耗');
+});
+
+test('Notification sound volume parsing, legacy storage migration, and gain tiers', () => {
+  // 1. Direct tier parsing (case-insensitive & trimmed)
+  assert.equal(parseNotificationVolume('mute'), 'mute');
+  assert.equal(parseNotificationVolume(' LOW '), 'low');
+  assert.equal(parseNotificationVolume('Medium'), 'medium');
+  assert.equal(parseNotificationVolume('high'), 'high');
+  assert.equal(parseNotificationVolume('invalid'), DEFAULT_NOTIFICATION_VOLUME);
+  assert.equal(parseNotificationVolume(null), DEFAULT_NOTIFICATION_VOLUME);
+
+  // 2. Legacy `agy_webui_sound` migration when new key is missing or invalid
+  assert.equal(parseNotificationVolume(null, '0'), 'mute');
+  assert.equal(parseNotificationVolume(null, '1'), 'medium');
+  assert.equal(parseNotificationVolume('corrupt', '0'), 'mute');
+  // Explicit new key takes precedence over legacy key
+  assert.equal(parseNotificationVolume('high', '0'), 'high');
+  assert.equal(parseNotificationVolume('mute', '1'), 'mute');
+
+  // 3. Monotonic non-clipping gain mapping (louder than legacy 0.08 across all audible tiers)
+  const gMute = notificationVolumeToGain('mute');
+  const gLow = notificationVolumeToGain('low');
+  const gMed = notificationVolumeToGain('medium');
+  const gHigh = notificationVolumeToGain('high');
+  assert.equal(gMute, 0);
+  assert.ok(gLow > 0.08, `low gain (${gLow}) should exceed legacy 0.08`);
+  assert.ok(gLow < gMed && gMed < gHigh && gHigh <= 1);
+
+  // 4. Storage read/write & graceful fallback on throwing storage
+  const map = new Map<string, string>([[LEGACY_SOUND_STORAGE_KEY, '0']]);
+  const mockStorage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+  assert.equal(readStoredNotificationVolume(mockStorage), 'mute');
+  writeStoredNotificationVolume('high', mockStorage);
+  assert.equal(map.get(NOTIFICATION_VOLUME_STORAGE_KEY), 'high');
+  assert.equal(readStoredNotificationVolume(mockStorage), 'high');
+
+  const brokenStorage = {
+    getItem: () => {
+      throw new Error('SecurityError');
+    },
+    setItem: () => {
+      throw new Error('QuotaExceededError');
+    },
+  };
+  assert.equal(readStoredNotificationVolume(brokenStorage), DEFAULT_NOTIFICATION_VOLUME);
+  assert.doesNotThrow(() => writeStoredNotificationVolume('low', brokenStorage));
+
+  // 5. Desktop notification app-level toggle parsing & storage fallback
+  assert.equal(parseDesktopNotificationEnabled(null), true);
+  assert.equal(parseDesktopNotificationEnabled('1'), true);
+  assert.equal(parseDesktopNotificationEnabled('0'), false);
+  assert.equal(parseDesktopNotificationEnabled('false'), false);
+  assert.equal(readStoredDesktopNotificationEnabled(mockStorage), true);
+  writeStoredDesktopNotificationEnabled(false, mockStorage);
+  assert.equal(map.get(DESKTOP_NOTIFICATION_STORAGE_KEY), '0');
+  assert.equal(readStoredDesktopNotificationEnabled(mockStorage), false);
+  assert.equal(readStoredDesktopNotificationEnabled(brokenStorage), true);
+  assert.doesNotThrow(() => writeStoredDesktopNotificationEnabled(false, brokenStorage));
+});
+
+test('P1-2: sessionActivity state machine tracks concurrent running sessions, background unread badges, reconnect reconciliation, and storage persistence', () => {
+  // 1. Background completed & failed turns light up unread; cancelled & active session do not
+  let state = createInitialSessionActivity(null);
+  let res = applySessionRunState(state, { sessionId: 's-bg-ok', isRunning: true, bootId: 'b1' }, 's-active');
+  state = res.next;
+  assert.equal(state.runningIds['s-bg-ok'], true);
+  assert.equal(res.newlyUnreadStatus, null);
+
+  res = applySessionRunState(
+    state,
+    { sessionId: 's-bg-ok', isRunning: false, turnStatus: 'completed', bootId: 'b1' },
+    's-active'
+  );
+  state = res.next;
+  assert.equal(state.runningIds['s-bg-ok'], undefined);
+  assert.equal(state.unreadBySession['s-bg-ok'], 'completed');
+  assert.equal(res.newlyUnreadStatus, 'completed');
+
+  res = applySessionRunState(
+    state,
+    { sessionId: 's-bg-err', isRunning: false, turnStatus: 'failed', bootId: 'b1' },
+    's-active'
+  );
+  state = res.next;
+  assert.equal(state.unreadBySession['s-bg-err'], 'failed');
+  assert.equal(res.newlyUnreadStatus, 'failed');
+
+  res = applySessionRunState(
+    state,
+    { sessionId: 's-bg-cancel', isRunning: false, turnStatus: 'cancelled', bootId: 'b1' },
+    's-active'
+  );
+  state = res.next;
+  assert.equal(state.unreadBySession['s-bg-cancel'], undefined);
+  assert.equal(res.newlyUnreadStatus, null);
+
+  res = applySessionRunState(
+    state,
+    { sessionId: 's-active', isRunning: false, turnStatus: 'completed', bootId: 'b1' },
+    's-active'
+  );
+  state = res.next;
+  assert.equal(state.unreadBySession['s-active'], undefined);
+  assert.equal(res.newlyUnreadStatus, null);
+
+  // 2. Starting a new run on a previously unread session clears stale unread
+  res = applySessionRunState(state, { sessionId: 's-bg-ok', isRunning: true, bootId: 'b1' }, 's-active');
+  state = res.next;
+  assert.equal(state.runningIds['s-bg-ok'], true);
+  assert.equal(state.unreadBySession['s-bg-ok'], undefined);
+
+  // 3. Clearing unread on switching into session returns same ref when already clean
+  const clearedErr = clearSessionUnread(state, 's-bg-err');
+  assert.equal(clearedErr.unreadBySession['s-bg-err'], undefined);
+  assert.equal(clearSessionUnread(clearedErr, 's-bg-err'), clearedErr);
+  state = clearedErr;
+
+  // 4. Reconnect reconciliation (same bootId): sessions running before disconnect that finished in recentFinishes light up unread
+  state = markSessionLocallyRunning(state, 's-recon-fail');
+  state = markSessionLocallyRunning(state, 's-recon-cancel');
+  state = applySessionRunSync(
+    state,
+    {
+      runningSessionIds: ['s-other-device'],
+      recentFinishes: [
+        { sessionId: 's-bg-ok', turnStatus: 'completed', finishedAt: '2026-12-07T10:00:00Z' },
+        { sessionId: 's-recon-fail', turnStatus: 'failed', finishedAt: '2026-12-07T10:00:01Z' },
+        { sessionId: 's-recon-cancel', turnStatus: 'cancelled', finishedAt: '2026-12-07T10:00:02Z' },
+        { sessionId: 's-historical', turnStatus: 'completed', finishedAt: '2026-12-07T09:00:00Z' },
+      ],
+      bootId: 'b1',
+    },
+    's-active'
+  );
+  assert.deepEqual(state.runningIds, { 's-other-device': true });
+  assert.equal(state.unreadBySession['s-bg-ok'], 'completed');
+  assert.equal(state.unreadBySession['s-recon-fail'], 'failed');
+  assert.equal(state.unreadBySession['s-recon-cancel'], undefined);
+  assert.equal(state.unreadBySession['s-historical'], undefined, 'Unobserved historical finishes must not become unread');
+
+  // 5. Cross-bootId server restart sync does NOT fabricate unread for stale runningIds
+  state = applySessionRunSync(
+    state,
+    {
+      runningSessionIds: [],
+      recentFinishes: [{ sessionId: 's-other-device', turnStatus: 'completed', finishedAt: '2026-12-07T10:05:00Z' }],
+      bootId: 'b2',
+    },
+    's-active'
+  );
+  assert.equal(state.bootId, 'b2');
+  assert.equal(state.unreadBySession['s-other-device'], undefined);
+
+  // 6. List refresh preserves unread & cross-workspace runningIds on single-workspace refresh, prunes orphans on all-workspaces refresh
+  state = markSessionLocallyRunning(state, 's-other-ws');
+  const singleWsRefreshed = applySessionListRefresh(
+    state,
+    [
+      {
+        sessionId: 's-bg-ok',
+        cwd: '/ws1',
+        normalizedCwd: '/ws1',
+        workspaceName: 'ws1',
+        title: 'OK',
+        updatedAt: '',
+        isTrustedWorkspace: true,
+        isRunning: false,
+      },
+    ],
+    { isAllWorkspaces: false, activeSessionId: 's-active' }
+  );
+  assert.equal(singleWsRefreshed.unreadBySession['s-bg-ok'], 'completed');
+  assert.equal(singleWsRefreshed.runningIds['s-other-ws'], true);
+
+  const allWsRefreshed = applySessionListRefresh(
+    singleWsRefreshed,
+    [
+      {
+        sessionId: 's-bg-ok',
+        cwd: '/ws1',
+        normalizedCwd: '/ws1',
+        workspaceName: 'ws1',
+        title: 'OK',
+        updatedAt: '',
+        isTrustedWorkspace: true,
+        isRunning: false,
+      },
+    ],
+    { isAllWorkspaces: true, activeSessionId: 's-active' }
+  );
+  assert.equal(allWsRefreshed.unreadBySession['s-bg-ok'], 'completed');
+  assert.equal(allWsRefreshed.unreadBySession['s-recon-fail'], undefined);
+  assert.equal(allWsRefreshed.runningIds['s-other-ws'], undefined);
+
+  // 7. Storage persistence, max cap pruning, empty cleanup, and corrupt/throwing fallback
+  const kv = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => kv.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      kv.set(k, v);
+    },
+    removeItem: (k: string) => {
+      kv.delete(k);
+    },
+  };
+  const oversized: Record<string, 'completed' | 'failed'> = {};
+  for (let i = 0; i < MAX_STORED_UNREAD_SESSIONS + 10; i++) {
+    oversized[`s-${i}`] = i % 2 === 0 ? 'completed' : 'failed';
+  }
+  writeStoredUnreadSessions(oversized, mockStorage);
+  const restored = readStoredUnreadSessions(mockStorage);
+  assert.equal(Object.keys(restored).length, MAX_STORED_UNREAD_SESSIONS);
+  assert.equal(restored['s-0'], undefined);
+  assert.equal(restored[`s-${MAX_STORED_UNREAD_SESSIONS + 9}`], 'failed');
+
+  writeStoredUnreadSessions({}, mockStorage);
+  assert.equal(kv.has(UNREAD_SESSIONS_STORAGE_KEY), false);
+
+  kv.set(UNREAD_SESSIONS_STORAGE_KEY, '{bad-json');
+  assert.deepEqual(readStoredUnreadSessions(mockStorage), {});
+
+  // 8. Cross-tab sync: visible active tab suppresses/clears unread written by sibling tab, and sibling tab clears on storage sync
+  writeStoredUnreadSessions({ 's-a': 'completed', 's-other': 'failed' }, mockStorage);
+  const tabAState = createInitialSessionActivity(null);
+  const tabASynced = syncUnreadFromStorage(
+    tabAState,
+    readStoredUnreadSessions(mockStorage),
+    { activeSessionId: 's-a', isDocumentVisible: true }
+  );
+  assert.equal(tabASynced.shouldClearActiveInStorage, true);
+  assert.equal(tabASynced.next.unreadBySession['s-a'], undefined);
+  assert.equal(tabASynced.next.unreadBySession['s-other'], 'failed');
+
+  assert.equal(removeStoredSessionUnread('s-a', mockStorage), true);
+  assert.equal(removeStoredSessionUnread('s-a', mockStorage), false);
+  const tabBState = {
+    runningIds: {},
+    unreadBySession: { 's-a': 'completed' as const, 's-other': 'failed' as const },
+    bootId: 'b1',
+  };
+  const tabBSynced = syncUnreadFromStorage(
+    tabBState,
+    readStoredUnreadSessions(mockStorage),
+    { activeSessionId: 's-b', isDocumentVisible: true }
+  );
+  assert.equal(tabBSynced.next.unreadBySession['s-a'], undefined);
+  assert.equal(tabBSynced.next.unreadBySession['s-other'], 'failed');
+
+  // 9. Cross-device server `session_read` & `recentReads` sync clears unread only when readAt >= finishedAt
+  let mobileState = createInitialSessionActivity(null);
+  mobileState = applySessionRunState(
+    mobileState,
+    {
+      sessionId: 's-x',
+      isRunning: false,
+      turnStatus: 'completed',
+      updatedAt: '2026-12-07T15:00:00.000Z',
+      bootId: 'b1',
+    },
+    's-mobile-other'
+  ).next;
+  assert.equal(mobileState.unreadBySession['s-x'], 'completed');
+  // Stale read timestamp earlier than completion does NOT clear newer unread
+  mobileState = applySessionRead(mobileState, { sessionId: 's-x', readAt: '2026-12-07T14:59:59.000Z' });
+  assert.equal(mobileState.unreadBySession['s-x'], 'completed');
+  // Newer read timestamp clears unread immediately
+  mobileState = applySessionRead(mobileState, { sessionId: 's-x', readAt: '2026-12-07T15:00:05.000Z' });
+  assert.equal(mobileState.unreadBySession['s-x'], undefined);
+
+  // Offline mobile reconnect receives `recentReads` and clears sessions read on desktop while mobile slept
+  mobileState = applySessionRunState(
+    mobileState,
+    {
+      sessionId: 's-y',
+      isRunning: false,
+      turnStatus: 'completed',
+      updatedAt: '2026-12-07T15:10:00.000Z',
+      bootId: 'b1',
+    },
+    's-mobile-other'
+  ).next;
+  mobileState = applySessionRunSync(
+    mobileState,
+    {
+      runningSessionIds: [],
+      recentFinishes: [],
+      recentReads: [{ sessionId: 's-y', readAt: '2026-12-07T15:10:12.000Z' }],
+      bootId: 'b1',
+    },
+    's-mobile-other'
+  );
+  assert.equal(mobileState.unreadBySession['s-y'], undefined);
+});
+
+test('P1-3: extractTurnChangedFiles aggregates completed file mutations across tools, patches, dedup, and collapsed history', () => {
+  const cwd = 'D:\\Projects\\Demo\\agy-webui';
+  const toolBlock = (id: string, tool: Partial<ToolCallItem> & { name: string }): ChatBlock => ({
+    id,
+    kind: 'tool',
+    tool: {
+      toolCallId: id,
+      title: tool.title ?? tool.name,
+      status: 'completed',
+      ...tool,
+    },
+  });
+
+  // 1. Excludes read-only, shell, failed, cancelled, and in-progress tools
+  assert.equal(
+    isCompletedMutatingTool({ toolCallId: 'r1', name: 'read_file', title: 'Read', kind: 'read', status: 'completed' }),
+    false
+  );
+  assert.equal(
+    isCompletedMutatingTool({ toolCallId: 's1', name: 'run_command', title: 'git status', kind: 'execute', status: 'completed' }),
+    false
+  );
+  assert.equal(
+    isCompletedMutatingTool({ toolCallId: 'f1', name: 'edit_file', title: 'a.ts', kind: 'edit', status: 'failed' }),
+    false
+  );
+  assert.equal(
+    isCompletedMutatingTool({ toolCallId: 'c1', name: 'edit_file', title: 'a.ts', kind: 'edit', status: 'cancelled' }),
+    false
+  );
+  assert.equal(
+    isCompletedMutatingTool({ toolCallId: 'p1', name: 'write_file', title: 'a.ts', kind: 'write', status: 'in_progress' }),
+    false
+  );
+
+  // 2. Live multi-tool turn: write_file, edit_file (with default_api: prefix), Windows case/slash/ACP `/D:/` dedup,
+  //    editCount accumulation, net changeKind transitions, move_file, delete_file, and external path flagging
+  const liveBlocks: ChatBlock[] = [
+    toolBlock('t-read', { name: 'read_file', kind: 'read', rawInput: { Path: 'D:\\Projects\\Demo\\agy-webui\\README.md' } }),
+    toolBlock('t-exec', { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'echo hi > ignored.txt' } }),
+    toolBlock('t-fail', { name: 'edit_file', kind: 'edit', status: 'failed', rawInput: { Path: 'client/App.tsx' } }),
+    toolBlock('t-prog', { name: 'write_file', kind: 'write', status: 'in_progress', rawInput: { Path: 'client/wip.ts' } }),
+    // Create new file then edit it twice via different path representations -> created, editCount=3, startLine=42
+    toolBlock('t-create', {
+      name: 'default_api:write_file',
+      kind: 'write',
+      rawInput: { Path: 'D:\\Projects\\Demo\\agy-webui\\client\\lib\\turnChanges.ts', Content: 'export {}' },
+    }),
+    toolBlock('t-edit-1', {
+      name: 'default_api:edit_file',
+      kind: 'edit',
+      rawInput: { Path: '/D:/Projects/Demo/agy-webui/client/lib/turnChanges.ts' },
+      locations: [{ path: 'D:\\Projects\\Demo\\agy-webui\\client\\lib\\turnChanges.ts', line: 42 }],
+    }),
+    toolBlock('t-edit-2', {
+      name: 'replace_file_content',
+      kind: 'edit',
+      content: [{ type: 'diff', path: 'client/lib/TURNCHANGES.ts', oldText: 'a', newText: 'b' }],
+    }),
+    // Existing file modified then deleted -> net deleted, editCount=2
+    toolBlock('t-mod-del-1', {
+      name: 'edit_file',
+      kind: 'edit',
+      rawInput: { Path: './client/legacy.ts' },
+    }),
+    toolBlock('t-mod-del-2', {
+      name: 'delete_file',
+      kind: 'delete',
+      rawInput: { Path: 'D:\\Projects\\Demo\\agy-webui\\client\\legacy.ts' },
+    }),
+    // Deleted then recreated -> net modified, editCount=2
+    toolBlock('t-del-recreate-1', {
+      name: 'remove_file',
+      kind: 'delete',
+      rawInput: { Path: 'client/reborn.ts' },
+    }),
+    toolBlock('t-del-recreate-2', {
+      name: 'create_file',
+      kind: 'write',
+      rawInput: { Path: 'client/reborn.ts' },
+    }),
+    // write_file with Overwrite: true -> modified (not created)
+    toolBlock('t-overwrite', {
+      name: 'write_file',
+      kind: 'write',
+      rawInput: { Path: 'client/App.tsx', Overwrite: true },
+    }),
+    // move_file -> source deleted, dest created
+    toolBlock('t-move', {
+      name: 'move_file',
+      kind: 'move',
+      rawInput: { SourcePath: 'client/oldName.ts', DestinationPath: 'client/newName.ts' },
+    }),
+    // File outside workspace -> inWorkspace=false
+    toolBlock('t-ext', {
+      name: 'edit_file',
+      kind: 'edit',
+      rawInput: { Path: 'D:\\OtherRepo\\secret.ts' },
+    }),
+  ];
+
+  const liveResult = extractTurnChangedFiles(liveBlocks, cwd);
+  assert.deepEqual(
+    liveResult.map((f) => ({
+      displayPath: f.displayPath,
+      inWorkspace: f.inWorkspace,
+      changeKind: f.changeKind,
+      editCount: f.editCount,
+      startLine: f.startLine,
+    })),
+    [
+      { displayPath: 'client/lib/turnChanges.ts', inWorkspace: true, changeKind: 'created', editCount: 3, startLine: 42 },
+      { displayPath: 'client/legacy.ts', inWorkspace: true, changeKind: 'deleted', editCount: 2, startLine: undefined },
+      { displayPath: 'client/reborn.ts', inWorkspace: true, changeKind: 'modified', editCount: 2, startLine: undefined },
+      { displayPath: 'client/App.tsx', inWorkspace: true, changeKind: 'modified', editCount: 1, startLine: undefined },
+      { displayPath: 'client/oldName.ts', inWorkspace: true, changeKind: 'deleted', editCount: 1, startLine: undefined },
+      { displayPath: 'client/newName.ts', inWorkspace: true, changeKind: 'created', editCount: 1, startLine: undefined },
+      { displayPath: 'D:/OtherRepo/secret.ts', inWorkspace: false, changeKind: 'modified', editCount: 1, startLine: undefined },
+    ]
+  );
+
+  // 3. apply_patch multi-file headers + unified diff fallback
+  const patchBlocks: ChatBlock[] = [
+    toolBlock('t-patch-1', {
+      name: 'apply_patch',
+      kind: 'edit',
+      rawInput: {
+        patch: [
+          '*** Begin Patch',
+          '*** Add File: client/new.ts',
+          '+export const n = 1;',
+          '*** Update File: client/App.tsx',
+          '@@',
+          '-old',
+          '+new',
+          '*** Update File: client/movedFrom.ts',
+          '*** Move to: client/movedTo.ts',
+          '*** Delete File: client/obsolete.ts',
+          '*** End Patch',
+        ].join('\n'),
+      },
+    }),
+    toolBlock('t-patch-2', {
+      name: 'patch_file',
+      kind: 'edit',
+      rawInput: [
+        '--- /dev/null',
+        '+++ b/docs/new-guide.md',
+        '@@ -0,0 +1 @@',
+        '+hello',
+        '--- a/docs/old.md',
+        '+++ /dev/null',
+        '--- a/docs/keep.md',
+        '+++ b/docs/keep.md',
+      ].join('\n'),
+    }),
+  ];
+  const patchResult = extractTurnChangedFiles(patchBlocks, cwd);
+  assert.deepEqual(
+    patchResult.map((f) => [f.displayPath, f.changeKind]),
+    [
+      ['client/new.ts', 'created'],
+      ['client/App.tsx', 'modified'],
+      ['client/movedFrom.ts', 'deleted'],
+      ['client/movedTo.ts', 'modified'],
+      ['client/obsolete.ts', 'deleted'],
+      ['docs/new-guide.md', 'created'],
+      ['docs/old.md', 'deleted'],
+      ['docs/keep.md', 'modified'],
+    ]
+  );
+
+  // 4. Historical collapsed state (detailOmitted: true): preserved locations + title fallback + prose rejection
+  const historyBlocks: ChatBlock[] = [
+    toolBlock('h-loc', {
+      name: 'apply_patch',
+      kind: 'edit',
+      title: 'Apply multi-file patch',
+      detailOmitted: true,
+      locations: [
+        { path: 'D:\\Projects\\Demo\\agy-webui\\server\\app.ts', line: 12 },
+        { path: 'D:\\Projects\\Demo\\agy-webui\\shared\\protocol.ts' },
+      ],
+    }),
+    toolBlock('h-title-abs', {
+      name: 'edit_file',
+      kind: 'edit',
+      title: 'File D:\\Projects\\Demo\\agy-webui\\client\\components\\GitDrawer.tsx',
+      detailOmitted: true,
+    }),
+    toolBlock('h-title-rel', {
+      name: 'delete_file',
+      kind: 'delete',
+      title: 'Delete README.old.md',
+      detailOmitted: true,
+    }),
+    // Non-path prose titles must be rejected cleanly
+    toolBlock('h-prose-1', {
+      name: 'edit_file',
+      kind: 'edit',
+      title: 'Edited 3 files in repository',
+      detailOmitted: true,
+    }),
+    toolBlock('h-prose-2', {
+      name: 'edit_file',
+      kind: 'edit',
+      title: 'Apply',
+      detailOmitted: true,
+    }),
+  ];
+
+  const historyResult = extractTurnChangedFiles(historyBlocks, cwd);
+  assert.deepEqual(
+    historyResult.map((f) => ({
+      displayPath: f.displayPath,
+      changeKind: f.changeKind,
+      startLine: f.startLine,
+    })),
+    [
+      { displayPath: 'server/app.ts', changeKind: 'modified', startLine: 12 },
+      { displayPath: 'shared/protocol.ts', changeKind: 'modified', startLine: undefined },
+      { displayPath: 'client/components/GitDrawer.tsx', changeKind: 'modified', startLine: undefined },
+      { displayPath: 'README.old.md', changeKind: 'deleted', startLine: undefined },
+    ]
+  );
+});
+
+test('P1-4: Composer Up/Down per-session history extraction, boundary checks, draft restore, and paginated prepend stability', () => {
+  // 1. extractSessionUserHistory: keeps user text only, skips attachment/blank messages, collapses adjacent duplicates
+  const messages: ChatMessage[] = [
+    { id: 'u1', role: 'user', blocks: [{ id: 'b1', kind: 'text', text: 'first prompt' }] },
+    { id: 'a1', role: 'assistant', blocks: [{ id: 'b2', kind: 'text', text: 'assistant reply' }] },
+    {
+      id: 'u2-img-only',
+      role: 'user',
+      blocks: [{ id: 'b3', kind: 'image', mimeType: 'image/png', name: 'shot.png' }],
+    },
+    { id: 'u3-blank', role: 'user', blocks: [{ id: 'b4', kind: 'text', text: '   \n  ' }] },
+    { id: 'u4-dup', role: 'user', blocks: [{ id: 'b5', kind: 'text', text: 'first prompt' }] },
+    {
+      id: 'u5-multi',
+      role: 'user',
+      blocks: [
+        { id: 'b6', kind: 'text', text: 'line one' },
+        { id: 'b7', kind: 'text', text: 'line two' },
+      ],
+    },
+    { id: 'u6-repeat-non-adj', role: 'user', blocks: [{ id: 'b8', kind: 'text', text: 'first prompt' }] },
+  ];
+  assert.deepEqual(extractSessionUserHistory(messages), ['first prompt', 'line one\nline two', 'first prompt']);
+  assert.deepEqual(extractSessionUserHistory(undefined), []);
+
+  // 2. First-line / last-line boundary and selection guards
+  assert.equal(isCaretOnFirstLine('', 0, 0), true);
+  assert.equal(isCaretOnLastLine('', 0, 0), true);
+  assert.equal(isCaretOnFirstLine('single', 3, 3), true);
+  assert.equal(isCaretOnLastLine('single', 3, 3), true);
+  assert.equal(isCaretOnFirstLine('single', 0, 3), false);
+  assert.equal(isCaretOnLastLine('single', 0, 3), false);
+
+  const multi = 'aaa\nbbb\nccc';
+  assert.equal(isCaretOnFirstLine(multi, 0, 0), true);
+  assert.equal(isCaretOnFirstLine(multi, 3, 3), true);
+  assert.equal(isCaretOnFirstLine(multi, 4, 4), false);
+  assert.equal(isCaretOnLastLine(multi, 4, 4), false);
+  assert.equal(isCaretOnLastLine(multi, 7, 7), false);
+  assert.equal(isCaretOnLastLine(multi, 8, 8), true);
+  assert.equal(isCaretOnLastLine(multi, 11, 11), true);
+  // Trailing newline creates an empty second line
+  assert.equal(isCaretOnFirstLine('abc\n', 4, 4), false);
+  assert.equal(isCaretOnLastLine('abc\n', 4, 4), true);
+
+  // 3. State machine: Up/Down cycle, multi-line caret placement, draft restore, and no-op bounds
+  const history = ['oldest', 'multi line\nsecond line', 'latest'];
+  assert.equal(
+    stepComposerHistory({
+      direction: 'down',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: 'draft',
+      selectionStart: 5,
+      selectionEnd: 5,
+    }),
+    null
+  );
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history: [],
+      currentText: 'draft',
+      selectionStart: 0,
+      selectionEnd: 0,
+    }),
+    null
+  );
+
+  // Mid-multiline draft blocks ArrowUp until caret reaches line 1
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: 'draft 1\ndraft 2',
+      selectionStart: 10,
+      selectionEnd: 10,
+    }),
+    null
+  );
+
+  // ArrowUp from line 1 enters latest single-line entry (caret at end) and saves draftSnapshot
+  const step1 = stepComposerHistory({
+    direction: 'up',
+    state: INITIAL_COMPOSER_HISTORY_STATE,
+    history,
+    currentText: 'my unsent draft',
+    selectionStart: 4,
+    selectionEnd: 4,
+  });
+  assert.ok(step1);
+  assert.equal(step1.nextText, 'latest');
+  assert.equal(step1.caretPos, 'latest'.length);
+  assert.deepEqual(step1.state, { offsetFromEnd: 0, draftSnapshot: 'my unsent draft' });
+
+  // ArrowUp again recalls multi-line entry with caret placed at 0 (line 1) so consecutive ArrowUp won't trap
+  const step2 = stepComposerHistory({
+    direction: 'up',
+    state: step1.state,
+    history,
+    currentText: step1.nextText,
+    selectionStart: step1.caretPos,
+    selectionEnd: step1.caretPos,
+  });
+  assert.ok(step2);
+  assert.equal(step2.nextText, 'multi line\nsecond line');
+  assert.equal(step2.caretPos, 0);
+  assert.equal(step2.state.offsetFromEnd, 1);
+
+  // ArrowDown while caret is still on line 1 of recalled multi-line entry returns null (lets browser move to line 2)
+  assert.equal(
+    stepComposerHistory({
+      direction: 'down',
+      state: step2.state,
+      history,
+      currentText: step2.nextText,
+      selectionStart: 0,
+      selectionEnd: 0,
+    }),
+    null
+  );
+
+  // ArrowUp reaches oldest entry, then another ArrowUp returns null at top boundary
+  const step3 = stepComposerHistory({
+    direction: 'up',
+    state: step2.state,
+    history,
+    currentText: step2.nextText,
+    selectionStart: 0,
+    selectionEnd: 0,
+  });
+  assert.ok(step3);
+  assert.equal(step3.nextText, 'oldest');
+  assert.equal(step3.state.offsetFromEnd, 2);
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: step3.state,
+      history,
+      currentText: step3.nextText,
+      selectionStart: 0,
+      selectionEnd: 0,
+    }),
+    null
+  );
+
+  // Paginated prepend of older history preserves offsetFromEnd=2 (still pointing to 'oldest') and unlocks older items
+  const expandedHistory = ['even older', 'older still', ...history];
+  const stepOlder = stepComposerHistory({
+    direction: 'up',
+    state: step3.state,
+    history: expandedHistory,
+    currentText: step3.nextText,
+    selectionStart: 0,
+    selectionEnd: 0,
+  });
+  assert.ok(stepOlder);
+  assert.equal(stepOlder.nextText, 'older still');
+  assert.equal(stepOlder.state.offsetFromEnd, 3);
+
+  // ArrowDown from oldest back through multi-line places caret at end (last line) so consecutive ArrowDown flows smoothly
+  const backToMulti = stepComposerHistory({
+    direction: 'down',
+    state: step3.state,
+    history,
+    currentText: step3.nextText,
+    selectionStart: step3.nextText.length,
+    selectionEnd: step3.nextText.length,
+  });
+  assert.ok(backToMulti);
+  assert.equal(backToMulti.nextText, 'multi line\nsecond line');
+  assert.equal(backToMulti.caretPos, backToMulti.nextText.length);
+
+  const backToLatest = stepComposerHistory({
+    direction: 'down',
+    state: backToMulti.state,
+    history,
+    currentText: backToMulti.nextText,
+    selectionStart: backToMulti.caretPos,
+    selectionEnd: backToMulti.caretPos,
+  });
+  assert.ok(backToLatest);
+  assert.equal(backToLatest.nextText, 'latest');
+  assert.equal(backToLatest.state.offsetFromEnd, 0);
+
+  // ArrowDown past latest restores original draftSnapshot and exits browsing mode
+  const backToDraft = stepComposerHistory({
+    direction: 'down',
+    state: backToLatest.state,
+    history,
+    currentText: backToLatest.nextText,
+    selectionStart: backToLatest.caretPos,
+    selectionEnd: backToLatest.caretPos,
+  });
+  assert.ok(backToDraft);
+  assert.equal(backToDraft.nextText, 'my unsent draft');
+  assert.equal(backToDraft.caretPos, 'my unsent draft'.length);
+  assert.deepEqual(backToDraft.state, INITIAL_COMPOSER_HISTORY_STATE);
+
+  // 4. Manual edit exits history mode (reset to INITIAL_COMPOSER_HISTORY_STATE):
+  //    ArrowDown preserves user edit, and ArrowUp snapshots the edited text as the new draft.
+  const editedText = 'latest + custom edit';
+  assert.equal(
+    stepComposerHistory({
+      direction: 'down',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: editedText,
+      selectionStart: editedText.length,
+      selectionEnd: editedText.length,
+    }),
+    null
+  );
+  const reenter = stepComposerHistory({
+    direction: 'up',
+    state: INITIAL_COMPOSER_HISTORY_STATE,
+    history,
+    currentText: editedText,
+    selectionStart: editedText.length,
+    selectionEnd: editedText.length,
+  });
+  assert.ok(reenter);
+  assert.equal(reenter.nextText, 'latest');
+  assert.equal(reenter.state.draftSnapshot, editedText);
+
+  // 5. mergeSessionUserHistory aligns by stable message ID across tail messages, live sends, older pages, and >16KB prompts (R31-05)
+  const uMsg = (id: string, text: string): ChatMessage => ({
+    id,
+    role: 'user',
+    blocks: [{ id: `b_${id}`, kind: 'text', text }],
+  });
+  const snapEntries = [
+    { id: 'm1', text: 'p1' },
+    { id: 'm2', text: 'p2' },
+    { id: 'm3', text: 'p3' },
+    { id: 'm4', text: 'p4' },
+    { id: 'm5', text: 'p5' },
+  ];
+  assert.deepEqual(
+    mergeSessionUserHistory(snapEntries, [uMsg('m4', 'p4'), uMsg('m5', 'p5')]),
+    ['p1', 'p2', 'p3', 'p4', 'p5']
+  );
+  // Live user sends p6 after snapshot -> appends p6 cleanly
+  assert.deepEqual(
+    mergeSessionUserHistory(snapEntries, [uMsg('m4', 'p4'), uMsg('m5', 'p5'), uMsg('m6', 'p6')]),
+    ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']
+  );
+  // User loads older pages predating snapshot (p0..p6) -> uses superset loaded history
+  assert.deepEqual(
+    mergeSessionUserHistory(
+      snapEntries,
+      ['p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((p, idx) => uMsg(`m${idx}`, p))
+    ),
+    ['p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'p6']
+  );
+  // R31-05 exact repro: server snapshot skips >16KB prompt between B and C; loaded window includes it -> no duplicates or reordering
+  const longPrompt = 'L'.repeat(17_000);
+  const snapSkippingLong = [
+    { id: 'id-a', text: 'A' },
+    { id: 'id-b', text: 'B' },
+    { id: 'id-c', text: 'C' },
+    { id: 'id-d', text: 'D' },
+  ];
+  assert.deepEqual(
+    mergeSessionUserHistory(snapSkippingLong, [
+      uMsg('id-b', 'B'),
+      uMsg('id-long', longPrompt),
+      uMsg('id-c', 'C'),
+      uMsg('id-d', 'D'),
+    ]),
+    ['A', 'B', longPrompt, 'C', 'D']
+  );
+  // Even when loaded window starts right on the skipped >16KB prompt, first matching ID `id-c` preserves `[A, B]` prefix
+  assert.deepEqual(
+    mergeSessionUserHistory(snapSkippingLong, [
+      uMsg('id-long', longPrompt),
+      uMsg('id-c', 'C'),
+      uMsg('id-d', 'D'),
+    ]),
+    ['A', 'B', longPrompt, 'C', 'D']
+  );
+  // Legacy plain string[] fallback and undefined fallback
+  assert.deepEqual(mergeSessionUserHistory(['p1', 'p2', 'p3'], [uMsg('m2', 'p2'), uMsg('m3', 'p3')]), [
+    'p1',
+    'p2',
+    'p3',
+  ]);
+  assert.deepEqual(mergeSessionUserHistory(undefined, [uMsg('m4', 'p4'), uMsg('m5', 'p5')]), ['p4', 'p5']);
+
+  // 6. R31-02: switching sessions withdraws recalled history and restores original draft (while leaving normal drafts intact)
+  assert.deepEqual(
+    resolveComposerSessionSwitch({ offsetFromEnd: 0, draftSnapshot: 'unsent draft' }, 'recalled from session A'),
+    { state: INITIAL_COMPOSER_HISTORY_STATE, nextText: 'unsent draft', restoredDraft: true }
+  );
+  assert.deepEqual(
+    resolveComposerSessionSwitch({ offsetFromEnd: 1, draftSnapshot: '' }, 'recalled from session A'),
+    { state: INITIAL_COMPOSER_HISTORY_STATE, nextText: '', restoredDraft: true }
+  );
+  assert.deepEqual(
+    resolveComposerSessionSwitch(INITIAL_COMPOSER_HISTORY_STATE, 'normal user draft'),
+    { state: INITIAL_COMPOSER_HISTORY_STATE, nextText: 'normal user draft', restoredDraft: false }
+  );
+});
+
+test('R31-01 & R31-04: stale session list refresh respects protected WS updates, and GitDrawer path matching respects POSIX case sensitivity', () => {
+  // R31-01: background session finished via WS while /api/sessions was in flight; stale HTTP list still has isRunning=true
+  let state = createInitialSessionActivity(null);
+  state = applySessionRunState(
+    state,
+    { sessionId: 's-bg', isRunning: true, updatedAt: '2026-12-10T01:00:00.000Z', bootId: 'b1' },
+    's-active'
+  ).next;
+  state = applySessionRunState(
+    state,
+    { sessionId: 's-bg', isRunning: false, turnStatus: 'completed', updatedAt: '2026-12-10T01:00:05.000Z', bootId: 'b1' },
+    's-active'
+  ).next;
+  assert.equal(state.runningIds['s-bg'], undefined);
+  assert.equal(state.unreadBySession['s-bg'], 'completed');
+
+  const staleSummary = {
+    sessionId: 's-bg',
+    cwd: '/ws',
+    normalizedCwd: '/ws',
+    workspaceName: 'ws',
+    title: 'BG',
+    updatedAt: '',
+    isTrustedWorkspace: true,
+    isRunning: true,
+  };
+  const mergedProtected = applySessionListRefresh(state, [staleSummary], {
+    isAllWorkspaces: true,
+    activeSessionId: 's-active',
+    protectedSessionIds: new Set(['s-bg']),
+  });
+  assert.equal(mergedProtected.runningIds['s-bg'], undefined, 'protected finished session must not revert to running');
+  assert.equal(mergedProtected.unreadBySession['s-bg'], 'completed', 'protected unread badge must survive stale list');
+
+  // skipRunStateMerge (after mid-flight session_run_sync) leaves newer WS running/unread state untouched
+  const mergedSkipped = applySessionListRefresh(state, [staleSummary], {
+    isAllWorkspaces: true,
+    activeSessionId: 's-active',
+    skipRunStateMerge: true,
+  });
+  assert.equal(mergedSkipped.runningIds['s-bg'], undefined);
+  assert.equal(mergedSkipped.unreadBySession['s-bg'], 'completed');
+
+  // R31-04: POSIX workspace keeps exact case so clean `Foo.ts` never opens dirty `foo.ts`
+  assert.equal(isCaseInsensitiveWorkspace('/home/dev/repo'), false);
+  assert.equal(isCaseInsensitiveWorkspace('D:\\Projects\\repo'), true);
+  assert.equal(isCaseInsensitiveWorkspace('/D:/Projects/repo'), true);
+
+  const dirtyFiles = [{ status: 'M', path: 'foo.ts' }];
+  assert.equal(resolveMatchingGitFilePath('Foo.ts', dirtyFiles, '/home/dev/repo'), 'Foo.ts');
+  assert.equal(resolveMatchingGitFilePath('foo.ts', dirtyFiles, '/home/dev/repo'), 'foo.ts');
+  assert.equal(resolveMatchingGitFilePath('Foo.ts', dirtyFiles, 'D:\\Projects\\repo'), 'foo.ts');
 });

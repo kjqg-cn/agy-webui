@@ -29,7 +29,9 @@ import {
 import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from '../server/turn-metrics-store.js';
 import { WorkspaceService } from '../server/workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
+import { mergeSessionUserHistory } from '../client/lib/composerKeys.js';
 import { SessionStateVersionTracker } from '../shared/protocol.js';
+import { extractTurnChangedFiles } from '../shared/turn-changes.js';
 import { makeEmptyManagedState } from './helpers.js';
 
 test('R08 & R25: applyAcpSessionUpdate handles steering queue, cross-message tool_call_update, and initial current_mode_update', () => {
@@ -4289,6 +4291,566 @@ test('R24-01 & R24-02: post-plan thought starts a fresh timed block and non-text
     assert.equal(finalThoughts.length, 2);
     assert.ok(typeof finalThoughts[0].durationMs === 'number' && finalThoughts[0].durationMs >= 35);
     assert.ok(typeof finalThoughts[1].durationMs === 'number' && finalThoughts[1].durationMs >= 50);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2: SessionManager broadcasts global session_run_state with terminal statuses, hydrates getRunningSessionsSync, and enforces trust & WS auth guards', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p12-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    const otherWsDir = path.join(tmpDir, 'other-ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    await fs.mkdir(otherWsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir, otherWsDir] }), 'utf8');
+    const wsSvc = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: otherWsDir,
+    } as unknown as ServerConfig);
+
+    const sidA = '11111111-1111-4111-8111-111111111111';
+    const sidB = '22222222-2222-4222-8222-222222222222';
+    const sidC = '33333333-3333-4333-8333-333333333333';
+    const newIds = [sidA, sidB, sidC];
+    const promptControls = new Map<
+      string,
+      Array<{ resolve: (v: { stopReason?: string }) => void; reject: (err: Error) => void }>
+    >();
+
+    const emitter = new EventEmitter();
+    const acp = Object.assign(emitter, {
+      async request(method: string, params?: Record<string, unknown>) {
+        if (method === 'session/new') {
+          return { sessionId: newIds.shift(), configOptions: [], modes: null };
+        }
+        if (method === 'session/prompt') {
+          const sid = String(params?.sessionId || '');
+          return await new Promise<{ stopReason?: string }>((resolve, reject) => {
+            const list = promptControls.get(sid) || [];
+            list.push({ resolve, reject });
+            promptControls.set(sid, list);
+          });
+        }
+        return {};
+      },
+      async notify() {},
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.25', stderrTail: [] }),
+    });
+
+    const makeMockSocket = () => {
+      const sockEmitter = new EventEmitter();
+      const sent: Array<Record<string, unknown>> = [];
+      let closedCode: number | null = null;
+      const socket = Object.assign(sockEmitter, {
+        OPEN: 1,
+        readyState: 1,
+        send(raw: string) {
+          sent.push(JSON.parse(raw) as Record<string, unknown>);
+        },
+        close(code?: number) {
+          closedCode = code ?? 1000;
+          socket.readyState = 3;
+        },
+      });
+      return { socket: socket as unknown as WebSocket, sent, getClosedCode: () => closedCode };
+    };
+
+    const observer = makeMockSocket();
+    const revoked = makeMockSocket();
+    const revokedSet = new Set<WebSocket>([revoked.socket]);
+
+    const mgr = new SessionManager(acp as unknown as AcpClient, wsSvc, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      bootId: 'boot-p12',
+      isSocketAuthorized: (s) => !revokedSet.has(s),
+    });
+
+    mgr.registerSocket(observer.socket);
+    mgr.registerSocket(revoked.socket);
+
+    await mgr.createSession(wsDir);
+    await mgr.createSession(wsDir);
+    await mgr.createSession(wsDir);
+
+    // 1. Session A starts (with mid-turn steer) -> only one running=true broadcast, revoked WS blocked & closed 4001
+    const turnA1 = await mgr.acceptAndStartPrompt(sidA, 'First task');
+    const turnA2 = await mgr.acceptAndStartPrompt(sidA, 'Steer task');
+
+    const runEventsAfterStart = observer.sent.filter((m) => m.type === 'session_run_state');
+    assert.equal(runEventsAfterStart.length, 1);
+    assert.equal(runEventsAfterStart[0].sessionId, sidA);
+    assert.equal(runEventsAfterStart[0].isRunning, true);
+    assert.equal(runEventsAfterStart[0].bootId, 'boot-p12');
+    assert.equal(revoked.sent.length, 0);
+    assert.equal(revoked.getClosedCode(), 4001);
+
+    const midSync = mgr.getRunningSessionsSync();
+    assert.deepEqual(midSync.runningSessionIds, [sidA]);
+
+    // Resolve both prompts on A -> single completed terminal broadcast
+    for (const ctrl of promptControls.get(sidA) || []) {
+      ctrl.resolve({ stopReason: 'end_turn' });
+    }
+    await Promise.all([turnA1.completion, turnA2.completion]);
+
+    const eventsA = observer.sent.filter((m) => m.type === 'session_run_state' && m.sessionId === sidA);
+    assert.equal(eventsA.length, 2);
+    assert.equal(eventsA[1].isRunning, false);
+    assert.equal(eventsA[1].turnStatus, 'completed');
+    assert.equal(eventsA[1].workspaceName, 'ws');
+
+    const syncAfterA = mgr.getRunningSessionsSync();
+    assert.deepEqual(syncAfterA.runningSessionIds, []);
+    assert.ok(syncAfterA.recentFinishes.some((f) => f.sessionId === sidA && f.turnStatus === 'completed'));
+
+    // Cross-device markSessionRead broadcasts `session_read`, clears recentFinishes, and hydrates recentReads
+    assert.equal(mgr.markSessionRead(sidA), true);
+    const readEventsA = observer.sent.filter((m) => m.type === 'session_read' && m.sessionId === sidA);
+    assert.equal(readEventsA.length, 1);
+    const syncAfterReadA = mgr.getRunningSessionsSync();
+    assert.equal(syncAfterReadA.recentFinishes.some((f) => f.sessionId === sidA), false);
+    assert.equal(syncAfterReadA.recentReads.some((r) => r.sessionId === sidA), true);
+
+    // 2. Session B cancelled -> terminal status 'cancelled'
+    const turnB = await mgr.acceptAndStartPrompt(sidB, 'Will cancel');
+    await mgr.cancelTurn(sidB);
+    promptControls.get(sidB)?.[0]?.resolve({ stopReason: 'cancelled' });
+    await turnB.completion;
+
+    const eventsB = observer.sent.filter((m) => m.type === 'session_run_state' && m.sessionId === sidB);
+    assert.equal(eventsB.length, 2);
+    assert.equal(eventsB[1].isRunning, false);
+    assert.equal(eventsB[1].turnStatus, 'cancelled');
+
+    // 3. Session C fails via ACP disconnect -> single 'failed' broadcast (no duplicate when prompt rejects)
+    const turnC = await mgr.acceptAndStartPrompt(sidC, 'Will disconnect');
+    emitter.emit('status', { connected: false, serverName: 'ACP', version: '1.5.25', error: 'ACP exited' });
+    promptControls.get(sidC)?.[0]?.reject(new Error('ACP exited'));
+    await turnC.completion;
+
+    const eventsC = observer.sent.filter((m) => m.type === 'session_run_state' && m.sessionId === sidC);
+    assert.equal(eventsC.length, 2, 'ACP disconnect + prompt rejection must not emit duplicate terminal broadcasts');
+    assert.equal(eventsC[1].isRunning, false);
+    assert.equal(eventsC[1].turnStatus, 'failed');
+
+    // 4. Live workspace trust revocation filters getRunningSessionsSync() & blocks future broadcasts
+    const turnADuringRevoke = await mgr.acceptAndStartPrompt(sidA, 'Will be revoked mid-turn');
+    const observerCountBeforeRevoke = observer.sent.length;
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [otherWsDir] }), 'utf8');
+    const syncRevoked = mgr.getRunningSessionsSync();
+    assert.deepEqual(syncRevoked.runningSessionIds, []);
+    assert.deepEqual(syncRevoked.recentFinishes, []);
+    assert.deepEqual(syncRevoked.recentReads, []);
+    assert.equal(mgr.markSessionRead(sidA), false);
+
+    const lastCtrlA = promptControls.get(sidA)?.slice(-1)[0];
+    lastCtrlA?.resolve({ stopReason: 'end_turn' });
+    await turnADuringRevoke.completion;
+    const postRevokeRunEvents = observer.sent
+      .slice(observerCountBeforeRevoke)
+      .filter((m) => m.type === 'session_run_state');
+    assert.equal(postRevokeRunEvents.length, 0, 'Revoked workspace must never emit global session_run_state broadcasts');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-3: snapshot cloneMessage preserves bounded locations for mutating tools while stripping heavy payloads and read tool locations', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p13-snap-'));
+  try {
+    const sid = 'sess-p13-snap';
+    const manyLocations = Array.from({ length: 25 }, (_, i) => ({
+      path: path.join(tmpDir, `file-${i}.ts`),
+      line: i + 1,
+    }));
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/load') {
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tool-edit-1',
+                name: 'edit_file',
+                kind: 'edit',
+                title: 'Edit file',
+                status: 'completed',
+                rawInput: { Path: path.join(tmpDir, 'a.ts'), Content: 'big '.repeat(200) },
+                rawOutput: { ok: true },
+                content: [{ type: 'diff', path: path.join(tmpDir, 'a.ts'), oldText: 'old', newText: 'new' }],
+                locations: manyLocations,
+              },
+            },
+          });
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tool-read-1',
+                name: 'read_file',
+                kind: 'read',
+                title: 'Read file',
+                status: 'completed',
+                rawInput: { Path: path.join(tmpDir, 'b.ts') },
+                locations: [{ path: path.join(tmpDir, 'b.ts'), line: 5 }],
+              },
+            },
+          });
+          return { sessionId: sid, configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    const snap = await mgr.loadOrGetSession(sid, tmpDir);
+    const toolBlocks = snap.messages.flatMap((m) => m.blocks).filter((b) => b.kind === 'tool');
+
+    const editTool = toolBlocks.find((b) => b.tool.toolCallId === 'tool-edit-1')?.tool;
+    assert.ok(editTool);
+    assert.equal(editTool.detailOmitted, true);
+    assert.equal(editTool.rawInput, undefined);
+    assert.equal(editTool.rawOutput, undefined);
+    assert.equal(editTool.content, undefined);
+    assert.equal(editTool.locations?.length, 20, 'mutating tool locations should be bounded to 20 entries');
+    assert.deepEqual(editTool.locations?.[0], { path: path.join(tmpDir, 'file-0.ts'), line: 1 });
+
+    // Full tool detail endpoint still returns all 25 locations & rawInput
+    const fullEdit = await mgr.getToolCallDetail(sid, 'tool-edit-1', tmpDir);
+    assert.equal(fullEdit?.locations?.length, 25);
+    assert.ok(fullEdit?.rawInput);
+
+    // Non-mutating read tool must NOT keep locations in stripped snapshot
+    const readTool = toolBlocks.find((b) => b.tool.toolCallId === 'tool-read-1')?.tool;
+    assert.ok(readTool);
+    assert.equal(readTool.detailOmitted, true);
+    assert.equal(readTool.locations, undefined);
+    assert.equal(readTool.changedFiles, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R31-03: stripped snapshots and older message pages preserve apply_patch changedFiles without ACP locations', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r3103-'));
+  try {
+    const sid = 'sess-r3103';
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/load') {
+          // Turn 1 (will sit in older page when snapshot slices tail 2 messages): apply_patch with NO locations
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: 'patch files' },
+              },
+            },
+          });
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tool-patch-old',
+                name: 'apply_patch',
+                kind: 'edit',
+                title: 'Apply patch',
+                status: 'completed',
+                rawInput: {
+                  patch: [
+                    '*** Begin Patch',
+                    '*** Add File: src/a.ts',
+                    '+export const a = 1;',
+                    '*** Update File: src/b.ts',
+                    '@@',
+                    '-1',
+                    '+2',
+                    '*** End Patch',
+                  ].join('\n'),
+                },
+              },
+            },
+          });
+          // Turn 2 (in tail snapshot): apply_patch with NO locations either
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: 'second patch' },
+              },
+            },
+          });
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tool-patch-tail',
+                name: 'apply_patch',
+                kind: 'edit',
+                title: 'Apply patch',
+                status: 'completed',
+                rawInput: {
+                  patch: [
+                    '*** Begin Patch',
+                    '*** Delete File: src/old.ts',
+                    '*** End Patch',
+                  ].join('\n'),
+                },
+              },
+            },
+          });
+          return { sessionId: sid, configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    const snap = await mgr.loadOrGetSession(sid, tmpDir, false, undefined, 2);
+    assert.equal(snap.messages.length, 2);
+    const tailAssistant = snap.messages[1];
+    const tailTool = tailAssistant.blocks.find((b) => b.kind === 'tool')?.tool;
+    assert.equal(tailTool?.detailOmitted, true);
+    assert.equal(tailTool?.rawInput, undefined);
+    assert.deepEqual(
+      extractTurnChangedFiles(tailAssistant.blocks, tmpDir).map((f) => [f.displayPath, f.changeKind]),
+      [['src/old.ts', 'deleted']]
+    );
+
+    const older = await mgr.getMessagesBefore(sid, snap.messages[0].id, 10, tmpDir);
+    const olderAssistant = older.messages.find((m) => m.role === 'assistant');
+    assert.ok(olderAssistant);
+    assert.deepEqual(
+      extractTurnChangedFiles(olderAssistant.blocks, tmpDir).map((f) => [f.displayPath, f.changeKind]),
+      [
+        ['src/a.ts', 'created'],
+        ['src/b.ts', 'modified'],
+      ]
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-4 & R31-05: snapshot includes up to 20 ID-keyed recentUserPrompts and aligns cleanly across >16KB prompts', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p14-snap-'));
+  try {
+    const sid = 'sess-p14-snap';
+    const longPrompt = 'x'.repeat(17_000);
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/load') {
+          for (let i = 1; i <= 25; i++) {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: `prompt-${i}` },
+                },
+              },
+            });
+            // Inject an adjacent duplicate for prompt-24 to confirm dedup keeps newest ID
+            if (i === 24) {
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'ack-24' },
+                  },
+                },
+              });
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'user_message_chunk',
+                    content: { type: 'text', text: 'prompt-24' },
+                  },
+                },
+              });
+            }
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: `reply-${i}` },
+                },
+              },
+            });
+            // Insert an oversized (>16KB) prompt right before prompt-25 so tail window contains [prompt-24, longPrompt, prompt-25]
+            if (i === 24) {
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'user_message_chunk',
+                    content: { type: 'text', text: longPrompt },
+                  },
+                },
+              });
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'ack-long' },
+                  },
+                },
+              });
+            }
+          }
+          return { sessionId: sid, configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    const snap = await mgr.loadOrGetSession(sid, tmpDir, false, undefined, 6);
+    assert.equal(snap.messages.length, 6);
+    assert.equal(snap.hasMoreMessages, true);
+    assert.equal(snap.recentUserPrompts?.length, 20);
+    assert.equal(snap.recentUserPrompts?.[0]?.text, 'prompt-6');
+    assert.equal(snap.recentUserPrompts?.[18]?.text, 'prompt-24');
+    assert.equal(snap.recentUserPrompts?.[19]?.text, 'prompt-25');
+    assert.ok(snap.recentUserPrompts?.[19]?.id);
+
+    // Merging snapshot with tail window containing the >16KB prompt preserves exact chronological order with zero duplicates
+    const merged = mergeSessionUserHistory(snap.recentUserPrompts, snap.messages);
+    assert.equal(merged.length, 21);
+    assert.equal(merged[0], 'prompt-6');
+    assert.equal(merged[18], 'prompt-24');
+    assert.equal(merged[19], longPrompt);
+    assert.equal(merged[20], 'prompt-25');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R31-01: GET /api/sessions refreshes live isRunning flags after slow disk-size enrichment completes', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r3101-'));
+  try {
+    const sid = 'sess-r3101-bg';
+    let resolvePrompt!: (val: unknown) => void;
+    let resolveSizes!: (val: Map<string, string>) => void;
+    const sizeDeferred = new Promise<Map<string, string>>((r) => {
+      resolveSizes = r;
+    });
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: sid, configOptions: [] };
+        if (method === 'session/list') {
+          return { sessions: [{ sessionId: sid, cwd: tmpDir, title: 'BG Task', updatedAt: '2026-12-10T01:00:00Z' }] };
+        }
+        if (method === 'session/prompt') {
+          return await new Promise((r) => {
+            resolvePrompt = r;
+          });
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    await mgr.createSession(tmpDir);
+    const turn = await mgr.acceptAndStartPrompt(sid, 'work');
+
+    const auth = new AuthService('strong-r3101-token-12345678');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: '/nonexistent', processPerSession: false } as unknown as ServerConfig,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: { getConversationSizes: () => sizeDeferred } as unknown as CliBridge,
+        workspaces: fakeWorkspaces as unknown as WorkspaceService,
+        sessions: mgr,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Kick off GET /api/sessions while session is running and size lookup is still pending
+      const listFetchPromise = fetch(`${base}/api/sessions`, {
+        headers: { Authorization: 'Bearer strong-r3101-token-12345678' },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Finish the turn BEFORE size lookup finishes
+      resolvePrompt({ stopReason: 'end_turn' });
+      await turn.completion;
+      resolveSizes(new Map([[sid, '12 KB']]));
+
+      const res = await listFetchPromise;
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { sessions: Array<{ sessionId: string; isRunning?: boolean; size?: string }> };
+      assert.equal(body.sessions.length, 1);
+      assert.equal(body.sessions[0].isRunning, false, 'HTTP response must reflect live post-completion isRunning=false');
+      assert.equal(body.sessions[0].size, '12 KB');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

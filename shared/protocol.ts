@@ -157,6 +157,13 @@ export interface ImageAttachment {
 
 export type TimingSource = 'live' | 'cache' | 'transcript';
 export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed';
+export type ToolFileChangeKind = 'created' | 'modified' | 'deleted';
+
+export interface ToolChangedFileHint {
+  path: string;
+  changeKind: ToolFileChangeKind;
+  line?: number;
+}
 
 export interface ToolCallItem {
   toolCallId: string;
@@ -178,6 +185,7 @@ export interface ToolCallItem {
     content?: { type?: string; text?: string };
   }>;
   locations?: Array<{ path: string; line?: number }>;
+  changedFiles?: ToolChangedFileHint[];
   detailOmitted?: boolean;
 }
 
@@ -296,6 +304,11 @@ export interface PendingElicitation {
   createdAt: string;
 }
 
+export interface SessionUserPromptEntry {
+  id: string;
+  text: string;
+}
+
 export interface SessionSnapshot {
   sessionId: string;
   cwd: string;
@@ -312,6 +325,7 @@ export interface SessionSnapshot {
   messages: ChatMessage[];
   totalMessages?: number;
   hasMoreMessages?: boolean;
+  recentUserPrompts?: SessionUserPromptEntry[];
   pendingPermissions: PendingPermission[];
   pendingElicitations: PendingElicitation[];
   lastError?: string | null;
@@ -360,13 +374,48 @@ export type ClientWsMessage =
       action: 'accept' | 'decline' | 'cancel';
       content?: Record<string, unknown>;
     }
+  | { type: 'mark_read'; sessionId: string }
   | { type: 'sync_quota' }
   | { type: 'ping' };
+
+export interface SessionFinishNotice {
+  sessionId: string;
+  turnStatus: TurnFinishStatus;
+  finishedAt: string;
+}
+
+export interface SessionReadNotice {
+  sessionId: string;
+  readAt: string;
+}
 
 export type ServerWsMessage =
   | { type: 'pong' }
   | { type: 'session_snapshot'; snapshot: SessionSnapshot; bootId?: string }
   | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch; bootId?: string }
+  | {
+      type: 'session_run_state';
+      sessionId: string;
+      isRunning: boolean;
+      turnStatus?: TurnFinishStatus;
+      title?: string;
+      workspaceName?: string;
+      updatedAt?: string;
+      bootId?: string;
+    }
+  | {
+      type: 'session_run_sync';
+      runningSessionIds: string[];
+      recentFinishes: SessionFinishNotice[];
+      recentReads?: SessionReadNotice[];
+      bootId?: string;
+    }
+  | {
+      type: 'session_read';
+      sessionId: string;
+      readAt: string;
+      bootId?: string;
+    }
   | { type: 'permission_requested'; permission: PendingPermission }
   | { type: 'permission_resolved'; sessionId: string; requestId: string }
   | { type: 'elicitation_requested'; elicitation: PendingElicitation }

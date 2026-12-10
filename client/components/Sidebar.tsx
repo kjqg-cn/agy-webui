@@ -24,6 +24,7 @@ import {
   quotaBarClass,
   quotaColorClass,
 } from '../lib/format';
+import type { UnreadFinishStatus } from '../lib/sessionActivity';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
 const GITHUB_REPO_URL = 'https://github.com/kjqg-cn/agy-webui';
@@ -52,6 +53,8 @@ interface SidebarProps {
   onToggleShowAll: (all: boolean) => void;
   sessions: SessionSummary[];
   sessionsLoading: boolean;
+  runningSessionIds: Record<string, true>;
+  unreadBySession: Record<string, UnreadFinishStatus>;
   activeSessionId: string | null;
   onRefreshSessions: () => void;
   onCreateSession: () => void;
@@ -92,6 +95,8 @@ export function Sidebar({
   onToggleShowAll,
   sessions,
   sessionsLoading,
+  runningSessionIds,
+  unreadBySession,
   activeSessionId,
   onRefreshSessions,
   onCreateSession,
@@ -109,6 +114,25 @@ export function Sidebar({
   const wsDropdownRef = useRef<HTMLDivElement | null>(null);
   const mobileOverlayRef = useRef<HTMLDivElement | null>(null);
   const inputRef = searchInputRef || internalRef;
+
+  const otherWorkspaceActivity = useMemo<'failed' | 'completed' | 'running' | null>(() => {
+    if (showAllWorkspacesSessions) return null;
+    const listedIds = new Set(sessions.map((s) => s.sessionId));
+    let hasCompleted = false;
+    let hasRunning = false;
+    for (const [sid, status] of Object.entries(unreadBySession)) {
+      if (sid === activeSessionId || listedIds.has(sid)) continue;
+      if (status === 'failed') return 'failed';
+      hasCompleted = true;
+    }
+    for (const sid of Object.keys(runningSessionIds)) {
+      if (listedIds.has(sid)) continue;
+      hasRunning = true;
+    }
+    if (hasCompleted) return 'completed';
+    if (hasRunning) return 'running';
+    return null;
+  }, [showAllWorkspacesSessions, sessions, unreadBySession, runningSessionIds, activeSessionId]);
 
   useEffect(() => {
     const el = mobileOverlayRef.current as (HTMLDivElement & { inert?: boolean }) | null;
@@ -323,13 +347,30 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => onToggleShowAll(true)}
-              className={`rounded-md px-2 py-1 font-medium transition ${
+              className={`relative rounded-md px-2 py-1 font-medium transition ${
                 showAllWorkspacesSessions
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
+              title={
+                otherWorkspaceActivity
+                  ? '其他项目有运行中或未读的后台会话'
+                  : '查看全部受信任项目的历史会话'
+              }
             >
               全部项目
+              {otherWorkspaceActivity && (
+                <span
+                  aria-label="其他项目有新动态"
+                  className={`absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full ${
+                    otherWorkspaceActivity === 'failed'
+                      ? 'bg-rose-500'
+                      : otherWorkspaceActivity === 'completed'
+                        ? 'bg-emerald-500'
+                        : 'animate-pulse bg-sky-400'
+                  }`}
+                />
+              )}
             </button>
           </div>
 
@@ -371,6 +412,9 @@ export function Sidebar({
           <div className="space-y-1">
             {filteredSessions.map((s) => {
               const isActive = s.sessionId === activeSessionId;
+              const isRunning = Boolean(runningSessionIds[s.sessionId] ?? s.isRunning);
+              const pendingCount = (s.pendingPermissionCount || 0) + (s.pendingElicitationCount || 0);
+              const unreadStatus = !isActive && !isRunning ? unreadBySession[s.sessionId] : undefined;
               return (
                 <a
                   key={s.sessionId}
@@ -389,13 +433,40 @@ export function Sidebar({
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <span className="line-clamp-2 text-xs font-medium leading-snug">
+                    <span
+                      className={`line-clamp-2 text-xs leading-snug ${
+                        unreadStatus ? 'font-semibold text-slate-900 dark:text-white' : 'font-medium'
+                      }`}
+                    >
                       {s.title}
                     </span>
                     <div className="flex shrink-0 items-center gap-1 pt-0.5">
-                      {s.isRunning && <Loader2 className="h-3 w-3 animate-spin text-sky-400" />}
-                      {(s.pendingPermissionCount || 0) + (s.pendingElicitationCount || 0) > 0 && (
-                        <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                      {pendingCount > 0 && (
+                        <span
+                          title={`有 ${pendingCount} 项待审批或待回答`}
+                          aria-label={`有 ${pendingCount} 项待审批或待回答`}
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+                        </span>
+                      )}
+                      {isRunning && (
+                        <span title="正在后台运行" aria-label="正在运行">
+                          <Loader2 className="h-3 w-3 animate-spin text-sky-500 dark:text-sky-400" />
+                        </span>
+                      )}
+                      {unreadStatus === 'failed' && (
+                        <span
+                          className="h-2 w-2 rounded-full bg-rose-500 ring-2 ring-rose-500/20"
+                          title="后台执行出错（未读）"
+                          aria-label="后台执行出错（未读）"
+                        />
+                      )}
+                      {unreadStatus === 'completed' && (
+                        <span
+                          className="h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20"
+                          title="后台已完成（未读）"
+                          aria-label="后台已完成（未读）"
+                        />
                       )}
                     </div>
                   </div>
