@@ -477,6 +477,46 @@ export interface CliCommandResult {
   response: string;
   data?: unknown;
   error?: string;
+  source?: 'local' | 'cli';
+  fetchedAt?: string;
+}
+
+export interface PluginInfo {
+  name: string;
+  enabled: boolean;
+  version?: string;
+  source?: string;
+  path?: string;
+  skills?: string[];
+  agents?: string[];
+  hooks?: string[];
+}
+
+export interface PluginToggleResponse {
+  ok: true;
+  plugin?: PluginInfo;
+  result: CliCommandResult;
+}
+
+export type McpServerStatus = 'enabled' | 'disabled' | 'unknown';
+
+export interface McpServerInfo {
+  name: string;
+  type: string;
+  status: McpServerStatus;
+  target: string;
+}
+
+export interface McpListResponse {
+  servers: McpServerInfo[];
+  raw: string;
+  parseFailed: boolean;
+  fetchedAt: string;
+}
+
+export interface McpToggleResponse extends McpListResponse {
+  ok: true;
+  server?: McpServerInfo;
 }
 
 export type SelfUpdateRestartMode = 'exit' | 'spawn';
@@ -664,6 +704,7 @@ export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
   { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },
   { name: 'config', description: '查看当前 settings.json 配置（已脱敏）', source: 'webui', aliases: ['settings'] },
+  { name: 'mcp', description: '管理 MCP 服务器列表与启停状态', source: 'webui' },
   { name: 'permissions', description: '查看当前 allow / deny / ask 权限规则', source: 'webui' },
   { name: 'skills', description: '列出所有可用 Skills', source: 'webui' },
   { name: 'agents', description: '列出自定义 Agents', source: 'webui' },

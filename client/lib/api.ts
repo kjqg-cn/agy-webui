@@ -5,6 +5,9 @@ import type {
   ClientWsMessage,
   FilePreviewResponse,
   GitStatusSummary,
+  McpListResponse,
+  McpToggleResponse,
+  PluginToggleResponse,
   ServerWsMessage,
   SessionMessagesPage,
   SessionSnapshot,
@@ -128,10 +131,83 @@ export const api = {
     fetchJson<UsageSummary>(`/api/usage${refresh ? '?refresh=1' : ''}`),
   getConfig: () =>
     fetchJson<{ settingsPath: string; settings: Record<string, unknown> }>('/api/config'),
-  runCliCommand: (cmd: string, refresh = false) =>
-    fetchJson<CliCommandResult>(
-      `/api/cli/${encodeURIComponent(cmd)}${refresh ? '?refresh=1' : ''}`
-    ),
+  runCliCommand: (cmd: string, refresh = false, source?: 'cli') => {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', '1');
+    if (source === 'cli') params.set('source', 'cli');
+    const qs = params.toString();
+    return fetchJson<CliCommandResult>(
+      `/api/cli/${encodeURIComponent(cmd)}${qs ? `?${qs}` : ''}`
+    );
+  },
+  setPluginEnabled: async (
+    name: string,
+    enabled: boolean,
+    timeoutMs = 20_000
+  ): Promise<PluginToggleResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<PluginToggleResponse>(
+        `/api/plugins/${encodeURIComponent(name)}/${enabled ? 'enable' : 'disable'}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(enabled ? '启用插件超时，请刷新确认状态' : '停用插件超时，请刷新确认状态', {
+          cause: err,
+        });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  listMcpServers: async (refresh = false, timeoutMs = 20_000): Promise<McpListResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<McpListResponse>(`/api/mcp${refresh ? '?refresh=1' : ''}`, {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('读取 MCP 服务器列表超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  setMcpServerEnabled: async (
+    name: string,
+    enabled: boolean,
+    timeoutMs = 20_000
+  ): Promise<McpToggleResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<McpToggleResponse>(
+        `/api/mcp/${encodeURIComponent(name)}/${enabled ? 'enable' : 'disable'}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(enabled ? '启用 MCP 服务器超时，请刷新确认状态' : '停用 MCP 服务器超时，请刷新确认状态', {
+          cause: err,
+        });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
   listSessions: (workspace?: string, refresh = false) => {
     const params = new URLSearchParams();
     if (workspace) params.set('workspace', workspace);

@@ -259,3 +259,141 @@
 .safe-pb {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
+
+/* Syntax highlighting tokens (light & dark synchronized for MarkdownContent & FileViewerDrawer) */
+.agy-hl-comment,
+.agy-hl-quote {
+  color: #64748b;
+  font-style: italic;
+}
+
+.agy-hl-keyword,
+.agy-hl-selector-tag,
+.agy-hl-meta-keyword,
+.agy-hl-doctag {
+  color: #7c3aed;
+}
+
+.agy-hl-string,
+.agy-hl-regexp,
+.agy-hl-addition {
+  color: #047857;
+}
+
+.agy-hl-number,
+.agy-hl-literal,
+.agy-hl-symbol,
+.agy-hl-bullet,
+.agy-hl-variable,
+.agy-hl-template-variable {
+  color: #b45309;
+}
+
+.agy-hl-title,
+.agy-hl-section,
+.agy-hl-function,
+.agy-hl-class {
+  color: #1d4ed8;
+}
+
+.agy-hl-built_in,
+.agy-hl-type,
+.agy-hl-attr,
+.agy-hl-attribute,
+.agy-hl-property,
+.agy-hl-params,
+.agy-hl-selector-class,
+.agy-hl-selector-id {
+  color: #0369a1;
+}
+
+.agy-hl-tag,
+.agy-hl-name {
+  color: #0f766e;
+}
+
+.agy-hl-deletion {
+  color: #be123c;
+}
+
+.agy-hl-meta {
+  color: #4f46e5;
+}
+
+.agy-hl-subst {
+  color: #1e293b;
+}
+
+.agy-hl-emphasis {
+  font-style: italic;
+}
+
+.agy-hl-strong {
+  font-weight: 600;
+}
+
+.dark .agy-hl-comment,
+.dark .agy-hl-quote {
+  color: #64748b;
+}
+
+.dark .agy-hl-keyword,
+.dark .agy-hl-selector-tag,
+.dark .agy-hl-meta-keyword,
+.dark .agy-hl-doctag {
+  color: #c084fc;
+}
+
+.dark .agy-hl-string,
+.dark .agy-hl-regexp,
+.dark .agy-hl-addition {
+  color: #34d399;
+}
+
+.dark .agy-hl-number,
+.dark .agy-hl-literal,
+.dark .agy-hl-symbol,
+.dark .agy-hl-bullet,
+.dark .agy-hl-variable,
+.dark .agy-hl-template-variable {
+  color: #fbbf24;
+}
+
+.dark .agy-hl-title,
+.dark .agy-hl-section,
+.dark .agy-hl-function,
+.dark .agy-hl-class {
+  color: #60a5fa;
+}
+
+.dark .agy-hl-built_in,
+.dark .agy-hl-type,
+.dark .agy-hl-attr,
+.dark .agy-hl-attribute,
+.dark .agy-hl-property,
+.dark .agy-hl-params,
+.dark .agy-hl-selector-class,
+.dark .agy-hl-selector-id {
+  color: #38bdf8;
+}
+
+.dark .agy-hl-tag,
+.dark .agy-hl-name {
+  color: #2dd4bf;
+}
+
+.dark .agy-hl-deletion {
+  color: #fb7185;
+}
+
+.dark .agy-hl-meta {
+  color: #818cf8;
+}
+
+.dark .agy-hl-subst {
+  color: #e2e8f0;
+}
+
+.agy-mermaid-host svg {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}

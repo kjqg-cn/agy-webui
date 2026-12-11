@@ -4,6 +4,8 @@ import type { FilePreviewRequest, FilePreviewResponse } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { toDisplayRelativePath } from '../lib/fileLinks';
+import { useHighlightedLines } from '../lib/highlightLoader';
+import { inferHighlightLanguageFromPath } from '../lib/highlightMeta';
 import { MarkdownContent } from './MarkdownContent';
 
 const MAX_HISTORY_ENTRIES = 30;
@@ -440,6 +442,17 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
     return data.content.split(/\r?\n/);
   }, [data]);
 
+  const inferredLang = useMemo(
+    () => (data && !renderMd ? inferHighlightLanguageFromPath(data.displayPath || data.path) : null),
+    [data, renderMd]
+  );
+
+  const highlightedLines = useHighlightedLines(
+    data && !renderMd ? data.content : '',
+    inferredLang || undefined,
+    'fileviewer'
+  );
+
   const lineLabel = activeRequest?.startLine
     ? activeRequest.endLine && activeRequest.endLine !== activeRequest.startLine
       ? `L${activeRequest.startLine}-${activeRequest.endLine}`
@@ -630,6 +643,8 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
                   lineNum <= (activeRequest.endLine ?? activeRequest.startLine);
                 const isFirstHighlight = activeRequest?.startLine !== undefined && lineNum === activeRequest.startLine;
 
+                const lineTokens = highlightedLines?.[idx];
+
                 return (
                   <div
                     key={lineNum}
@@ -649,7 +664,19 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
                     >
                       {lineNum}
                     </span>
-                    <span className="whitespace-pre">{lineText || ' '}</span>
+                    <span className="whitespace-pre">
+                      {lineTokens && lineTokens.length > 0
+                        ? lineTokens.map((tok, tokIdx) =>
+                            tok.className ? (
+                              <span key={tokIdx} className={tok.className}>
+                                {tok.text}
+                              </span>
+                            ) : (
+                              <React.Fragment key={tokIdx}>{tok.text}</React.Fragment>
+                            )
+                          )
+                        : lineText || ' '}
+                    </span>
                   </div>
                 );
               })}

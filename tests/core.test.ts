@@ -30,6 +30,19 @@ import {
   resolveMatchingGitFilePath,
   toDisplayRelativePath,
 } from '../client/lib/fileLinks.js';
+import { highlightCodeToLines } from '../client/lib/codeHighlight.js';
+import {
+  CODE_BLOCK_MAX_CHARS,
+  FILE_VIEWER_MAX_LINES,
+  inferHighlightLanguageFromPath,
+  isMermaidLanguage,
+  MERMAID_MAX_CHARS,
+  normalizeHighlightLanguage,
+  parseHljsHtmlToLines,
+  sanitizeMermaidSvg,
+  shouldHighlightCode,
+  shouldRenderMermaid,
+} from '../client/lib/highlightMeta.js';
 import {
   computeNextQuotaTimerDelayMs,
   DEFAULT_NOTIFICATION_VOLUME,
@@ -93,6 +106,18 @@ import {
   extractCliPermissionRules,
   type CliPermissionRules,
 } from '../server/permission-policy.js';
+import {
+  getInfoToggleImpact,
+  matchesSearchQuery,
+  parseAgentsResult,
+  parseChangelogResult,
+  parseHelpResult,
+  parseHooksResult,
+  parsePermissionsResult,
+  parsePluginsResult,
+  parseSkillsResult,
+  splitInlineCodeSegments,
+} from '../client/lib/infoParsers.js';
 import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js';
 import { SessionManager } from '../server/session-manager.js';
 import {
@@ -3755,4 +3780,364 @@ test('R31-01 & R31-04: stale session list refresh respects protected WS updates,
   assert.equal(resolveMatchingGitFilePath('Foo.ts', dirtyFiles, '/home/dev/repo'), 'Foo.ts');
   assert.equal(resolveMatchingGitFilePath('foo.ts', dirtyFiles, '/home/dev/repo'), 'foo.ts');
   assert.equal(resolveMatchingGitFilePath('Foo.ts', dirtyFiles, 'D:\\Projects\\repo'), 'foo.ts');
+});
+
+test('P2-1: syntax highlighting language mapping, multi-line token parser, degradation limits, and Mermaid SVG sanitizer', () => {
+  // 1. Language alias normalization and file path inference
+  assert.equal(normalizeHighlightLanguage('tsx'), 'typescript');
+  assert.equal(normalizeHighlightLanguage('language-ps1'), 'powershell');
+  assert.equal(normalizeHighlightLanguage('yml'), 'yaml');
+  assert.equal(normalizeHighlightLanguage('unknown_lang_xyz'), null);
+  assert.equal(isMermaidLanguage('mermaid'), true);
+  assert.equal(isMermaidLanguage('language-MERMAID'), true);
+  assert.equal(isMermaidLanguage('typescript'), false);
+
+  assert.equal(inferHighlightLanguageFromPath('D:\\repo\\client\\App.tsx'), 'typescript');
+  assert.equal(inferHighlightLanguageFromPath('/home/dev/Dockerfile.prod'), 'dockerfile');
+  assert.equal(inferHighlightLanguageFromPath('Makefile'), 'makefile');
+  assert.equal(inferHighlightLanguageFromPath('.gitignore'), 'ini');
+  assert.equal(inferHighlightLanguageFromPath('scripts/deploy.ps1'), 'powershell');
+  assert.equal(inferHighlightLanguageFromPath('README'), null);
+
+  // 2. Performance degradation thresholds
+  assert.equal(shouldHighlightCode('const x = 1;', 'codeblock'), true);
+  assert.equal(shouldHighlightCode('a'.repeat(CODE_BLOCK_MAX_CHARS + 1), 'codeblock'), false);
+  assert.equal(shouldHighlightCode('a\n'.repeat(FILE_VIEWER_MAX_LINES + 2), 'fileviewer'), false);
+  assert.equal(shouldRenderMermaid('graph TD\nA-->B'), true);
+  assert.equal(shouldRenderMermaid('a'.repeat(MERMAID_MAX_CHARS + 1)), false);
+
+  // 3. Safe hljs HTML -> per-line React tokens (carries open span across newlines, decodes entities, refuses unknown tags)
+  const parsed = parseHljsHtmlToLines(
+    '<span class="hljs-comment">/* line 1\nline 2 &amp; &lt;tag&gt; */</span>\n<span class="hljs-keyword evil-class">const</span> x = <img onerror=alert(1)>'
+  );
+  assert.equal(parsed.length, 3);
+  assert.deepEqual(parsed[0], [{ text: '/* line 1', className: 'agy-hl-comment' }]);
+  assert.deepEqual(parsed[1], [{ text: 'line 2 & <tag> */', className: 'agy-hl-comment' }]);
+  // Only valid `hljs-*` class survives (`evil-class` stripped), and unexpected `<img ...>` stays literal text
+  assert.deepEqual(parsed[2], [
+    { text: 'const', className: 'agy-hl-keyword' },
+    { text: ' x = <img onerror=alert(1)>' },
+  ]);
+
+  // Real highlight.js integration across multi-line TypeScript comments and HTML characters
+  const tsLines = highlightCodeToLines('/* a\nb */\nconst html = "<script>1</script>";', 'tsx');
+  assert.ok(tsLines);
+  assert.equal(tsLines.length, 3);
+  assert.equal(tsLines[0][0].className, 'agy-hl-comment');
+  assert.equal(tsLines[1][0].className, 'agy-hl-comment');
+  assert.equal(
+    tsLines[2].map((t) => t.text).join(''),
+    'const html = "<script>1</script>";'
+  );
+
+  // 4. Mermaid SVG sanitizer defense-in-depth
+  assert.equal(sanitizeMermaidSvg('<div>not svg</div>'), null);
+  const hostileSvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">',
+    '<style>@import url("https://evil.example/x.css"); .node { fill: red; }</style>',
+    '<script>alert(1)</script>',
+    '<a xlink:href="javascript:alert(2)" onclick="alert(3)"><text>Node</text></a>',
+    '<iframe src="https://evil.example"></iframe>',
+    '</svg>',
+  ].join('');
+  const cleanSvg = sanitizeMermaidSvg(hostileSvg);
+  assert.ok(cleanSvg);
+  assert.equal(/<script/i.test(cleanSvg), false);
+  assert.equal(/<iframe/i.test(cleanSvg), false);
+  assert.equal(/onload|onclick/i.test(cleanSvg), false);
+  assert.equal(/javascript:/i.test(cleanSvg), false);
+  assert.equal(/@import/i.test(cleanSvg), false);
+  assert.ok(cleanSvg.includes('<text>Node</text>'));
+});
+
+test('P2-3: InfoModal structured parsers handle data, text/TSV fallbacks, empty states, malformed fallbacks, and search filtering', () => {
+  // 1. Permissions: structured data, TSV fallback, empty, and malformed
+  const permData = parsePermissionsResult({
+    command: 'permissions',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      settingsPath: 'C:\\Users\\demo\\.gemini\\antigravity-cli\\settings.json',
+      approvalMode: 'auto-edit',
+      permissions: [{ scope: 'global', allow: ['read_file(*)'], deny: ['read_file(*.env*)'], ask: ['command(git push*)'] }],
+    },
+  });
+  assert.equal(permData.ok, true);
+  assert.equal(permData.approvalMode, 'auto-edit');
+  assert.equal(permData.deny.length, 1);
+  assert.equal(permData.ask.length, 1);
+  assert.equal(permData.allow.length, 1);
+  assert.equal(permData.totalCount, 3);
+
+  const permTsv = parsePermissionsResult({
+    command: 'permissions',
+    status: 'SUCCESS',
+    response: 'global\tallow\twrite_file(*)\nglobal\tdeny\tread_file(*.pem)\n',
+  });
+  assert.equal(permTsv.ok, true);
+  assert.equal(permTsv.allow[0].rule, 'write_file(*)');
+  assert.equal(permTsv.deny[0].rule, 'read_file(*.pem)');
+
+  assert.equal(parsePermissionsResult({ command: 'permissions', status: 'SUCCESS', response: '' }).totalCount, 0);
+  assert.equal(
+    parsePermissionsResult({ command: 'permissions', status: 'SUCCESS', response: 'unstructured error text' }).ok,
+    false
+  );
+
+  // 2. Skills: structured data (builtin / plugin / manual-only), TSV fallback, empty, and malformed
+  const skillsData = parseSkillsResult({
+    command: 'skills',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      skills: [
+        {
+          name: 'polyglot-dev-kit:polyglot-verify',
+          description: 'Minimal targeted tests',
+          path: 'C:\\Users\\demo\\.gemini\\config\\plugins\\polyglot-dev-kit\\skills\\polyglot-verify\\SKILL.md',
+          plugin: 'polyglot-dev-kit',
+          builtin: false,
+          model_invocable: true,
+        },
+        {
+          name: 'swarm',
+          description: 'Run a swarm',
+          builtin: true,
+          model_invocable: false,
+        },
+      ],
+    },
+  });
+  assert.equal(skillsData.ok, true);
+  assert.equal(skillsData.items.length, 2);
+  assert.equal(skillsData.items[0].sourceKind, 'plugin');
+  assert.equal(skillsData.items[0].sourceLabel, '插件: polyglot-dev-kit');
+  assert.equal(skillsData.items[1].sourceKind, 'builtin');
+  assert.equal(skillsData.items[1].modelInvocable, false);
+
+  const skillsTsv = parseSkillsResult({
+    command: 'skills',
+    status: 'SUCCESS',
+    response: 'polyglot-dev-kit:polyglot-verify\tVerify code\n',
+  });
+  assert.equal(skillsTsv.ok, true);
+  assert.equal(skillsTsv.items[0].plugin, 'polyglot-dev-kit');
+
+  assert.deepEqual(parseSkillsResult({ command: 'skills', status: 'SUCCESS', response: '(无内容)' }), {
+    ok: true,
+    items: [],
+  });
+  assert.equal(parseSkillsResult({ command: 'skills', status: 'SUCCESS', response: 'not-tab-separated' }).ok, false);
+
+  // 3. Hooks: structured data, 6-column TSV fallback (grouping multiple rows), empty, and malformed
+  const hooksData = parseHooksResult({
+    command: 'hooks',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      hooks: [
+        {
+          name: 'workspace-stack-detector',
+          enabled: true,
+          source: 'C:\\Users\\demo\\.gemini\\config\\plugins\\polyglot-dev-kit\\hooks.json',
+          actions: [{ event: 'SessionStart', type: 'command', command: 'node ./scripts/detect-stack.mjs', timeout_seconds: 5 }],
+        },
+      ],
+    },
+  });
+  assert.equal(hooksData.ok, true);
+  assert.equal(hooksData.items[0].actions[0].timeoutSeconds, 5);
+
+  const hooksTsv = parseHooksResult({
+    command: 'hooks',
+    status: 'SUCCESS',
+    response: [
+      'guard\tenabled\tPreToolUse\trun_command\tcommand\tnode check.mjs',
+      'guard\tenabled\tPostToolUse\t-\tcommand\tnode audit.mjs',
+    ].join('\n'),
+  });
+  assert.equal(hooksTsv.ok, true);
+  assert.equal(hooksTsv.items.length, 1);
+  assert.equal(hooksTsv.items[0].actions.length, 2);
+  assert.equal(hooksTsv.items[0].actions[0].matcher, 'run_command');
+  assert.equal(hooksTsv.items[0].actions[1].matcher, undefined);
+
+  assert.equal(parseHooksResult({ command: 'hooks', status: 'SUCCESS', response: 'bad hook output' }).ok, false);
+
+  // 4. Plugins: structured JSON data, plain-text fallback, empty, and malformed
+  const pluginsData = parsePluginsResult({
+    command: 'plugin',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      plugins: [
+        {
+          name: 'polyglot-dev-kit',
+          enabled: true,
+          version: '1.0.0',
+          source: 'antigravity',
+          skills: ['polyglot-verify'],
+          agents: ['polyglot-code-reviewer'],
+          hooks: ['workspace-stack-detector'],
+        },
+      ],
+    },
+  });
+  assert.equal(pluginsData.ok, true);
+  assert.equal(pluginsData.canToggle, true);
+  assert.equal(pluginsData.items[0].name, 'polyglot-dev-kit');
+
+  const pluginsText = parsePluginsResult({
+    command: 'plugin',
+    status: 'SUCCESS',
+    response: 'Installed plugins:\n- demo-kit (disabled, 2.1.0)\n    Source:     local\n    Components: 1 skill\n',
+  });
+  assert.equal(pluginsText.ok, true);
+  assert.equal(pluginsText.items[0].enabled, false);
+  assert.equal(pluginsText.items[0].version, '2.1.0');
+  assert.equal(pluginsText.items[0].source, 'local');
+
+  assert.deepEqual(parsePluginsResult({ command: 'plugin', status: 'SUCCESS', response: 'No plugins installed.' }), {
+    ok: true,
+    items: [],
+    canToggle: true,
+  });
+  assert.equal(parsePluginsResult({ command: 'plugin', status: 'SUCCESS', response: 'Unexpected error banner' }).ok, false);
+
+  // 5. Agents: structured data, plain-text fallback, empty, and malformed
+  const agentsData = parseAgentsResult({
+    command: 'agents',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      agents: [
+        {
+          name: 'polyglot-code-reviewer',
+          description: 'Java/Python/Go/TS reviewer',
+          source: 'plugin',
+          plugin: 'polyglot-dev-kit',
+          tools: ['read_file'],
+        },
+      ],
+    },
+  });
+  assert.equal(agentsData.ok, true);
+  assert.equal(agentsData.items[0].plugin, 'polyglot-dev-kit');
+
+  const agentsText = parseAgentsResult({
+    command: 'agents',
+    status: 'SUCCESS',
+    response: 'polyglot-code-reviewer\nsecurity-auditor\n',
+  });
+  assert.equal(agentsText.ok, true);
+  assert.equal(agentsText.items.length, 2);
+  assert.equal(parseAgentsResult({ command: 'agents', status: 'SUCCESS', response: 'Error: failed to load agents' }).ok, false);
+
+  // 6. Multi-token search helper
+  assert.equal(matchesSearchQuery('java reviewer', ['polyglot-code-reviewer', 'Java/Python/Go/TS']), true);
+  assert.equal(matchesSearchQuery('rust reviewer', ['polyglot-code-reviewer', 'Java/Python/Go/TS']), false);
+  assert.equal(matchesSearchQuery('  ', ['anything']), true);
+
+  // 7. Changelog parser + inline code splitter
+  const changelogParsed = parseChangelogResult({
+    command: 'changelog',
+    status: 'SUCCESS',
+    response: [
+      '1.5.28:',
+      '· Added `agy login` subcommand',
+      '· Improved CPU usage on multi-core hosts',
+      '· Fixed `/diff` handling of `--` lines',
+      '· Removed `/codesearch` command',
+      '',
+      '1.5.26:',
+      '· Changed default timeout',
+      '... [已截断，完整内容超过 60000 字符]',
+    ].join('\n'),
+  });
+  assert.equal(changelogParsed.ok, true);
+  assert.equal(changelogParsed.truncated, true);
+  assert.equal(changelogParsed.sections.length, 2);
+  assert.equal(changelogParsed.sections[0].version, '1.5.28');
+  assert.deepEqual(
+    changelogParsed.sections[0].entries.map((e) => e.kind),
+    ['added', 'improved', 'fixed', 'removed']
+  );
+  assert.equal(changelogParsed.sections[1].entries[0].kind, 'changed');
+  assert.equal(
+    parseChangelogResult({ command: 'changelog', status: 'SUCCESS', response: 'Unformatted prose without versions' }).ok,
+    false
+  );
+  assert.deepEqual(splitInlineCodeSegments('Added `agy login` and `/config`'), [
+    { code: false, text: 'Added ' },
+    { code: true, text: 'agy login' },
+    { code: false, text: ' and ' },
+    { code: true, text: '/config' },
+  ]);
+
+  // 8. Help parser (structured JSON data, TSV fallback with aliases, empty, malformed)
+  const helpJson = parseHelpResult({
+    command: 'help',
+    status: 'SUCCESS',
+    response: '',
+    data: {
+      commands: [
+        { name: 'config', aliases: ['settings'], description: 'Open settings panel' },
+        { name: '/usage', aliases: ['/quota'], description: 'View model quota usage' },
+      ],
+    },
+  });
+  assert.equal(helpJson.ok, true);
+  assert.equal(helpJson.commands.length, 2);
+  assert.deepEqual(helpJson.commands[0], {
+    name: 'config',
+    aliases: ['settings'],
+    description: 'Open settings panel',
+  });
+  assert.deepEqual(helpJson.commands[1], {
+    name: 'usage',
+    aliases: ['quota'],
+    description: 'View model quota usage',
+  });
+
+  const helpTsv = parseHelpResult({
+    command: 'help',
+    status: 'SUCCESS',
+    response: '/config (settings)\tOpen settings panel\n/agents\tList agents\n',
+  });
+  assert.equal(helpTsv.ok, true);
+  assert.deepEqual(helpTsv.commands[0].aliases, ['settings']);
+  assert.deepEqual(helpTsv.commands[1].aliases, []);
+  assert.equal(parseHelpResult({ command: 'help', status: 'SUCCESS', response: 'Not a TSV help output' }).ok, false);
+
+  // 9. R32-03: toggle impact matrix isolates unrelated tabs and triggers dependent refreshes
+  assert.deepEqual(getInfoToggleImpact('mcp', 'skills'), {
+    invalidateTabs: ['mcp'],
+    clearCliCacheTabs: [],
+    clearLoadingOnActiveTab: false,
+    refreshActiveTab: null,
+  });
+  assert.deepEqual(getInfoToggleImpact('mcp', 'mcp'), {
+    invalidateTabs: ['mcp'],
+    clearCliCacheTabs: [],
+    clearLoadingOnActiveTab: true,
+    refreshActiveTab: null,
+  });
+  assert.deepEqual(getInfoToggleImpact('plugin', 'config'), {
+    invalidateTabs: ['plugin', 'agents', 'skills', 'hooks'],
+    clearCliCacheTabs: ['agents', 'skills', 'hooks'],
+    clearLoadingOnActiveTab: false,
+    refreshActiveTab: null,
+  });
+  assert.deepEqual(getInfoToggleImpact('plugin', 'skills'), {
+    invalidateTabs: ['plugin', 'agents', 'skills', 'hooks'],
+    clearCliCacheTabs: ['agents', 'skills', 'hooks'],
+    clearLoadingOnActiveTab: false,
+    refreshActiveTab: 'skills',
+  });
+  assert.deepEqual(getInfoToggleImpact('plugin', 'plugin'), {
+    invalidateTabs: ['plugin', 'agents', 'skills', 'hooks'],
+    clearCliCacheTabs: ['agents', 'skills', 'hooks'],
+    clearLoadingOnActiveTab: true,
+    refreshActiveTab: null,
+  });
 });

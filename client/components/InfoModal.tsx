@@ -6,18 +6,22 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   ExternalLink,
   FileText,
   GitBranch,
   Globe,
   Loader2,
+  Power,
   RefreshCw,
+  Server,
   Terminal,
   X,
 } from 'lucide-react';
 import type {
   CliCommandResult,
+  McpListResponse,
   UpdateCheckResponse,
   UpdateJobKind,
   UpdateJobStatus,
@@ -26,8 +30,24 @@ import type {
 import { ApiError, api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { formatMessageTime, formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
+import { getInfoToggleImpact } from '../lib/infoParsers';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { InfoStructuredPanel, type StructuredInfoTab } from './InfoStructuredPanels';
 import { MarkdownContent } from './MarkdownContent';
+
+const STRUCTURED_INFO_TABS = new Set<string>([
+  'permissions',
+  'skills',
+  'agents',
+  'plugin',
+  'hooks',
+  'changelog',
+  'help',
+]);
+
+function isStructuredInfoTab(tab: InfoModalTab): tab is StructuredInfoTab {
+  return Boolean(tab && STRUCTURED_INFO_TABS.has(tab));
+}
 
 const MANUAL_WEBUI_UPDATE_CMD = 'git pull --ff-only && npm run build';
 const MANUAL_CLI_UPDATE_CMD = 'agy update';
@@ -80,16 +100,23 @@ interface InfoModalProps {
 
 const TABS: Array<{ id: Exclude<InfoModalTab, null>; label: string }> = [
   { id: 'usage', label: '额度 / Credits' },
-  { id: 'updates', label: '更新' },
   { id: 'config', label: 'Config' },
   { id: 'permissions', label: 'Permissions' },
+  { id: 'mcp', label: 'MCP' },
+  { id: 'plugin', label: 'Plugins' },
   { id: 'skills', label: 'Skills' },
   { id: 'agents', label: 'Agents' },
-  { id: 'plugin', label: 'Plugins' },
   { id: 'hooks', label: 'Hooks' },
-  { id: 'changelog', label: 'Changelog' },
   { id: 'help', label: 'Help' },
+  { id: 'changelog', label: 'Changelog' },
+  { id: 'updates', label: '更新' },
 ];
+
+function quotaBucketOrder(bucket: { window: string }): number {
+  if (bucket.window === '5h') return 0;
+  if (bucket.window === 'weekly') return 1;
+  return 2;
+}
 
 function isSafeHttpUrl(url: string | undefined | null): url is string {
   return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
@@ -153,7 +180,15 @@ export function InfoModal({
 }: InfoModalProps) {
   const [loading, setLoading] = useState(false);
   const [configData, setConfigData] = useState<{ settingsPath: string; settings: Record<string, unknown> } | null>(null);
-  const [cliData, setCliData] = useState<CliCommandResult | null>(null);
+  const [mcpData, setMcpData] = useState<McpListResponse | null>(null);
+  const [mcpMutatingName, setMcpMutatingName] = useState<string | null>(null);
+  const [mcpConfirmTarget, setMcpConfirmTarget] = useState<{ name: string; nextEnabled: boolean } | null>(null);
+  const [mcpActionMessage, setMcpActionMessage] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [mcpShowRaw, setMcpShowRaw] = useState(false);
+  const [pluginMutatingName, setPluginMutatingName] = useState<string | null>(null);
+  const [pluginConfirmTarget, setPluginConfirmTarget] = useState<{ name: string; nextEnabled: boolean } | null>(null);
+  const [pluginActionMessage, setPluginActionMessage] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [cliDataByTab, setCliDataByTab] = useState<Partial<Record<string, CliCommandResult>>>({});
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<UpdateJobStatus | null>(null);
@@ -168,7 +203,7 @@ export function InfoModal({
 
   const mountedRef = useRef(true);
   const activeTabRef = useRef<InfoModalTab>(tab);
-  const reqIdRef = useRef(0);
+  const tabReqIdRef = useRef<Record<string, number>>({});
 
   const jobPollTimerRef = useRef<number | null>(null);
   const jobPollAbortRef = useRef<AbortController | null>(null);
@@ -230,60 +265,99 @@ export function InfoModal({
     };
   }, [stopJobPoll, stopRestartPoll]);
 
-  const loadTabData = useCallback((targetTab: Exclude<InfoModalTab, null | 'usage'>, forceRefresh = false) => {
-    const reqId = ++reqIdRef.current;
-    setLoading(true);
-    setError(null);
-    if (!forceRefresh && targetTab !== 'updates') setCliData(null);
+  const loadTabData = useCallback(
+    (targetTab: Exclude<InfoModalTab, null | 'usage'>, forceRefresh = false, source?: 'cli') => {
+      const reqId = (tabReqIdRef.current[targetTab] ?? 0) + 1;
+      tabReqIdRef.current[targetTab] = reqId;
+      const isCurrentReq = () => mountedRef.current && tabReqIdRef.current[targetTab] === reqId;
+      const isCurrentActive = () => isCurrentReq() && activeTabRef.current === targetTab;
 
-    if (targetTab === 'updates') {
+      if (activeTabRef.current === targetTab) {
+        setLoading(true);
+        setError(null);
+      }
+      if (targetTab !== 'mcp' || forceRefresh) {
+        setMcpConfirmTarget(null);
+      }
+      if (targetTab !== 'mcp') {
+        setMcpActionMessage(null);
+      }
+      if (targetTab !== 'plugin' || forceRefresh) {
+        setPluginConfirmTarget(null);
+      }
+      if (targetTab !== 'plugin') {
+        setPluginActionMessage(null);
+      }
+
+      if (targetTab === 'updates') {
+        void api
+          .checkUpdates(forceRefresh)
+          .then((res) => {
+            if (isCurrentReq()) setUpdateInfo(res);
+          })
+          .catch((err) => {
+            if (isCurrentActive()) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+          })
+          .finally(() => {
+            if (isCurrentActive()) setLoading(false);
+          });
+        return;
+      }
+
+      if (targetTab === 'config') {
+        void api
+          .getConfig()
+          .then((res) => {
+            if (isCurrentReq()) setConfigData(res);
+          })
+          .catch((err) => {
+            if (isCurrentActive()) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+          })
+          .finally(() => {
+            if (isCurrentActive()) setLoading(false);
+          });
+        return;
+      }
+
+      if (targetTab === 'mcp') {
+        void api
+          .listMcpServers(forceRefresh)
+          .then((res) => {
+            if (isCurrentReq()) setMcpData(res);
+          })
+          .catch((err) => {
+            if (isCurrentActive()) {
+              setError(err instanceof Error ? err.message : String(err));
+            }
+          })
+          .finally(() => {
+            if (isCurrentActive()) setLoading(false);
+          });
+        return;
+      }
+
       void api
-        .checkUpdates(forceRefresh)
+        .runCliCommand(targetTab, forceRefresh, source)
         .then((res) => {
-          if (mountedRef.current && reqIdRef.current === reqId) setUpdateInfo(res);
+          if (isCurrentReq()) {
+            setCliDataByTab((prev) => ({ ...prev, [targetTab]: res }));
+          }
         })
         .catch((err) => {
-          if (mountedRef.current && reqIdRef.current === reqId) {
+          if (isCurrentActive()) {
             setError(err instanceof Error ? err.message : String(err));
           }
         })
         .finally(() => {
-          if (mountedRef.current && reqIdRef.current === reqId) setLoading(false);
+          if (isCurrentActive()) setLoading(false);
         });
-      return;
-    }
-
-    if (targetTab === 'config') {
-      void api
-        .getConfig()
-        .then((res) => {
-          if (mountedRef.current && reqIdRef.current === reqId) setConfigData(res);
-        })
-        .catch((err) => {
-          if (mountedRef.current && reqIdRef.current === reqId) {
-            setError(err instanceof Error ? err.message : String(err));
-          }
-        })
-        .finally(() => {
-          if (mountedRef.current && reqIdRef.current === reqId) setLoading(false);
-        });
-      return;
-    }
-
-    void api
-      .runCliCommand(targetTab, forceRefresh)
-      .then((res) => {
-        if (mountedRef.current && reqIdRef.current === reqId) setCliData(res);
-      })
-      .catch((err) => {
-        if (mountedRef.current && reqIdRef.current === reqId) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (mountedRef.current && reqIdRef.current === reqId) setLoading(false);
-      });
-  }, []);
+    },
+    []
+  );
 
   const startWaitingForRestart = useCallback(
     (prevBootId?: string, initialDelayMs = 1800) => {
@@ -594,6 +668,93 @@ export function InfoModal({
     }
   }, [anyUpdating, confirmingPending, loadTabData, updateInfo?.webui.pendingMarker]);
 
+  const handleConfirmMcpToggle = useCallback(
+    async (name: string, nextEnabled: boolean) => {
+      if (mcpMutatingName !== null) return;
+      setMcpMutatingName(name);
+      setMcpActionMessage(null);
+      try {
+        const res = await api.setMcpServerEnabled(name, nextEnabled);
+        if (!mountedRef.current) return;
+        const impact = getInfoToggleImpact('mcp', activeTabRef.current);
+        for (const affected of impact.invalidateTabs) {
+          tabReqIdRef.current[affected] = (tabReqIdRef.current[affected] ?? 0) + 1;
+        }
+        setMcpData({
+          servers: res.servers,
+          raw: res.raw,
+          parseFailed: res.parseFailed,
+          fetchedAt: res.fetchedAt,
+        });
+        setMcpConfirmTarget(null);
+        if (impact.clearLoadingOnActiveTab) {
+          setLoading(false);
+          setError(null);
+          setMcpActionMessage({
+            kind: 'success',
+            text: `已${nextEnabled ? '启用' : '停用'} MCP 服务器 "${name}"；新建会话或重连 ACP 后生效。`,
+          });
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (activeTabRef.current === 'mcp') {
+          setMcpActionMessage({
+            kind: 'error',
+            text: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        if (mountedRef.current) setMcpMutatingName(null);
+      }
+    },
+    [mcpMutatingName]
+  );
+
+  const handleConfirmPluginToggle = useCallback(
+    async (name: string, nextEnabled: boolean) => {
+      if (pluginMutatingName !== null) return;
+      setPluginMutatingName(name);
+      setPluginActionMessage(null);
+      try {
+        const res = await api.setPluginEnabled(name, nextEnabled);
+        if (!mountedRef.current) return;
+        const impact = getInfoToggleImpact('plugin', activeTabRef.current);
+        for (const affected of impact.invalidateTabs) {
+          tabReqIdRef.current[affected] = (tabReqIdRef.current[affected] ?? 0) + 1;
+        }
+        setCliDataByTab((prev) => {
+          const next: Partial<Record<string, CliCommandResult>> = { ...prev, plugin: res.result };
+          for (const depTab of impact.clearCliCacheTabs) {
+            delete next[depTab];
+          }
+          return next;
+        });
+        setPluginConfirmTarget(null);
+        if (impact.clearLoadingOnActiveTab) {
+          setLoading(false);
+          setError(null);
+          setPluginActionMessage({
+            kind: 'success',
+            text: `已${nextEnabled ? '启用' : '停用'}插件 "${name}"；关联的 Skills / Agents / Hooks 缓存已刷新，新建会话或重连 ACP 后生效。`,
+          });
+        } else if (impact.refreshActiveTab) {
+          loadTabData(impact.refreshActiveTab, true);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (activeTabRef.current === 'plugin') {
+          setPluginActionMessage({
+            kind: 'error',
+            text: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        if (mountedRef.current) setPluginMutatingName(null);
+      }
+    },
+    [pluginMutatingName, loadTabData]
+  );
+
   const handleCopyManualCmd = (target: 'webui' | 'cli') => {
     const cmd = target === 'webui' ? MANUAL_WEBUI_UPDATE_CMD : MANUAL_CLI_UPDATE_CMD;
     void copyText(cmd).then((ok) => {
@@ -654,17 +815,21 @@ export function InfoModal({
   };
 
   useEffect(() => {
+    activeTabRef.current = tab;
     if (!tab) return;
     if (tab === 'usage') {
+      setLoading(false);
+      setError(null);
       const { usage: u, usageLoading: ul, onEnsureUsage: ensure } = usageStateRef.current;
       if (!u && !ul) {
         ensure();
       }
       return;
     }
+    const reqMap = tabReqIdRef.current;
     loadTabData(tab, false);
     return () => {
-      reqIdRef.current += 1;
+      reqMap[tab] = (reqMap[tab] ?? 0) + 1;
     };
   }, [tab, loadTabData]);
 
@@ -723,6 +888,10 @@ export function InfoModal({
     !updateInfo!.webui.error &&
     updateInfo!.webui.behindCount > 0 &&
     updateInfo!.webui.aheadCount > 0;
+  const currentCliData =
+    tab && tab !== 'usage' && tab !== 'updates' && tab !== 'config' && tab !== 'mcp'
+      ? cliDataByTab[tab] ?? null
+      : null;
 
   return (
     <div className="agy-fade-in fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6">
@@ -732,7 +901,7 @@ export function InfoModal({
           if (!dismissLocked) onSelectTab(null);
         }}
       />
-      <div className="agy-modal-in relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="agy-modal-in relative z-10 flex h-[min(760px,85dvh)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         {/* Header + Tabs */}
         <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div className="flex items-center gap-1 overflow-x-auto pr-2">
@@ -832,7 +1001,9 @@ export function InfoModal({
                     )}
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    {group.buckets.map((b) => (
+                    {[...group.buckets]
+                      .sort((a, b) => quotaBucketOrder(a) - quotaBucketOrder(b))
+                      .map((b) => (
                       <div
                         key={b.id}
                         className="rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900"
@@ -1402,40 +1573,306 @@ export function InfoModal({
                 </>
               ) : null}
             </div>
-          ) : loading ? (
+          ) : tab === 'mcp' ? (
+            <div className="space-y-3">
+              {loading && !mcpData ? (
+                <div className="flex items-center justify-center py-12 text-xs text-slate-400">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  正在获取 MCP 服务器列表...
+                </div>
+              ) : error && !mcpData ? (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+                  {error}
+                </div>
+              ) : mcpData ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>
+                        {mcpData.parseFailed
+                          ? '已回退显示脱敏原文'
+                          : `共 ${mcpData.servers.length} 个服务器 · ${
+                              mcpData.servers.filter((s) => s.status === 'enabled').length
+                            } 个已启用`}
+                      </span>
+                      {mcpData.fetchedAt && (
+                        <span className="text-[11px] opacity-75">
+                          更新于 {formatShortTime(mcpData.fetchedAt)}
+                        </span>
+                      )}
+                    </div>
+                    {!mcpData.parseFailed && mcpData.raw && (
+                      <button
+                        type="button"
+                        onClick={() => setMcpShowRaw((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <Code2 className="h-3 w-3" />
+                        <span>{mcpShowRaw ? '返回列表' : '查看原文'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                    启用或停用 MCP 服务器会写入本机配置，新建会话或重连 ACP 后生效；已在运行中的会话不会热变更。
+                  </div>
+
+                  {error && (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-500 dark:text-rose-300">
+                      刷新失败：{error}
+                    </div>
+                  )}
+
+                  {mcpActionMessage && (
+                    <div
+                      className={`flex items-start justify-between gap-2 rounded-xl border p-2.5 text-xs ${
+                        mcpActionMessage.kind === 'success'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                      }`}
+                    >
+                      <span className="inline-flex min-w-0 items-start gap-1.5">
+                        {mcpActionMessage.kind === 'success' ? (
+                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        )}
+                        <span className="break-words">{mcpActionMessage.text}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMcpActionMessage(null)}
+                        className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
+                        aria-label="关闭提示"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {mcpData.parseFailed ? (
+                    <div className="space-y-2.5">
+                      <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>当前 CLI 输出格式未能自动解析，已回退显示脱敏原文（暂不提供启停按钮）。</span>
+                      </div>
+                      <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                        {mcpData.raw || '(无内容)'}
+                      </pre>
+                    </div>
+                  ) : mcpShowRaw ? (
+                    <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                      {mcpData.raw || '(无内容)'}
+                    </pre>
+                  ) : mcpData.servers.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-8 text-center dark:border-slate-700 dark:bg-slate-950/40">
+                      <Server className="mx-auto mb-2 h-6 w-6 text-slate-400" />
+                      <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                        当前未配置 MCP 服务器
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        可在终端执行{' '}
+                        <code className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] dark:bg-slate-800">
+                          agy mcp add &lt;name&gt; &lt;commandOrUrl&gt;
+                        </code>{' '}
+                        添加后点击右上角刷新。
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {mcpData.servers.map((server) => {
+                        const isEnabled = server.status === 'enabled';
+                        const isDisabled = server.status === 'disabled';
+                        const canToggle = isEnabled || isDisabled;
+                        const isMutating = mcpMutatingName === server.name;
+                        const isConfirming = mcpConfirmTarget?.name === server.name;
+
+                        return (
+                          <div
+                            key={server.name}
+                            className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/60"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                <Server className="h-4 w-4 shrink-0 text-indigo-500" />
+                                <span className="truncate font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                  {server.name}
+                                </span>
+                                <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 uppercase dark:bg-slate-800 dark:text-slate-300">
+                                  {server.type || 'unknown'}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                    isEnabled
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : isDisabled
+                                        ? 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      isEnabled
+                                        ? 'bg-emerald-500'
+                                        : isDisabled
+                                          ? 'bg-slate-400'
+                                          : 'bg-amber-500'
+                                    }`}
+                                  />
+                                  <span>{isEnabled ? '已启用' : isDisabled ? '已停用' : '状态未知'}</span>
+                                </span>
+                              </div>
+
+                              {canToggle && (
+                                <button
+                                  type="button"
+                                  disabled={mcpMutatingName !== null}
+                                  onClick={() => {
+                                    setMcpActionMessage(null);
+                                    setMcpConfirmTarget(
+                                      isConfirming ? null : { name: server.name, nextEnabled: !isEnabled }
+                                    );
+                                  }}
+                                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                                    isEnabled
+                                      ? 'border border-slate-200 bg-white text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10 dark:hover:text-rose-300'
+                                      : 'bg-indigo-600 text-white hover:bg-indigo-500'
+                                  }`}
+                                >
+                                  {isMutating ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Power className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>{isMutating ? '处理中...' : isEnabled ? '停用' : '启用'}</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {server.target && (
+                              <div className="rounded-lg border border-slate-200/70 bg-white px-2.5 py-1.5 font-mono text-[11px] break-all text-slate-600 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300">
+                                {server.target}
+                              </div>
+                            )}
+
+                            {isConfirming && mcpConfirmTarget && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                                <span className="min-w-0">
+                                  确认{mcpConfirmTarget.nextEnabled ? '启用' : '停用'}{' '}
+                                  <span className="font-mono font-semibold">{server.name}</span>？
+                                </span>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={mcpMutatingName !== null}
+                                    onClick={() =>
+                                      void handleConfirmMcpToggle(server.name, mcpConfirmTarget.nextEnabled)
+                                    }
+                                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                                      mcpConfirmTarget.nextEnabled
+                                        ? 'bg-emerald-600 hover:bg-emerald-500'
+                                        : 'bg-rose-600 hover:bg-rose-500'
+                                    }`}
+                                  >
+                                    {mcpConfirmTarget.nextEnabled ? '确认启用' : '确认停用'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={mcpMutatingName !== null}
+                                    onClick={() => setMcpConfirmTarget(null)}
+                                    className="rounded-md border border-amber-500/30 bg-white/80 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-white dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          ) : tab === 'config' ? (
+            loading && !configData ? (
+              <div className="flex items-center justify-center py-12 text-xs text-slate-400">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                正在获取 /config ...
+              </div>
+            ) : error && !configData ? (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
+                {error}
+              </div>
+            ) : configData ? (
+              <div className="space-y-2">
+                {error && (
+                  <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-500 dark:text-rose-300">
+                    刷新失败：{error}
+                  </div>
+                )}
+                <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                  配置文件：{configData.settingsPath}
+                </div>
+                <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
+                  {JSON.stringify(configData.settings, null, 2)}
+                </pre>
+              </div>
+            ) : null
+          ) : loading && !currentCliData ? (
             <div className="flex items-center justify-center py-12 text-xs text-slate-400">
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               正在获取 /{tab} ...
             </div>
-          ) : error ? (
+          ) : error && !currentCliData ? (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-400">
               {error}
             </div>
-          ) : tab === 'config' && configData ? (
-            <div className="space-y-2">
-              <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                配置文件：{configData.settingsPath}
-              </div>
-              <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-                {JSON.stringify(configData.settings, null, 2)}
-              </pre>
-            </div>
-          ) : cliData ? (
+          ) : currentCliData ? (
             <div className="space-y-3">
-              {cliData.error && (
-                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 dark:text-rose-300">
-                  {cliData.error}
+              {error && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-500 dark:text-rose-300">
+                  刷新失败：{error}
                 </div>
               )}
-              {cliData.data !== undefined ? (
-                <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-                  {JSON.stringify(cliData.data, null, 2)}
-                </pre>
-              ) : null}
-              {cliData.response && (
-                <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                  {cliData.response}
-                </pre>
+              {currentCliData.error && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 dark:text-rose-300">
+                  {currentCliData.error}
+                </div>
+              )}
+              {isStructuredInfoTab(tab) ? (
+                <InfoStructuredPanel
+                  key={tab}
+                  tab={tab}
+                  result={currentCliData}
+                  refreshing={loading}
+                  onSyncFromCli={
+                    tab === 'skills' || tab === 'agents' || tab === 'hooks'
+                      ? () => loadTabData(tab, true, 'cli')
+                      : undefined
+                  }
+                  onNavigateTab={onSelectTab}
+                  pluginMutatingName={pluginMutatingName}
+                  pluginConfirmTarget={pluginConfirmTarget}
+                  pluginActionMessage={pluginActionMessage}
+                  onRequestPluginConfirm={setPluginConfirmTarget}
+                  onConfirmPluginToggle={(name, nextEnabled) => void handleConfirmPluginToggle(name, nextEnabled)}
+                  onDismissPluginMessage={() => setPluginActionMessage(null)}
+                />
+              ) : (
+                <>
+                  {currentCliData.data !== undefined ? (
+                    <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
+                      {JSON.stringify(currentCliData.data, null, 2)}
+                    </pre>
+                  ) : null}
+                  {currentCliData.response && (
+                    <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                      {currentCliData.response}
+                    </pre>
+                  )}
+                </>
               )}
             </div>
           ) : null}

@@ -75,6 +75,7 @@ function writeSessionIdToHash(sessionId: string | null): void {
 export type InfoModalTab =
   | 'usage'
   | 'config'
+  | 'mcp'
   | 'permissions'
   | 'skills'
   | 'agents'
@@ -1579,6 +1580,7 @@ export function useAgyWebUI() {
           credits: 'usage',
           config: 'config',
           settings: 'config',
+          mcp: 'mcp',
           permissions: 'permissions',
           skills: 'skills',
           agents: 'agents',

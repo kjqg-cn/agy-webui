@@ -14,9 +14,22 @@ import { AuthService } from '../server/auth.js';
 import {
   CliBridge,
   extractSettingsModelPrefs,
+  isValidMcpServerName,
+  isValidPluginName,
+  parseAgyMcpListOutput,
   parseAgyModelsOutput,
+  parseAgyPluginListJson,
   parseConversationsListSizes,
+  sanitizeCliHooksResult,
+  sanitizeMcpCommandOrUrl,
 } from '../server/cli-bridge.js';
+import {
+  parseSimpleYamlFrontmatter,
+  resolveCustomizationRoots,
+  scanLocalAgents,
+  scanLocalHooks,
+  scanLocalSkills,
+} from '../server/local-customizations.js';
 import { normalizeWorkspacePath, type ServerConfig } from '../server/config.js';
 import { evaluateCliPermission } from '../server/permission-policy.js';
 import { createApiRouter } from '../server/routes.js';
@@ -4853,5 +4866,1140 @@ test('R31-01: GET /api/sessions refreshes live isRunning flags after slow disk-s
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P2-2: parseAgyMcpListOutput, sanitizeMcpCommandOrUrl, and isValidMcpServerName handle tabular/empty/JSON/malformed outputs and redact secrets', () => {
+  // Server name validation strictly blocks flag injection, spaces, path separators, and shell metachars
+  assert.equal(isValidMcpServerName('context7'), true);
+  assert.equal(isValidMcpServerName('my_server-1.0:v2@prod'), true);
+  assert.equal(isValidMcpServerName(''), false);
+  assert.equal(isValidMcpServerName('-flag'), false);
+  assert.equal(isValidMcpServerName('--help'), false);
+  assert.equal(isValidMcpServerName('bad name'), false);
+  assert.equal(isValidMcpServerName('a/b'), false);
+  assert.equal(isValidMcpServerName('../etc'), false);
+  assert.equal(isValidMcpServerName('foo;rm'), false);
+  assert.equal(isValidMcpServerName(' leading'), false);
+
+  // Secret redaction preserves normal URLs/commands while redacting credentials/tokens/headers/env
+  assert.equal(sanitizeMcpCommandOrUrl('https://mcp.context7.com/mcp'), 'https://mcp.context7.com/mcp');
+  assert.equal(
+    sanitizeMcpCommandOrUrl('npx -y @modelcontextprotocol/server-filesystem /work'),
+    'npx -y @modelcontextprotocol/server-filesystem /work'
+  );
+  assert.equal(
+    sanitizeMcpCommandOrUrl('https://alice:s3cr3t@mcp.example.com/mcp?api_key=abc123&mode=fast'),
+    'https://***:***@mcp.example.com/mcp?api_key=[REDACTED]&mode=fast'
+  );
+  assert.equal(
+    sanitizeMcpCommandOrUrl('npx -y @upstash/context7-mcp --api-key ctx7_secret123 --token=tok_999'),
+    'npx -y @upstash/context7-mcp --api-key [REDACTED] --token=[REDACTED]'
+  );
+  assert.equal(
+    sanitizeMcpCommandOrUrl('docker run -e GITHUB_TOKEN=ghp_abc123 --header "Authorization: Bearer eyJhbGci.sig"'),
+    'docker run -e GITHUB_TOKEN=[REDACTED] --header "Authorization: Bearer [REDACTED]"'
+  );
+
+  // Empty & "No MCP servers configured."
+  assert.deepEqual(parseAgyMcpListOutput(''), { servers: [], raw: '', parseFailed: false });
+  assert.deepEqual(parseAgyMcpListOutput('No MCP servers configured.\n'), {
+    servers: [],
+    raw: 'No MCP servers configured.',
+    parseFailed: false,
+  });
+
+  // Official agy 1.5.24 tabular format with spaces in stdio command and embedded secrets
+  const tabular = [
+    'NAME      TYPE   STATUS    COMMAND/URL',
+    'context7  http   enabled   https://mcp.context7.com/mcp?api_key=secret_q',
+    'fs        stdio  disabled  npx -y @upstash/context7-mcp --api-key ctx7_live',
+  ].join('\n');
+  const parsedTable = parseAgyMcpListOutput(tabular);
+  assert.equal(parsedTable.parseFailed, false);
+  assert.equal(parsedTable.servers.length, 2);
+  assert.deepEqual(parsedTable.servers[0], {
+    name: 'context7',
+    type: 'http',
+    status: 'enabled',
+    target: 'https://mcp.context7.com/mcp?api_key=[REDACTED]',
+  });
+  assert.deepEqual(parsedTable.servers[1], {
+    name: 'fs',
+    type: 'stdio',
+    status: 'disabled',
+    target: 'npx -y @upstash/context7-mcp --api-key [REDACTED]',
+  });
+  assert.equal(parsedTable.raw.includes('secret_q'), false);
+  assert.equal(parsedTable.raw.includes('ctx7_live'), false);
+
+  // JSON format fallback redacts env & headers in raw output
+  const jsonOut = JSON.stringify({
+    mcpServers: {
+      gh: {
+        command: 'docker',
+        args: ['run', '-i', 'ghcr.io/github/mcp'],
+        env: { GITHUB_TOKEN: 'ghp_super_secret' },
+        headers: { Authorization: 'Bearer xyz' },
+        disabled: true,
+      },
+    },
+  });
+  const parsedJson = parseAgyMcpListOutput(jsonOut);
+  assert.equal(parsedJson.parseFailed, false);
+  assert.equal(parsedJson.servers.length, 1);
+  assert.equal(parsedJson.servers[0].name, 'gh');
+  assert.equal(parsedJson.servers[0].status, 'disabled');
+  assert.equal(parsedJson.raw.includes('ghp_super_secret'), false);
+  assert.equal(parsedJson.raw.includes('Bearer xyz'), false);
+
+  // Malformed/unrecognized CLI output degrades safely to parseFailed=true with sanitized raw
+  const bad = parseAgyMcpListOutput('WARNING: unexpected output GITHUB_TOKEN=ghp_leak\nnot-a-table');
+  assert.equal(bad.parseFailed, true);
+  assert.deepEqual(bad.servers, []);
+  assert.equal(bad.raw.includes('ghp_leak'), false);
+  assert.equal(bad.raw.includes('GITHUB_TOKEN=[REDACTED]'), true);
+});
+
+test('P2-2: MCP REST routes enforce name/existence validation, Cookie CSRF origin guard, maintenance locks, concurrency lock, and waitForIdle', async () => {
+  const token = 'strong-p22-mcp-token-12345678';
+  const auth = new AuthService(token);
+  const serverState = new Map<string, { type: string; status: 'enabled' | 'disabled'; target: string }>([
+    ['context7', { type: 'http', status: 'enabled', target: 'https://mcp.context7.com/mcp?token=topsecret' }],
+    ['fs', { type: 'stdio', status: 'disabled', target: 'npx -y @modelcontextprotocol/server-filesystem /work' }],
+  ]);
+
+  let simulateUnparseable = false;
+  let holdNextMutation: (() => void) | null = null;
+  let blockNextMutation = false;
+  let isUpdatingFlag = false;
+  let isCliMaintenanceFlag = false;
+  const execCalls: string[][] = [];
+
+  const cli = new CliBridge({
+    agyBin: 'agy',
+    agySettingsPath: '/nonexistent',
+    quotaCacheTtlMs: 300_000,
+    childEnv: process.env,
+    proxySummary: 'direct',
+  } as unknown as ServerConfig);
+
+  (
+    cli as unknown as {
+      execAgy: (args: string[], opts: { timeout: number; maxBuffer?: number }) => Promise<{ stdout: string; stderr: string }>;
+    }
+  ).execAgy = async (args: string[]) => {
+    if ((cli as unknown as { maintenanceBlocked: boolean }).maintenanceBlocked) {
+      throw new Error('正在更新 Antigravity CLI，已暂停 CLI 查询');
+    }
+    execCalls.push([...args]);
+    if (args[0] === 'mcp' && args[1] === 'list') {
+      if (simulateUnparseable) {
+        return { stdout: 'UNEXPECTED FORMAT OUTPUT', stderr: '' };
+      }
+      const rows = ['NAME      TYPE   STATUS    COMMAND/URL'];
+      for (const [name, info] of serverState.entries()) {
+        rows.push(`${name}  ${info.type}  ${info.status}  ${info.target}`);
+      }
+      return { stdout: `${rows.join('\n')}\n`, stderr: '' };
+    }
+    if (args[0] === 'mcp' && (args[1] === 'enable' || args[1] === 'disable')) {
+      if (blockNextMutation) {
+        blockNextMutation = false;
+        await new Promise<void>((resolve) => {
+          holdNextMutation = resolve;
+        });
+      }
+      const targetName = args[2];
+      const existing = serverState.get(targetName);
+      if (!existing) throw new Error(`server not found: ${targetName}`);
+      existing.status = args[1] === 'enable' ? 'enabled' : 'disabled';
+      return { stdout: `Updated ${targetName}\n`, stderr: '' };
+    }
+    throw new Error(`unexpected command: ${args.join(' ')}`);
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: { agySettingsPath: '/nonexistent', processPerSession: false, allowedOrigins: [] } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: true, version: '1.5.24', serverName: 'test' }) } as unknown as AcpClient,
+      cli,
+      workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+      sessions: { getLearnedDefaults: () => ({}) } as unknown as SessionManager,
+      updates: {
+        isUpdating: () => isUpdatingFlag,
+        isCliMaintenanceActive: () => isCliMaintenanceFlag,
+      } as unknown as import('../server/update-service.js').UpdateService,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Login to obtain a real session cookie for CSRF origin checks
+    const loginRes = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieHeader.includes('agy_webui_session='));
+
+    // 1. GET /api/mcp returns sanitized server list and caches subsequent call
+    const listRes = await fetch(`${base}/api/mcp`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as {
+      servers: Array<{ name: string; type: string; status: string; target: string }>;
+      raw: string;
+      parseFailed: boolean;
+    };
+    assert.equal(listBody.parseFailed, false);
+    assert.equal(listBody.servers.length, 2);
+    assert.equal(listBody.servers[0].target, 'https://mcp.context7.com/mcp?token=[REDACTED]');
+    assert.equal(listBody.raw.includes('topsecret'), false);
+    assert.equal(execCalls.length, 1);
+
+    const cachedRes = await fetch(`${base}/api/mcp`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(cachedRes.status, 200);
+    assert.equal(execCalls.length, 1, 'cached GET /api/mcp should not spawn CLI again within TTL');
+
+    // 2. Flag-like invalid server name rejected with 400 before invoking CLI
+    const badNameRes = await fetch(`${base}/api/mcp/-evil/enable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(badNameRes.status, 400);
+    assert.equal(execCalls.length, 1);
+
+    // 3. Nonexistent server name rejected with 404 after live list check (never invokes enable/disable)
+    const missingRes = await fetch(`${base}/api/mcp/does_not_exist/disable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(missingRes.status, 404);
+    assert.equal(execCalls.some((c) => c[1] === 'disable'), false);
+
+    // 4. Cookie-authenticated write from untrusted Origin is blocked by enforceCookieWriteOrigin (403)
+    const csrfRes = await fetch(`${base}/api/mcp/context7/disable`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Origin: 'https://evil.example',
+      },
+    });
+    assert.equal(csrfRes.status, 403);
+    assert.equal(serverState.get('context7')?.status, 'enabled');
+
+    // 5. Same-origin Cookie write disables context7 and returns authoritative refreshed list
+    const disableRes = await fetch(`${base}/api/mcp/context7/disable`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        Origin: base,
+      },
+    });
+    assert.equal(disableRes.status, 200);
+    const disableBody = (await disableRes.json()) as {
+      ok: boolean;
+      server?: { name: string; status: string };
+      servers: Array<{ name: string; status: string }>;
+    };
+    assert.equal(disableBody.ok, true);
+    assert.equal(disableBody.server?.status, 'disabled');
+    assert.equal(disableBody.servers.find((s) => s.name === 'context7')?.status, 'disabled');
+
+    // 6. Maintenance locks return 503 for both WebUI update and CLI maintenance
+    isUpdatingFlag = true;
+    const updBlockedRes = await fetch(`${base}/api/mcp/context7/enable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(updBlockedRes.status, 503);
+    isUpdatingFlag = false;
+
+    isCliMaintenanceFlag = true;
+    const cliMaintListRes = await fetch(`${base}/api/mcp`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(cliMaintListRes.status, 503);
+    isCliMaintenanceFlag = false;
+
+    // 7. Unparseable list output fails closed with 502 on write attempts
+    simulateUnparseable = true;
+    const failClosedRes = await fetch(`${base}/api/mcp/context7/enable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(failClosedRes.status, 502);
+    simulateUnparseable = false;
+
+    // 8. Concurrent mutation rejected with 409 and CliBridge.waitForIdle() waits for in-flight toggle
+    blockNextMutation = true;
+    const firstTogglePromise = fetch(`${base}/api/mcp/context7/enable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(await cli.waitForIdle(30), false, 'waitForIdle must report busy while MCP mutation is running');
+
+    const secondToggleRes = await fetch(`${base}/api/mcp/fs/enable`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(secondToggleRes.status, 409);
+
+    assert.ok(holdNextMutation, 'first mutation should be awaiting release');
+    (holdNextMutation as unknown as () => void)();
+    const firstToggleRes = await firstTogglePromise;
+    assert.equal(firstToggleRes.status, 200);
+    const firstToggleBody = (await firstToggleRes.json()) as { server?: { status: string } };
+    assert.equal(firstToggleBody.server?.status, 'enabled');
+    assert.equal(await cli.waitForIdle(200), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('P2-3: local customization scanner enforces symlink boundaries, redacts hook secrets, filters internal builtin skills, and supports SWR + CLI cross-check', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p23-local-'));
+  try {
+    const geminiRoot = path.join(tmpRoot, '.gemini');
+    const cliDir = path.join(geminiRoot, 'antigravity-cli');
+    const configDir = path.join(geminiRoot, 'config');
+    const pluginDir = path.join(configDir, 'plugins', 'polyglot-dev-kit');
+    const outsideDir = path.join(tmpRoot, 'outside');
+    const settingsPath = path.join(cliDir, 'settings.json');
+
+    await fs.mkdir(path.join(cliDir, 'builtin', 'skills', 'visible-builtin'), { recursive: true });
+    await fs.mkdir(path.join(cliDir, 'builtin', 'skills', 'hidden-monitor'), { recursive: true });
+    await fs.mkdir(path.join(cliDir, 'builtin', 'contrib', 'skills', 'contrib-doc'), { recursive: true });
+    await fs.mkdir(path.join(configDir, 'agents'), { recursive: true });
+    await fs.mkdir(path.join(configDir, 'skills', 'global-helper'), { recursive: true });
+    await fs.mkdir(path.join(pluginDir, 'agents'), { recursive: true });
+    await fs.mkdir(path.join(pluginDir, 'skills', 'polyglot-verify'), { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    await fs.writeFile(settingsPath, JSON.stringify({ approvalMode: 'default' }), 'utf8');
+    await fs.writeFile(
+      path.join(outsideDir, 'secret-agent.md'),
+      '---\nname: leaked-agent\ndescription: outside secret\n---\n',
+      'utf8'
+    );
+
+    // YAML frontmatter parser checks (folded, literal, list, boolean)
+    const parsedFm = parseSimpleYamlFrontmatter(
+      [
+        '---',
+        'name: demo-skill',
+        'description: >-',
+        '  Line one',
+        '  and line two.',
+        'disable-model-invocation: true',
+        'tools:',
+        '  - read_file',
+        '  - search_web',
+        '---',
+        '# Body',
+      ].join('\n')
+    );
+    assert.equal(parsedFm.name, 'demo-skill');
+    assert.equal(parsedFm.description, 'Line one and line two.');
+    assert.equal(parsedFm['disable-model-invocation'], true);
+    assert.deepEqual(parsedFm.tools, ['read_file', 'search_web']);
+
+    // Built-in skills (one visible + manual-only, one hidden via disable-slash-command, one contrib)
+    await fs.writeFile(
+      path.join(cliDir, 'builtin', 'skills', 'visible-builtin', 'SKILL.md'),
+      '---\nname: swarm\ndescription: >-\n  Run a swarm\ndisable-model-invocation: true\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(cliDir, 'builtin', 'skills', 'hidden-monitor', 'SKILL.md'),
+      '---\nname: swarm_monitor\ndescription: Internal only\ndisable-slash-command: true\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(cliDir, 'builtin', 'contrib', 'skills', 'contrib-doc', 'SKILL.md'),
+      '---\nname: document_deliverables\ndescription: Build docs\n---\n',
+      'utf8'
+    );
+
+    // Global skill, global agent, global hook with secret token
+    await fs.writeFile(
+      path.join(configDir, 'skills', 'global-helper', 'SKILL.md'),
+      '---\nname: global-helper\ndescription: User global skill\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(configDir, 'agents', 'local-auditor.md'),
+      '---\nname: local-auditor\ndescription: Global auditor\nmodel: flash\ntools:\n  - read_file\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(configDir, 'hooks.json'),
+      JSON.stringify({
+        'global-guard': {
+          PreToolUse: [
+            {
+              matcher: 'run_command',
+              hooks: [{ type: 'command', command: 'node guard.mjs --api-key super_secret_123', timeout: 5 }],
+            },
+          ],
+        },
+      }),
+      'utf8'
+    );
+
+    // Escaping symlink inside agents/ must be rejected by realpath containment
+    try {
+      await fs.symlink(path.join(outsideDir, 'secret-agent.md'), path.join(configDir, 'agents', 'escape.md'));
+    } catch {
+      // Ignore if host OS forbids unprivileged file symlinks
+    }
+
+    // Plugin skill, agent, and hook
+    await fs.writeFile(
+      path.join(pluginDir, 'skills', 'polyglot-verify', 'SKILL.md'),
+      '---\nname: polyglot-verify\ndescription: Polyglot checks\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(pluginDir, 'agents', 'polyglot-code-reviewer.md'),
+      '---\nname: polyglot-code-reviewer\ndescription: Java/Python/Go/TS reviewer\n---\n',
+      'utf8'
+    );
+    await fs.writeFile(
+      path.join(pluginDir, 'hooks.json'),
+      JSON.stringify({
+        'workspace-stack-detector': {
+          SessionStart: [{ type: 'command', command: 'node ./scripts/detect-stack.mjs', timeout: 5 }],
+        },
+      }),
+      'utf8'
+    );
+
+    const roots = resolveCustomizationRoots(settingsPath);
+    const enabledPlugins = [{ name: 'polyglot-dev-kit', enabled: true, path: pluginDir }];
+
+    const hooksRes = scanLocalHooks(roots, enabledPlugins, sanitizeMcpCommandOrUrl);
+    const hooksList = (hooksRes.data as { hooks: Array<{ name: string; actions: Array<{ command: string; matcher?: string }> }> }).hooks;
+    assert.equal(hooksList.length, 2);
+    assert.equal(hooksList[0].actions[0].command.includes('super_secret_123'), false);
+    assert.equal(hooksList[0].actions[0].command.includes('[REDACTED]'), true);
+    assert.equal(hooksList[0].actions[0].matcher, 'run_command');
+    assert.equal(hooksRes.response.includes('super_secret_123'), false);
+
+    const agentsRes = scanLocalAgents(roots, enabledPlugins);
+    const agentsList = (agentsRes.data as { agents: Array<{ name: string; source: string; plugin?: string }> }).agents;
+    assert.deepEqual(
+      agentsList.map((a) => a.name),
+      ['local-auditor', 'polyglot-code-reviewer']
+    );
+    assert.equal(agentsList.some((a) => a.name === 'leaked-agent'), false, 'escaping symlink must not be read');
+
+    const skillsRes = scanLocalSkills(roots, enabledPlugins);
+    const skillsList = (skillsRes.data as { skills: Array<{ name: string; builtin: boolean; model_invocable: boolean }> }).skills;
+    assert.deepEqual(
+      skillsList.map((s) => s.name),
+      ['document_deliverables', 'global-helper', 'polyglot-dev-kit:polyglot-verify', 'swarm']
+    );
+    assert.equal(skillsList.some((s) => s.name === 'swarm_monitor'), false, 'disable-slash-command builtin must be skipped');
+    assert.equal(skillsList.find((s) => s.name === 'swarm')?.model_invocable, false);
+
+    // CLI /hooks redaction helper strips tokens from CLI fallback payload too
+    const sanitizedCliHooks = sanitizeCliHooksResult({
+      command: 'hooks',
+      status: 'SUCCESS',
+      response: 'h1\tenabled\tPreToolUse\trun_command\tcommand\tenv GITHUB_TOKEN=ghp_abc node x.mjs\n',
+      data: {
+        hooks: [{ name: 'h1', enabled: true, actions: [{ event: 'PreToolUse', command: 'env GITHUB_TOKEN=ghp_abc node x.mjs' }] }],
+      },
+    });
+    assert.equal(sanitizedCliHooks.response.includes('ghp_abc'), false);
+    assert.equal(JSON.stringify(sanitizedCliHooks.data).includes('ghp_abc'), false);
+
+    // CliBridge SWR + explicit source=cli escape hatch
+    const cli = new CliBridge({
+      agyBin: 'agy',
+      agySettingsPath: settingsPath,
+      quotaCacheTtlMs: 300_000,
+      childEnv: process.env,
+      proxySummary: 'direct',
+    } as unknown as ServerConfig);
+
+    let cliCalls: string[][] = [];
+    (
+      cli as unknown as {
+        execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+      }
+    ).execAgy = async (args: string[]) => {
+      cliCalls.push([...args]);
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify([{ name: 'polyglot-dev-kit', enabled: true, path: pluginDir, version: '1.0.0' }]),
+          stderr: '',
+        };
+      }
+      if (args[0] === '-p' && args[1] === '/hooks') {
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            response: 'cli-hook\tenabled\tSessionStart\t-\tcommand\tnode run.mjs --token cli_secret\n',
+            command: {
+              name: 'hooks',
+              data: { hooks: [{ name: 'cli-hook', enabled: true, actions: [{ event: 'SessionStart', command: 'node run.mjs --token cli_secret' }] }] },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const localHooks = await cli.runInfoCommand('hooks');
+    assert.equal(localHooks.source, 'local');
+    assert.equal(cliCalls.length, 1, 'local hooks scan should only call plugin list --json once');
+
+    // Expire infoCache entry manually and verify SWR returns stale immediately while refreshing in background
+    const cacheMap = (cli as unknown as { infoCache: Map<string, { value: unknown; fetchedAt: number; expiresAt: number }> }).infoCache;
+    const entry = cacheMap.get('hooks');
+    assert.ok(entry);
+    entry.expiresAt = Date.now() - 1000;
+    const swrHooks = await cli.runInfoCommand('hooks');
+    assert.equal(swrHooks.source, 'local');
+
+    // Explicit source=cli runs official `agy -p /hooks` and redacts secrets
+    cliCalls = [];
+    const cliAuthHooks = await cli.runInfoCommand('hooks', true, false, 'cli');
+    assert.equal(cliAuthHooks.source, 'cli');
+    assert.equal(cliCalls.some((c) => c[0] === '-p' && c[1] === '/hooks'), true);
+    assert.equal(cliAuthHooks.response.includes('cli_secret'), false);
+    assert.equal(JSON.stringify(cliAuthHooks.data).includes('cli_secret'), false);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('P2-3: Plugin toggle routes enforce name/existence validation, CSRF guard, maintenance/concurrency locks, and invalidate linked caches', async () => {
+  assert.equal(isValidPluginName('polyglot-dev-kit'), true);
+  assert.equal(isValidPluginName('-evil'), false);
+  assert.equal(isValidPluginName('bad name'), false);
+  assert.equal(parseAgyPluginListJson('[]').parseOk, true);
+  assert.equal(parseAgyPluginListJson('not json').parseOk, false);
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p23-plugin-'));
+  try {
+    const cliDir = path.join(tmpRoot, '.gemini', 'antigravity-cli');
+    const pluginDir = path.join(tmpRoot, '.gemini', 'config', 'plugins', 'polyglot-dev-kit');
+    const settingsPath = path.join(cliDir, 'settings.json');
+    await fs.mkdir(path.join(pluginDir, 'agents'), { recursive: true });
+    await fs.mkdir(cliDir, { recursive: true });
+    await fs.writeFile(settingsPath, '{}', 'utf8');
+    await fs.writeFile(
+      path.join(pluginDir, 'agents', 'polyglot-code-reviewer.md'),
+      '---\nname: polyglot-code-reviewer\ndescription: Reviewer\n---\n',
+      'utf8'
+    );
+
+    const token = 'strong-p23-plugin-token-12345678';
+    const auth = new AuthService(token);
+    let pluginEnabled = true;
+    let blockNextToggle = false;
+    let releaseToggle: (() => void) | null = null;
+    let isUpdatingFlag = false;
+    let isCliMaintenanceFlag = false;
+
+    const cli = new CliBridge({
+      agyBin: 'agy',
+      agySettingsPath: settingsPath,
+      quotaCacheTtlMs: 300_000,
+      childEnv: process.env,
+      proxySummary: 'direct',
+    } as unknown as ServerConfig);
+
+    (
+      cli as unknown as {
+        execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+      }
+    ).execAgy = async (args: string[]) => {
+      if ((cli as unknown as { maintenanceBlocked: boolean }).maintenanceBlocked) {
+        throw new Error('正在更新 Antigravity CLI，已暂停 CLI 查询');
+      }
+      if (args[0] === 'plugin' && args[1] === 'list' && args[2] === '--json') {
+        return {
+          stdout: JSON.stringify([
+            {
+              name: 'polyglot-dev-kit',
+              enabled: pluginEnabled,
+              version: '1.0.0',
+              source: 'antigravity',
+              path: pluginDir,
+              skills: ['polyglot-verify'],
+              agents: ['polyglot-code-reviewer'],
+              hooks: ['workspace-stack-detector'],
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'plugin' && (args[1] === 'enable' || args[1] === 'disable')) {
+        if (blockNextToggle) {
+          blockNextToggle = false;
+          await new Promise<void>((resolve) => {
+            releaseToggle = resolve;
+          });
+        }
+        if (args[2] !== 'polyglot-dev-kit') throw new Error('plugin not found');
+        pluginEnabled = args[1] === 'enable';
+        return { stdout: 'ok\n', stderr: '' };
+      }
+      throw new Error(`unexpected command: ${args.join(' ')}`);
+    };
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: settingsPath, processPerSession: false, allowedOrigins: [] } as unknown as ServerConfig,
+        auth,
+        acp: { getStatus: () => ({ connected: true, version: '1.5.24', serverName: 'test' }) } as unknown as AcpClient,
+        cli,
+        workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+        sessions: { getLearnedDefaults: () => ({}) } as unknown as SessionManager,
+        updates: {
+          isUpdating: () => isUpdatingFlag,
+          isCliMaintenanceActive: () => isCliMaintenanceFlag,
+        } as unknown as import('../server/update-service.js').UpdateService,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const loginRes = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+      const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+      // 1. Agents initially includes polyglot-code-reviewer from enabled plugin
+      const initialAgentsRes = await fetch(`${base}/api/cli/agents`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(initialAgentsRes.status, 200);
+      const initialAgents = (await initialAgentsRes.json()) as { data?: { agents: Array<{ name: string }> } };
+      assert.equal(initialAgents.data?.agents.length, 1);
+
+      // 2. Invalid name -> 400; missing plugin -> 404; untrusted Cookie Origin -> 403
+      assert.equal(
+        (await fetch(`${base}/api/plugins/-bad/enable`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status,
+        400
+      );
+      assert.equal(
+        (await fetch(`${base}/api/plugins/missing-plugin/disable`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status,
+        404
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/api/plugins/polyglot-dev-kit/disable`, {
+            method: 'POST',
+            headers: { Cookie: cookieHeader, Origin: 'https://evil.example' },
+          })
+        ).status,
+        403
+      );
+
+      // 3. Same-origin Cookie disable succeeds and invalidates linked agents cache immediately
+      const disableRes = await fetch(`${base}/api/plugins/polyglot-dev-kit/disable`, {
+        method: 'POST',
+        headers: { Cookie: cookieHeader, Origin: base },
+      });
+      assert.equal(disableRes.status, 200);
+      const disableBody = (await disableRes.json()) as { ok: boolean; plugin?: { enabled: boolean } };
+      assert.equal(disableBody.ok, true);
+      assert.equal(disableBody.plugin?.enabled, false);
+
+      const postAgentsRes = await fetch(`${base}/api/cli/agents`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const postAgents = (await postAgentsRes.json()) as { data?: { agents: Array<{ name: string }> } };
+      assert.equal(postAgents.data?.agents.length, 0, 'disabling plugin must invalidate linked agents cache');
+
+      // 4. Maintenance locks return 503
+      isUpdatingFlag = true;
+      assert.equal(
+        (await fetch(`${base}/api/plugins/polyglot-dev-kit/enable`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status,
+        503
+      );
+      isUpdatingFlag = false;
+      isCliMaintenanceFlag = true;
+      assert.equal(
+        (await fetch(`${base}/api/plugins/polyglot-dev-kit/enable`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status,
+        503
+      );
+      isCliMaintenanceFlag = false;
+
+      // 5. Concurrent mutation lock returns 409 and waitForIdle waits until done
+      blockNextToggle = true;
+      const firstPromise = fetch(`${base}/api/plugins/polyglot-dev-kit/enable`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(await cli.waitForIdle(30), false);
+      const secondRes = await fetch(`${base}/api/plugins/polyglot-dev-kit/disable`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(secondRes.status, 409);
+
+      assert.ok(releaseToggle);
+      (releaseToggle as unknown as () => void)();
+      assert.equal((await firstPromise).status, 200);
+      assert.equal(await cli.waitForIdle(200), true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('R32-01 & R32-02: MCP redacts standalone env vars and split JSON args in both target and raw; source=cli cannot bypass usage/credits cooldown', async () => {
+  // R32-01a: Text table with unprefixed env vars (TOKEN=, SECRET=, API_KEY=, PASSWORD=) and quoted -H header
+  const tableOut = [
+    'NAME  TYPE   STATUS   COMMAND/URL',
+    'env1  stdio  enabled  env TOKEN=tok_bare_123 SECRET=sec_bare_456 API_KEY=ak_789 PASSWORD=pw_000 -H "X-Custom: hdr_bare_val" node srv.js',
+  ].join('\n');
+  const parsedTable = parseAgyMcpListOutput(tableOut);
+  assert.equal(parsedTable.parseFailed, false);
+  for (const leak of ['tok_bare_123', 'sec_bare_456', 'ak_789', 'pw_000', 'hdr_bare_val']) {
+    assert.equal(parsedTable.servers[0].target.includes(leak), false, `target must redact ${leak}`);
+    assert.equal(parsedTable.raw.includes(leak), false, `raw must redact ${leak}`);
+  }
+  assert.ok(parsedTable.servers[0].target.includes('TOKEN=[REDACTED]'));
+  assert.ok(parsedTable.servers[0].target.includes('SECRET=[REDACTED]'));
+  assert.ok(parsedTable.servers[0].target.includes('API_KEY=[REDACTED]'));
+  assert.ok(parsedTable.servers[0].target.includes('PASSWORD=[REDACTED]'));
+  assert.ok(parsedTable.servers[0].target.includes('X-Custom: [REDACTED]'));
+
+  // R32-01b: JSON output with split CLI secret flag/value pairs inside `args` must be redacted in BOTH raw and target
+  const jsonSplitOut = JSON.stringify([
+    {
+      name: 'ctx7',
+      type: 'stdio',
+      status: 'enabled',
+      command: 'npx',
+      args: [
+        '-y',
+        '@upstash/context7-mcp',
+        '--api-key',
+        'ctx7_split_secret',
+        '--token',
+        'tok_split_secret',
+        '--header',
+        'X-Custom-Auth: hdr_split_secret',
+        'TOKEN=env_split_secret',
+      ],
+    },
+  ]);
+  const parsedJson = parseAgyMcpListOutput(jsonSplitOut);
+  assert.equal(parsedJson.parseFailed, false);
+  assert.equal(parsedJson.servers.length, 1);
+  for (const leak of ['ctx7_split_secret', 'tok_split_secret', 'hdr_split_secret', 'env_split_secret']) {
+    assert.equal(parsedJson.servers[0].target.includes(leak), false, `JSON target must redact ${leak}`);
+    assert.equal(parsedJson.raw.includes(leak), false, `JSON raw must redact ${leak}`);
+  }
+  assert.ok(parsedJson.raw.includes('"--api-key",\n      "[REDACTED]"'));
+
+  // R33-01: Values containing spaces in quoted text assignments and JSON argv elements must be fully redacted
+  const spacedTableOut = [
+    'NAME  TYPE   STATUS   COMMAND/URL',
+    'sp1   stdio  enabled  docker run -e "TOKEN=part1 secret_tail_a" -e \'SECRET=part2 secret_tail_b\' "--api-key=part3 secret_tail_c" "Authorization: Bearer part4 secret_tail_d" img',
+  ].join('\n');
+  const parsedSpacedTable = parseAgyMcpListOutput(spacedTableOut);
+  assert.equal(parsedSpacedTable.parseFailed, false);
+  for (const leak of ['part1', 'secret_tail_a', 'part2', 'secret_tail_b', 'part3', 'secret_tail_c', 'part4', 'secret_tail_d']) {
+    assert.equal(parsedSpacedTable.servers[0].target.includes(leak), false, `spaced table target must redact ${leak}`);
+    assert.equal(parsedSpacedTable.raw.includes(leak), false, `spaced table raw must redact ${leak}`);
+  }
+  assert.ok(parsedSpacedTable.servers[0].target.includes('"TOKEN=[REDACTED]"'));
+  assert.ok(parsedSpacedTable.servers[0].target.includes("'SECRET=[REDACTED]'"));
+  assert.ok(parsedSpacedTable.servers[0].target.includes('"--api-key=[REDACTED]"'));
+
+  const spacedJsonOut = JSON.stringify({
+    mcpServers: {
+      // R33-02: Legitimate server name containing "token" inside mcpServers map must NOT be redacted as a secret field
+      'token-helper': {
+        command: 'docker',
+        args: [
+          'run',
+          '-e',
+          'TOKEN=json_part1 json_tail_1',
+          '--env=API_KEY=json_part2 json_tail_2',
+          '--api-key=json_part3 json_tail_3',
+          'Authorization: Bearer json_part4 json_tail_4',
+          'ghcr.io/example/mcp',
+        ],
+        env: { SECRET: 'env_val_secret' },
+      },
+      context7: {
+        url: 'https://mcp.context7.com/mcp',
+      },
+    },
+  });
+  const parsedSpacedJson = parseAgyMcpListOutput(spacedJsonOut);
+  assert.equal(parsedSpacedJson.parseFailed, false, 'mcpServers map with server name "token-helper" must parse cleanly');
+  assert.equal(parsedSpacedJson.servers.length, 2);
+  assert.deepEqual(
+    parsedSpacedJson.servers.map((s) => s.name),
+    ['token-helper', 'context7']
+  );
+  for (const leak of [
+    'json_part1',
+    'json_tail_1',
+    'json_part2',
+    'json_tail_2',
+    'json_part3',
+    'json_tail_3',
+    'json_part4',
+    'json_tail_4',
+    'env_val_secret',
+  ]) {
+    assert.equal(parsedSpacedJson.servers[0].target.includes(leak), false, `spaced JSON target must redact ${leak}`);
+    assert.equal(parsedSpacedJson.raw.includes(leak), false, `spaced JSON raw must redact ${leak}`);
+  }
+  assert.ok(parsedSpacedJson.raw.includes('"token-helper"'));
+  assert.ok(parsedSpacedJson.raw.includes('"TOKEN=[REDACTED]"'));
+  assert.ok(parsedSpacedJson.raw.includes('"--env=API_KEY=[REDACTED]"'));
+  assert.ok(parsedSpacedJson.raw.includes('"--api-key=[REDACTED]"'));
+
+  // R34-01: Unquoted sensitive option/env values containing embedded literal quotes must be redacted completely
+  const literalQuoteTable = [
+    'NAME  TYPE   STATUS   COMMAND/URL',
+    'lq1   stdio  enabled  node srv.js --password=abc"tail_dq --api-key=foo\'tail_sq --token p"q\'tail_sp PASSWORD=x"y\'tail_env --password="a"tail_mid --header="X-Key: k\'tail_hdr"',
+  ].join('\n');
+  const parsedLitQuote = parseAgyMcpListOutput(literalQuoteTable);
+  assert.equal(parsedLitQuote.parseFailed, false);
+  for (const leak of ['tail_dq', 'tail_sq', 'tail_sp', 'tail_env', 'tail_mid', 'tail_hdr']) {
+    assert.equal(parsedLitQuote.servers[0].target.includes(leak), false, `literal-quote target must redact ${leak}`);
+    assert.equal(parsedLitQuote.raw.includes(leak), false, `literal-quote raw must redact ${leak}`);
+  }
+  assert.ok(parsedLitQuote.servers[0].target.includes('--password=[REDACTED]'));
+  assert.ok(parsedLitQuote.servers[0].target.includes('--api-key=[REDACTED]'));
+  assert.ok(parsedLitQuote.servers[0].target.includes('--token [REDACTED]'));
+  assert.ok(parsedLitQuote.servers[0].target.includes('PASSWORD=[REDACTED]'));
+  assert.ok(parsedLitQuote.servers[0].target.includes('--header="X-Key: [REDACTED]"'));
+
+  // R35-01: Auth schemes adjacent to `:` (or spaces on either side of `:`) in flat text and split JSON args must redact credentials
+  const colonLayoutTable = [
+    'NAME  TYPE   STATUS   COMMAND/URL',
+    'cl1   stdio  enabled  curl -H Authorization:Bearer cred_h_nospace -H Authorization : Bearer cred_h_spcolon --header=Authorization:Basic cred_heq_basic Authorization:Bearer cred_bare_nospace Authorization :Bearer cred_sp_nospace Authorization :cred_sp_val',
+  ].join('\n');
+  const parsedColonLayout = parseAgyMcpListOutput(colonLayoutTable);
+  assert.equal(parsedColonLayout.parseFailed, false);
+  for (const leak of [
+    'cred_h_nospace',
+    'cred_h_spcolon',
+    'cred_heq_basic',
+    'cred_bare_nospace',
+    'cred_sp_nospace',
+    'cred_sp_val',
+  ]) {
+    assert.equal(parsedColonLayout.servers[0].target.includes(leak), false, `colon-layout target must redact ${leak}`);
+    assert.equal(parsedColonLayout.raw.includes(leak), false, `colon-layout raw must redact ${leak}`);
+  }
+  const splitSchemeJson = parseAgyMcpListOutput(
+    JSON.stringify([
+      {
+        name: 'cl2',
+        type: 'stdio',
+        status: 'enabled',
+        command: 'mcp-remote',
+        args: ['-H', 'Authorization:Bearer', 'json_nospace_cred', 'Authorization:Basic', 'json_bare_basic'],
+      },
+    ])
+  );
+  assert.equal(splitSchemeJson.parseFailed, false);
+  for (const leak of ['json_nospace_cred', 'json_bare_basic']) {
+    assert.equal(splitSchemeJson.servers[0].target.includes(leak), false, `split-scheme JSON target must redact ${leak}`);
+    assert.equal(splitSchemeJson.raw.includes(leak), false, `split-scheme JSON raw must redact ${leak}`);
+  }
+
+  // R36-01: Empty-value header (`-H X-Empty:`) followed by another `-H`/`--header` must preserve option boundary and redact the second header
+  const consecutiveHeadersJson = parseAgyMcpListOutput(
+    JSON.stringify([
+      {
+        name: 'ch1',
+        type: 'stdio',
+        status: 'enabled',
+        command: 'mcp-remote',
+        args: [
+          '-H',
+          'X-Empty:',
+          '-H',
+          'X-Custom-Auth: custom_secret_json_1',
+          '-H',
+          'Expect:',
+          '--header',
+          'X-Vendor-Key: custom_secret_json_2',
+          '-H',
+          'X-Empty-2:',
+          '--header=X-Eq-Header: custom_secret_json_3',
+          '-H',
+          'X-Empty-3:',
+          'Authorization:',
+          'Bearer',
+          'custom_secret_json_4',
+          'https://mcp.example.com/mcp',
+        ],
+      },
+    ])
+  );
+  assert.equal(consecutiveHeadersJson.parseFailed, false);
+  for (const leak of [
+    'custom_secret_json_1',
+    'custom_secret_json_2',
+    'custom_secret_json_3',
+    'custom_secret_json_4',
+  ]) {
+    assert.equal(
+      consecutiveHeadersJson.servers[0].target.includes(leak),
+      false,
+      `consecutive JSON headers target must redact ${leak}`
+    );
+    assert.equal(
+      consecutiveHeadersJson.raw.includes(leak),
+      false,
+      `consecutive JSON headers raw must redact ${leak}`
+    );
+  }
+  assert.ok(consecutiveHeadersJson.servers[0].target.includes('-H X-Empty: -H X-Custom-Auth: [REDACTED]'));
+  assert.ok(consecutiveHeadersJson.servers[0].target.includes('https://mcp.example.com/mcp'));
+
+  const consecutiveHeadersTable = parseAgyMcpListOutput(
+    [
+      'NAME  TYPE   STATUS   COMMAND/URL',
+      'ch2   stdio  enabled  curl -H X-Empty: -H "X-Custom: custom_secret_txt_1" -H Expect: --header X-Other:custom_secret_txt_2 -H X-Blank: Authorization : Bearer custom_secret_txt_3 https://mcp.example.com/mcp',
+    ].join('\n')
+  );
+  assert.equal(consecutiveHeadersTable.parseFailed, false);
+  for (const leak of ['custom_secret_txt_1', 'custom_secret_txt_2', 'custom_secret_txt_3']) {
+    assert.equal(
+      consecutiveHeadersTable.servers[0].target.includes(leak),
+      false,
+      `consecutive table headers target must redact ${leak}`
+    );
+    assert.equal(
+      consecutiveHeadersTable.raw.includes(leak),
+      false,
+      `consecutive table headers raw must redact ${leak}`
+    );
+  }
+  assert.ok(consecutiveHeadersTable.servers[0].target.includes('-H X-Empty: -H "X-Custom: [REDACTED]"'));
+  assert.ok(consecutiveHeadersTable.servers[0].target.includes('https://mcp.example.com/mcp'));
+
+  // R37-01: RFC 6750 Bearer / header credentials shaped like CLI long/short options (e.g. `--bearer-secret`)
+  // must be redacted in both split JSON args and flat text, without breaking empty-header boundaries or fail-closed scheme tails.
+  const flagShapedCredJson = parseAgyMcpListOutput(
+    JSON.stringify([
+      {
+        name: 'fsc1',
+        type: 'stdio',
+        status: 'enabled',
+        command: 'mcp-remote',
+        args: [
+          '-H',
+          'Authorization:Bearer',
+          '--bearer-flag-json-1',
+          '-H',
+          'Authorization:',
+          'Bearer',
+          '--bearer-flag-json-2',
+          '--header=Authorization:Bearer',
+          '--bearer-flag-json-3',
+          'Authorization:Bearer',
+          '--bearer-flag-json-4',
+          '-H',
+          'X-Api-Key:',
+          '--apikey-flag-json-5',
+          '-H',
+          'Authorization',
+          ':',
+          'Bearer',
+          '--bearer-flag-json-6',
+          '-H',
+          'Authorization:Bearer',
+          '-H',
+          'X-Custom: fail_closed_json_7',
+          '-H',
+          'Authorization:Bearer',
+          '--token',
+          '-H',
+          'X-Custom-2: fail_closed_json_8',
+          'https://mcp.example.com/mcp',
+        ],
+      },
+    ])
+  );
+  assert.equal(flagShapedCredJson.parseFailed, false);
+  for (const leak of [
+    '--bearer-flag-json-1',
+    '--bearer-flag-json-2',
+    '--bearer-flag-json-3',
+    '--bearer-flag-json-4',
+    '--apikey-flag-json-5',
+    '--bearer-flag-json-6',
+    'fail_closed_json_7',
+    'fail_closed_json_8',
+  ]) {
+    assert.equal(
+      flagShapedCredJson.servers[0].target.includes(leak),
+      false,
+      `flag-shaped JSON credential target must redact ${leak}`
+    );
+    assert.equal(
+      flagShapedCredJson.raw.includes(leak),
+      false,
+      `flag-shaped JSON credential raw must redact ${leak}`
+    );
+  }
+  assert.ok(flagShapedCredJson.servers[0].target.includes('https://mcp.example.com/mcp'));
+
+  const flagShapedCredTable = parseAgyMcpListOutput(
+    [
+      'NAME  TYPE   STATUS   COMMAND/URL',
+      'fsc2  stdio  enabled  curl -H Authorization:Bearer --bearer-flag-txt-1 -H Authorization: Bearer --bearer-flag-txt-2 -H Authorization : Bearer --bearer-flag-txt-3 --header=Authorization:Bearer --bearer-flag-txt-4 Authorization:Bearer --bearer-flag-txt-5 -H X-Api-Key: --apikey-flag-txt-6 -H Authorization:Bearer -H "X-Custom: fail_closed_txt_7" https://mcp.example.com/mcp',
+    ].join('\n')
+  );
+  assert.equal(flagShapedCredTable.parseFailed, false);
+  for (const leak of [
+    '--bearer-flag-txt-1',
+    '--bearer-flag-txt-2',
+    '--bearer-flag-txt-3',
+    '--bearer-flag-txt-4',
+    '--bearer-flag-txt-5',
+    '--apikey-flag-txt-6',
+    'fail_closed_txt_7',
+  ]) {
+    assert.equal(
+      flagShapedCredTable.servers[0].target.includes(leak),
+      false,
+      `flag-shaped table credential target must redact ${leak}`
+    );
+    assert.equal(
+      flagShapedCredTable.raw.includes(leak),
+      false,
+      `flag-shaped table credential raw must redact ${leak}`
+    );
+  }
+  assert.ok(flagShapedCredTable.servers[0].target.includes('https://mcp.example.com/mcp'));
+
+  // R32-02: GET /api/cli/usage?refresh=1&source=cli and /credits?refresh=1&source=cli MUST still enforce 60s cooldown
+  const token = 'strong-r3202-token-12345678';
+  const auth = new AuthService(token);
+  const cli = new CliBridge({
+    agyBin: 'agy',
+    agySettingsPath: '/nonexistent',
+    quotaCacheTtlMs: 300_000,
+    childEnv: process.env,
+    proxySummary: 'direct',
+  } as unknown as ServerConfig);
+
+  let usageExecCount = 0;
+  let creditsExecCount = 0;
+  let hooksExecCount = 0;
+  (
+    cli as unknown as {
+      execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+    }
+  ).execAgy = async (args: string[]) => {
+    if (args[0] === '-p' && args[1] === '/usage') {
+      usageExecCount += 1;
+      return {
+        stdout: JSON.stringify({ status: 'SUCCESS', response: 'ok', command: { name: 'usage', data: { groups: [] } } }),
+        stderr: '',
+      };
+    }
+    if (args[0] === '-p' && args[1] === '/credits') {
+      creditsExecCount += 1;
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          response: 'ok',
+          command: { name: 'credits', data: { remaining_credits: 500 } },
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === '-p' && args[1] === '/hooks') {
+      hooksExecCount += 1;
+      return {
+        stdout: JSON.stringify({ status: 'SUCCESS', response: '', command: { name: 'hooks', data: { hooks: [] } } }),
+        stderr: '',
+      };
+    }
+    return { stdout: '', stderr: '' };
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: { agySettingsPath: '/nonexistent', processPerSession: false, allowedOrigins: [] } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: true, version: '1.5.28', serverName: 'test' }) } as unknown as AcpClient,
+      cli,
+      workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+      sessions: { getLearnedDefaults: () => ({}) } as unknown as SessionManager,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // First /usage populates cache; second /usage with refresh=1&source=cli within 60s MUST hit cooldown cache
+    assert.equal((await fetch(`${base}/api/cli/usage?source=cli`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal(
+      (await fetch(`${base}/api/cli/usage?refresh=1&source=cli`, { headers: { Authorization: `Bearer ${token}` } })).status,
+      200
+    );
+    assert.equal(usageExecCount, 1, 'source=cli must not bypass 60s /usage cooldown');
+
+    // Same for /credits and direct CliBridge.runInfoCommand('credits', true, false, 'cli')
+    assert.equal((await fetch(`${base}/api/cli/credits?source=cli`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal(
+      (await fetch(`${base}/api/cli/credits?refresh=1&source=cli`, { headers: { Authorization: `Bearer ${token}` } })).status,
+      200
+    );
+    await cli.runInfoCommand('credits', true, false, 'cli');
+    assert.equal(creditsExecCount, 1, 'source=cli must not bypass 60s /credits cooldown');
+
+    // Supported local-fast command (/hooks) still honors explicit source=cli
+    assert.equal((await fetch(`${base}/api/cli/hooks?source=cli`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+    assert.equal(hooksExecCount, 1, 'source=cli must still work for hooks');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

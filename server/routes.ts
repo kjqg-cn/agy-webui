@@ -10,7 +10,7 @@ import {
   type AttachmentStore,
 } from './attachment-store.js';
 import { isHttpsRequest, type AuthService } from './auth.js';
-import type { CliBridge } from './cli-bridge.js';
+import { LOCAL_FAST_INFO_COMMANDS, McpError, PluginError, type CliBridge } from './cli-bridge.js';
 import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
 import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
 import { UpdateError, type UpdateService } from './update-service.js';
@@ -264,7 +264,60 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       if (rejectIfCliMaintenance(res)) return;
       const force = req.query.refresh === '1' || req.query.refresh === 'true';
-      const result = await cli.runInfoCommand(req.params.command, force);
+      const normalizedCmd = req.params.command.replace(/^\/+/, '').trim().toLowerCase();
+      const source = req.query.source === 'cli' && LOCAL_FAST_INFO_COMMANDS.has(normalizedCmd) ? 'cli' : undefined;
+      const result = await cli.runInfoCommand(req.params.command, force, false, source);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/plugins/:name/enable', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const result = await cli.setPluginEnabled(req.params.name, true);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/plugins/:name/disable', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const result = await cli.setPluginEnabled(req.params.name, false);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/mcp', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfCliMaintenance(res)) return;
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const result = await cli.listMcpServers(force);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/mcp/:name/enable', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const result = await cli.setMcpServerEnabled(req.params.name, true);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/mcp/:name/disable', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const result = await cli.setMcpServerEnabled(req.params.name, false);
       res.json(result);
     } catch (err) {
       handleRouteError(res, err);
@@ -774,7 +827,12 @@ function handleRouteError(res: Response, err: unknown): void {
     res.status(err.statusCode).json({ error: err.message, ...(err.logs ? { logs: err.logs } : {}) });
     return;
   }
-  if (err instanceof WorkspaceError || err instanceof AttachmentError) {
+  if (
+    err instanceof WorkspaceError ||
+    err instanceof AttachmentError ||
+    err instanceof McpError ||
+    err instanceof PluginError
+  ) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }

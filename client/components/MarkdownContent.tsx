@@ -5,6 +5,13 @@ import { Check, Copy, FileCode2 } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
 import { copyText } from '../lib/clipboard';
 import { parseFileLinkHref } from '../lib/fileLinks';
+import { useHighlightedLines } from '../lib/highlightLoader';
+import {
+  isMermaidLanguage,
+  normalizeHighlightLanguage,
+  shouldHighlightCode,
+} from '../lib/highlightMeta';
+import { MermaidBlock } from './MermaidBlock';
 
 export const MarkdownContent = React.memo(function MarkdownContent({
   text,
@@ -71,8 +78,11 @@ export const MarkdownContent = React.memo(function MarkdownContent({
               </code>
             );
           }
-          const lang = (className || '').replace('language-', '');
+          const lang = (className || '').replace(/^language-/, '');
           const codeText = String(children).replace(/\n$/, '');
+          if (isMermaidLanguage(lang)) {
+            return <MermaidBlock code={codeText} />;
+          }
           return <CodeBlock code={codeText} lang={lang} />;
         },
       }}
@@ -82,8 +92,13 @@ export const MarkdownContent = React.memo(function MarkdownContent({
   );
 });
 
-function CodeBlock({ code, lang }: { code: string; lang: string }) {
+const CodeBlock = React.memo(function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const [copied, setCopied] = useState(false);
+  const highlightedLines = useHighlightedLines(code, lang, 'codeblock');
+  const isTooLargeForHighlight = Boolean(
+    normalizeHighlightLanguage(lang) && !shouldHighlightCode(code, 'codeblock')
+  );
+
   const handleCopy = () => {
     void copyText(code).then((ok) => {
       if (!ok) return;
@@ -93,21 +108,45 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-slate-200 bg-slate-950 dark:border-slate-800">
-      <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3 py-1 text-[11px] text-slate-400">
-        <span className="font-mono">{lang || 'code'}</span>
+    <div className="my-2.5 overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/90 px-3 py-1 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate font-mono">{lang || 'code'}</span>
+          {isTooLargeForHighlight && (
+            <span className="shrink-0 rounded bg-slate-200/80 px-1 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+              纯文本
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={handleCopy}
-          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800"
+          className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-600 transition hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-100">
-        <code>{code}</code>
+      <pre className="agy-code-scroll overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-100">
+        <code>
+          {highlightedLines
+            ? highlightedLines.map((lineTokens, lineIdx) => (
+                <React.Fragment key={lineIdx}>
+                  {lineIdx > 0 ? '\n' : null}
+                  {lineTokens.map((tok, tokIdx) =>
+                    tok.className ? (
+                      <span key={tokIdx} className={tok.className}>
+                        {tok.text}
+                      </span>
+                    ) : (
+                      <React.Fragment key={tokIdx}>{tok.text}</React.Fragment>
+                    )
+                  )}
+                </React.Fragment>
+              ))
+            : code}
+        </code>
       </pre>
     </div>
   );
-}
+});
