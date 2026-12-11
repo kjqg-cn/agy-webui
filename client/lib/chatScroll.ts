@@ -80,3 +80,27 @@ export function resolvePrependScrollAction(input: ResolvePrependScrollInput): Pr
     nextScrollTop: Math.max(0, input.currentScrollTop + delta),
   };
 }
+
+export interface ComputeJumpScrollTopInput {
+  targetOffsetTop: number;
+  containerClientHeight: number;
+  containerScrollHeight: number;
+  topMarginRatio?: number;
+}
+
+/**
+ * Computes a comfortable target `scrollTop` when jumping to a specific message row
+ * inside `ChatArea`, placing the target near the upper band of the viewport while
+ * clamping safely within `[0, scrollHeight - clientHeight]`.
+ */
+export function computeMessageJumpScrollTop(input: ComputeJumpScrollTopInput): number {
+  const {
+    targetOffsetTop,
+    containerClientHeight,
+    containerScrollHeight,
+    topMarginRatio = 0.18,
+  } = input;
+  const maxTop = Math.max(0, containerScrollHeight - containerClientHeight);
+  const marginPx = Math.min(120, Math.max(16, Math.round(containerClientHeight * topMarginRatio)));
+  return Math.max(0, Math.min(maxTop, Math.round(targetOffsetTop - marginPx)));
+}

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
-import { ChatArea } from './components/ChatArea';
+import { ChatArea, type ChatJumpTarget } from './components/ChatArea';
 import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
@@ -10,6 +10,7 @@ import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightb
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
+import { SessionOutlineDrawer } from './components/SessionOutlineDrawer';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
@@ -75,10 +76,18 @@ export default function App() {
   const [gitDrawerMounted, setGitDrawerMounted] = useState(false);
   const [gitTargetFile, setGitTargetFile] = useState<GitDrawerTargetFile | null>(null);
   const gitTargetSeqRef = useRef(0);
+  const [outlineDrawerOpen, setOutlineDrawerOpen] = useState(false);
+  const [chatJumpTarget, setChatJumpTarget] = useState<ChatJumpTarget | null>(null);
+  const [activeJumpMessageId, setActiveJumpMessageId] = useState<string | null>(null);
+  const [jumpingMessageId, setJumpingMessageId] = useState<string | null>(null);
+  const [jumpError, setJumpError] = useState<string | null>(null);
+  const jumpReqSeqRef = useRef(0);
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
   const activeCwdRef = useRef<string>('');
+  const activeSessionIdRef = useRef<string | null>(null);
+  const activeLoadedMsgIdsRef = useRef<Set<string>>(new Set());
   const fileReturnTargetRef = useRef<HTMLElement | null>(null);
   const flashedFileSourceRef = useRef<HTMLElement | null>(null);
   const fileReturnDelayTimerRef = useRef<number | null>(null);
@@ -108,6 +117,7 @@ export default function App() {
   const openFilePreview = React.useCallback(
     (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
       clearFileReturnFlash();
+      setOutlineDrawerOpen(false);
       fileReturnTargetRef.current = sourceEl ?? null;
       setFileDrawerMounted(true);
       setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
@@ -119,6 +129,7 @@ export default function App() {
     (filePath?: string) => {
       const cwd = activeCwdRef.current;
       if (cwd) void refreshGitStatus(cwd);
+      setOutlineDrawerOpen(false);
       gitTargetSeqRef.current += 1;
       setGitTargetFile({ path: filePath || null, seq: gitTargetSeqRef.current });
       setGitDrawerMounted(true);
@@ -129,6 +140,66 @@ export default function App() {
   const closeGitDrawer = React.useCallback(() => {
     setGitDrawerOpen(false);
   }, []);
+  const toggleOutlineDrawer = React.useCallback(() => {
+    setOutlineDrawerOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setGitDrawerOpen(false);
+        setJumpError(null);
+      }
+      return next;
+    });
+  }, []);
+  const closeOutlineDrawer = React.useCallback(() => {
+    setOutlineDrawerOpen(false);
+  }, []);
+  const loadMessagesUntil = ui.loadMessagesUntil;
+  const returnToLatest = ui.returnToLatest;
+  const handleReturnToLatest = React.useCallback(async () => {
+    jumpReqSeqRef.current += 1;
+    setChatJumpTarget(null);
+    setActiveJumpMessageId(null);
+    setJumpingMessageId(null);
+    setJumpError(null);
+    return returnToLatest();
+  }, [returnToLatest]);
+  const handleJumpToMessage = React.useCallback(
+    async (messageId: string) => {
+      const targetSid = activeSessionIdRef.current;
+      if (!targetSid || !messageId) return;
+      const reqSeq = ++jumpReqSeqRef.current;
+      setJumpError(null);
+      setActiveJumpMessageId(messageId);
+      // Set jumpTarget up front so ChatArea unpins immediately before any cross-page prepend commits
+      setChatJumpTarget({ messageId, seq: reqSeq });
+
+      const alreadyLoaded = activeLoadedMsgIdsRef.current.has(messageId);
+      if (!alreadyLoaded) {
+        setJumpingMessageId(messageId);
+        const res = await loadMessagesUntil(messageId);
+        if (jumpReqSeqRef.current !== reqSeq || activeSessionIdRef.current !== targetSid) {
+          return;
+        }
+        setJumpingMessageId(null);
+        if (!res.ok) {
+          setChatJumpTarget(null);
+          if (!res.aborted && res.error) {
+            setJumpError(res.error);
+          }
+          return;
+        }
+      }
+
+      if (jumpReqSeqRef.current !== reqSeq || activeSessionIdRef.current !== targetSid) {
+        return;
+      }
+      // Mobile (< lg): auto-close drawer so jumped message is immediately visible; desktop stays open for rapid browsing
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setOutlineDrawerOpen(false);
+      }
+    },
+    [loadMessagesUntil]
+  );
   const closeFilePreview = React.useCallback(() => {
     setFilePreviewReq(null);
     const targetEl = fileReturnTargetRef.current;
@@ -207,6 +278,26 @@ export default function App() {
   }, [displayUsageState.nextResetAtMs, effectiveQuotaNowMs]);
 
   const activeSessionId = ui.activeSession?.sessionId || null;
+  const activeSessionMessages = ui.activeSession?.messages;
+  const loadedMessageIds = useMemo(
+    () => new Set((activeSessionMessages || []).map((m) => m.id)),
+    [activeSessionMessages]
+  );
+  useEffect(() => {
+    activeLoadedMsgIdsRef.current = loadedMessageIds;
+  }, [loadedMessageIds]);
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+    jumpReqSeqRef.current += 1;
+    setChatJumpTarget(null);
+    setActiveJumpMessageId(null);
+    setJumpingMessageId(null);
+    setJumpError(null);
+    if (!activeSessionId) {
+      setOutlineDrawerOpen(false);
+    }
+  }, [activeSessionId]);
+
   const sidebarBadgeCounts = useMemo(() => {
     let backgroundRunningCount = 0;
     let unreadCompletedCount = 0;
@@ -222,11 +313,14 @@ export default function App() {
     return { backgroundRunningCount, unreadCompletedCount, unreadFailedCount };
   }, [ui.runningSessionIds, ui.unreadBySession, activeSessionId]);
 
-  const activeSessionMessages = ui.activeSession?.messages;
   const activeRecentUserPrompts = ui.activeSession?.recentUserPrompts;
+  const activeHasNewerMessages = Boolean(ui.activeSession?.hasNewerMessages);
   const activeUserHistory = useMemo(
-    () => mergeSessionUserHistory(activeRecentUserPrompts, activeSessionMessages),
-    [activeRecentUserPrompts, activeSessionMessages]
+    () =>
+      mergeSessionUserHistory(activeRecentUserPrompts, activeSessionMessages, {
+        hasNewerMessages: activeHasNewerMessages,
+      }),
+    [activeRecentUserPrompts, activeSessionMessages, activeHasNewerMessages]
   );
 
   if (!ui.authChecked) {
@@ -325,11 +419,13 @@ export default function App() {
           backgroundRunningCount={sidebarBadgeCounts.backgroundRunningCount}
           unreadCompletedCount={sidebarBadgeCounts.unreadCompletedCount}
           unreadFailedCount={sidebarBadgeCounts.unreadFailedCount}
+          outlineDrawerOpen={outlineDrawerOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onToggleDark={() => setDark((v) => !v)}
           onChangeSoundVolume={ui.setSoundVolume}
           onChangeDesktopNotificationsEnabled={ui.setDesktopNotificationsEnabled}
           onOpenGitDrawer={() => openGitDrawer()}
+          onToggleOutlineDrawer={toggleOutlineDrawer}
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
@@ -402,57 +498,79 @@ export default function App() {
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <ChatArea
-            session={ui.activeSession}
-            sessionLoading={ui.sessionLoading}
-            loadingOlderMessages={ui.loadingOlderMessages}
-            clockOffsetMs={ui.clockOffsetMs}
-            selectedWorkspaceName={selectedWorkspaceName}
-            recentSessions={ui.sessions}
-            onFocusComposer={handleFocusComposer}
-            onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
-            onLoadOlderMessages={ui.loadOlderMessages}
-            onOpenFile={openFilePreview}
-            onPreviewImage={setPreviewImage}
-            isGitRepo={Boolean(ui.gitStatus?.isRepo)}
-            onOpenGitDiff={openGitDrawer}
-          />
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <ChatArea
+                session={ui.activeSession}
+                sessionLoading={ui.sessionLoading}
+                loadingOlderMessages={ui.loadingOlderMessages}
+                loadingNewerMessages={ui.loadingNewerMessages}
+                clockOffsetMs={ui.clockOffsetMs}
+                selectedWorkspaceName={selectedWorkspaceName}
+                recentSessions={ui.sessions}
+                jumpTarget={chatJumpTarget}
+                pinBottomSeq={ui.pinBottomSeq}
+                onFocusComposer={handleFocusComposer}
+                onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
+                onLoadOlderMessages={ui.loadOlderMessages}
+                onLoadNewerMessages={ui.loadNewerMessages}
+                onReturnToLatest={handleReturnToLatest}
+                onOpenFile={openFilePreview}
+                onPreviewImage={setPreviewImage}
+                isGitRepo={Boolean(ui.gitStatus?.isRepo)}
+                onOpenGitDiff={openGitDrawer}
+              />
 
-          <PermissionBar
-            currentSessionId={ui.activeSession?.sessionId || null}
-            allPermissions={ui.globalPermissions}
-            onRespond={ui.respondPermission}
-            onJumpToSession={(sid) => void ui.openSession(sid)}
-          />
+              <PermissionBar
+                currentSessionId={ui.activeSession?.sessionId || null}
+                allPermissions={ui.globalPermissions}
+                onRespond={ui.respondPermission}
+                onJumpToSession={(sid) => void ui.openSession(sid)}
+              />
 
-          <ElicitationBar
-            currentSessionId={ui.activeSession?.sessionId || null}
-            allElicitations={ui.globalElicitations}
-            onRespond={ui.respondElicitation}
-            onJumpToSession={(sid) => void ui.openSession(sid)}
+              <ElicitationBar
+                currentSessionId={ui.activeSession?.sessionId || null}
+                allElicitations={ui.globalElicitations}
+                onRespond={ui.respondElicitation}
+                onJumpToSession={(sid) => void ui.openSession(sid)}
+              />
+            </div>
+
+            <Composer
+              sessionId={ui.activeSession?.sessionId || null}
+              cwd={activeCwd}
+              isRunning={Boolean(ui.activeSession?.isRunning)}
+              disabled={false}
+              configOptions={effectiveConfigOptions}
+              modes={effectiveModes}
+              availableCommands={effectiveCommands}
+              userHistory={activeUserHistory}
+              onSend={ui.sendPrompt}
+              onCancel={ui.cancelTurn}
+              onSetConfig={ui.setConfigOption}
+              onSetMode={ui.setMode}
+              onOpenResume={handleOpenResume}
+              onPreviewImage={setPreviewImage}
+              onOpenFile={openFilePreview}
+              onError={ui.showError}
+              inputRef={composerInputRef}
+            />
+          </div>
+
+          <SessionOutlineDrawer
+            open={outlineDrawerOpen && Boolean(activeSessionId)}
+            sessionId={activeSessionId}
+            cwd={activeCwd}
+            totalMessages={ui.activeSession?.totalMessages ?? ui.activeSession?.messages.length ?? 0}
+            loadedMessageIds={loadedMessageIds}
+            activeJumpMessageId={activeJumpMessageId}
+            jumpingMessageId={jumpingMessageId}
+            jumpError={jumpError}
+            onJumpToMessage={(msgId) => void handleJumpToMessage(msgId)}
+            onClose={closeOutlineDrawer}
           />
         </div>
-
-        <Composer
-          sessionId={ui.activeSession?.sessionId || null}
-          cwd={activeCwd}
-          isRunning={Boolean(ui.activeSession?.isRunning)}
-          disabled={false}
-          configOptions={effectiveConfigOptions}
-          modes={effectiveModes}
-          availableCommands={effectiveCommands}
-          userHistory={activeUserHistory}
-          onSend={ui.sendPrompt}
-          onCancel={ui.cancelTurn}
-          onSetConfig={ui.setConfigOption}
-          onSetMode={ui.setMode}
-          onOpenResume={handleOpenResume}
-          onPreviewImage={setPreviewImage}
-          onOpenFile={openFilePreview}
-          onError={ui.showError}
-          inputRef={composerInputRef}
-        />
       </main>
 
       {gitDrawerMounted && (

@@ -105,6 +105,37 @@ export interface ParsedHelpData {
   commands: ParsedHelpCommand[];
 }
 
+export interface ParsedConfigPermissionsSummary {
+  denyCount: number;
+  askCount: number;
+  allowCount: number;
+  totalCount: number;
+}
+
+export interface ParsedConfigCommandEntry {
+  key: 'statusLine' | 'title';
+  label: string;
+  type: string;
+  command: string;
+  enabled: boolean | null;
+}
+
+export type ParsedConfigNotifications =
+  | { kind: 'boolean'; enabled: boolean }
+  | { kind: 'string'; value: string };
+
+export interface ParsedConfigData {
+  model: string | null;
+  approvalMode: string | null;
+  notifications: ParsedConfigNotifications | null;
+  permissions: ParsedConfigPermissionsSummary | null;
+  commandHooks: ParsedConfigCommandEntry[];
+  trustedWorkspaces: string[] | null;
+  extra: Record<string, unknown>;
+  extraKeyCount: number;
+  isEmpty: boolean;
+}
+
 export interface InlineCodeSegment {
   code: boolean;
   text: string;
@@ -674,4 +705,144 @@ export function getInfoToggleImpact(kind: InfoToggleKind, activeTab: string | nu
     clearLoadingOnActiveTab: activeTab === 'plugin',
     refreshActiveTab,
   };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+const CONFIG_COMMAND_HOOK_LABELS: Record<'statusLine' | 'title', string> = {
+  statusLine: '状态栏 (statusLine)',
+  title: '终端标题 (title)',
+};
+
+const CONFIG_COMMAND_HOOK_KEYS = new Set(['type', 'command', 'enabled']);
+
+/**
+ * Splits sanitized `settings.json` into structured display sections while preserving every
+ * unrecognized or non-standard key in `extra` so no configuration field is ever hidden.
+ */
+export function parseConfigSettings(
+  settings: Record<string, unknown> | null | undefined
+): ParsedConfigData {
+  const result: ParsedConfigData = {
+    model: null,
+    approvalMode: null,
+    notifications: null,
+    permissions: null,
+    commandHooks: [],
+    trustedWorkspaces: null,
+    extra: {},
+    extraKeyCount: 0,
+    isEmpty: true,
+  };
+
+  if (!isPlainRecord(settings)) {
+    return result;
+  }
+
+  const entries = Object.entries(settings);
+  if (entries.length === 0) {
+    return result;
+  }
+  result.isEmpty = false;
+
+  for (const [key, value] of entries) {
+    if (key === 'model') {
+      if (typeof value === 'string' && value.trim()) {
+        result.model = value.trim();
+      } else {
+        result.extra[key] = value;
+      }
+      continue;
+    }
+
+    if (key === 'approvalMode') {
+      if (typeof value === 'string' && value.trim()) {
+        result.approvalMode = value.trim();
+      } else {
+        result.extra[key] = value;
+      }
+      continue;
+    }
+
+    if (key === 'notifications') {
+      if (typeof value === 'boolean') {
+        result.notifications = { kind: 'boolean', enabled: value };
+      } else if (typeof value === 'string' && value.trim()) {
+        result.notifications = { kind: 'string', value: value.trim() };
+      } else {
+        result.extra[key] = value;
+      }
+      continue;
+    }
+
+    if (key === 'permissions') {
+      if (isPlainRecord(value)) {
+        const allowValid = value.allow === undefined || isStringArray(value.allow);
+        const denyValid = value.deny === undefined || isStringArray(value.deny);
+        const askValid = value.ask === undefined || isStringArray(value.ask);
+        if (allowValid && denyValid && askValid) {
+          const allowCount = Array.isArray(value.allow) ? value.allow.length : 0;
+          const denyCount = Array.isArray(value.deny) ? value.deny.length : 0;
+          const askCount = Array.isArray(value.ask) ? value.ask.length : 0;
+          result.permissions = {
+            denyCount,
+            askCount,
+            allowCount,
+            totalCount: denyCount + askCount + allowCount,
+          };
+          const extraPermEntries = Object.entries(value).filter(
+            ([subKey]) => subKey !== 'allow' && subKey !== 'deny' && subKey !== 'ask'
+          );
+          if (extraPermEntries.length > 0) {
+            result.extra.permissions = Object.fromEntries(extraPermEntries);
+          }
+          continue;
+        }
+      }
+      result.extra[key] = value;
+      continue;
+    }
+
+    if (key === 'statusLine' || key === 'title') {
+      if (isPlainRecord(value)) {
+        const subKeys = Object.keys(value);
+        const keysValid = subKeys.length > 0 && subKeys.every((k) => CONFIG_COMMAND_HOOK_KEYS.has(k));
+        const typeValid = value.type === undefined || typeof value.type === 'string';
+        const commandValid = value.command === undefined || typeof value.command === 'string';
+        const enabledValid = value.enabled === undefined || typeof value.enabled === 'boolean';
+        if (keysValid && typeValid && commandValid && enabledValid) {
+          result.commandHooks.push({
+            key,
+            label: CONFIG_COMMAND_HOOK_LABELS[key],
+            type: typeof value.type === 'string' ? value.type.trim() : '',
+            command: typeof value.command === 'string' ? value.command : '',
+            enabled: typeof value.enabled === 'boolean' ? value.enabled : null,
+          });
+          continue;
+        }
+      }
+      result.extra[key] = value;
+      continue;
+    }
+
+    if (key === 'trustedWorkspaces') {
+      if (isStringArray(value)) {
+        result.trustedWorkspaces = value.map((item) => item.trim()).filter(Boolean);
+      } else {
+        result.extra[key] = value;
+      }
+      continue;
+    }
+
+    result.extra[key] = value;
+  }
+
+  result.extraKeyCount = Object.keys(result.extra).length;
+  return result;
 }

@@ -1,12 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Bell,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
+  FileText,
+  FolderOpen,
   HelpCircle,
   History,
   Loader2,
@@ -14,6 +19,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  Settings,
   Shield,
   Sparkles,
   Terminal,
@@ -22,10 +28,13 @@ import {
 } from 'lucide-react';
 import type { CliCommandResult } from '@shared/protocol';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { copyText } from '../lib/clipboard';
+import { useHighlightedLines } from '../lib/highlightLoader';
 import {
   matchesSearchQuery,
   parseAgentsResult,
   parseChangelogResult,
+  parseConfigSettings,
   parseHelpResult,
   parseHooksResult,
   parsePermissionsResult,
@@ -65,6 +74,47 @@ function formatShortTime(iso: string | undefined): string {
   return new Date(ts).toLocaleTimeString();
 }
 
+export const JsonCodeBlock = React.memo(function JsonCodeBlock({
+  value,
+  jsonText,
+  className,
+}: {
+  value?: unknown;
+  jsonText?: string;
+  className?: string;
+}) {
+  const text = useMemo(
+    () => (jsonText !== undefined ? jsonText : JSON.stringify(value, null, 2) ?? ''),
+    [jsonText, value]
+  );
+  const highlightedLines = useHighlightedLines(text, 'json', 'fileviewer');
+
+  return (
+    <pre
+      className={`agy-code-scroll overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100 ${className || ''}`}
+    >
+      <code>
+        {highlightedLines
+          ? highlightedLines.map((lineTokens, lineIdx) => (
+              <React.Fragment key={lineIdx}>
+                {lineIdx > 0 ? '\n' : null}
+                {lineTokens.map((tok, tokIdx) =>
+                  tok.className ? (
+                    <span key={tokIdx} className={tok.className}>
+                      {tok.text}
+                    </span>
+                  ) : (
+                    <React.Fragment key={tokIdx}>{tok.text}</React.Fragment>
+                  )
+                )}
+              </React.Fragment>
+            ))
+          : text}
+      </code>
+    </pre>
+  );
+});
+
 function RawFallbackView({ result, warning }: { result: CliCommandResult; warning?: string }) {
   return (
     <div className="space-y-2.5">
@@ -74,13 +124,9 @@ function RawFallbackView({ result, warning }: { result: CliCommandResult; warnin
           <span>{warning}</span>
         </div>
       )}
-      {result.data !== undefined && (
-        <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-          {JSON.stringify(result.data, null, 2)}
-        </pre>
-      )}
+      {result.data !== undefined && <JsonCodeBlock value={result.data} />}
       {result.response && (
-        <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+        <pre className="agy-code-scroll overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
           {result.response}
         </pre>
       )}
@@ -1412,5 +1458,372 @@ export function InfoStructuredPanel({
       onConfirmPluginToggle={onConfirmPluginToggle}
       onDismissPluginMessage={onDismissPluginMessage}
     />
+  );
+}
+
+function getPathBasename(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, '');
+  if (!trimmed) return rawPath;
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || rawPath;
+}
+
+function formatApprovalModeHint(mode: string): string | null {
+  const normalized = mode.trim().toLowerCase();
+  if (normalized === 'auto-edit' || normalized === 'auto_edit' || normalized === 'accept-edits') {
+    return '自动批准文件编辑';
+  }
+  if (normalized === 'default' || normalized === 'ask') {
+    return '按权限规则确认';
+  }
+  if (normalized === 'yolo' || normalized === 'auto' || normalized === 'auto-approve') {
+    return '自动放行工具调用';
+  }
+  if (normalized === 'plan' || normalized === 'read-only') {
+    return '只读 / 计划模式';
+  }
+  return null;
+}
+
+export function ConfigStructuredPanel({
+  settingsPath,
+  settings,
+  onNavigateTab,
+}: {
+  settingsPath: string;
+  settings: Record<string, unknown>;
+  onNavigateTab?: (tab: Exclude<InfoModalTab, null>) => void;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const pathCopyTimerRef = useRef<number | null>(null);
+  const jsonCopyTimerRef = useRef<number | null>(null);
+
+  const formattedJson = useMemo(() => JSON.stringify(settings, null, 2) ?? '{}', [settings]);
+  const parsed = useMemo(() => parseConfigSettings(settings), [settings]);
+  const extraJson = useMemo(
+    () => (parsed.extraKeyCount > 0 ? JSON.stringify(parsed.extra, null, 2) : ''),
+    [parsed.extra, parsed.extraKeyCount]
+  );
+  const [extraOpen, setExtraOpen] = useState(() => extraJson.split('\n').length <= 30);
+
+  useEffect(() => {
+    return () => {
+      if (pathCopyTimerRef.current !== null) window.clearTimeout(pathCopyTimerRef.current);
+      if (jsonCopyTimerRef.current !== null) window.clearTimeout(jsonCopyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyPath = () => {
+    void copyText(settingsPath).then((ok) => {
+      if (!ok) return;
+      setCopiedPath(true);
+      if (pathCopyTimerRef.current !== null) window.clearTimeout(pathCopyTimerRef.current);
+      pathCopyTimerRef.current = window.setTimeout(() => setCopiedPath(false), 1500);
+    });
+  };
+
+  const handleCopyJson = () => {
+    void copyText(formattedJson).then((ok) => {
+      if (!ok) return;
+      setCopiedJson(true);
+      if (jsonCopyTimerRef.current !== null) window.clearTimeout(jsonCopyTimerRef.current);
+      jsonCopyTimerRef.current = window.setTimeout(() => setCopiedJson(false), 1500);
+    });
+  };
+
+  const hasCoreSettings =
+    parsed.model !== null || parsed.approvalMode !== null || parsed.notifications !== null;
+  const approvalHint = parsed.approvalMode ? formatApprovalModeHint(parsed.approvalMode) : null;
+  const extraKeys = useMemo(() => Object.keys(parsed.extra), [parsed.extra]);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-slate-600 dark:text-slate-300">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+          <span className="min-w-0 truncate font-mono text-[11px]" title={settingsPath}>
+            {settingsPath}
+          </span>
+          <button
+            type="button"
+            onClick={handleCopyPath}
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            title="复制配置文件路径"
+            aria-label="复制配置文件路径"
+          >
+            {copiedPath ? (
+              <Check className="h-3 w-3 text-emerald-500" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+          </button>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleCopyJson}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            {copiedJson ? (
+              <Check className="h-3 w-3 text-emerald-500" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span>{copiedJson ? '已复制' : '复制 JSON'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowRaw((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+              showRaw
+                ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Code2 className="h-3 w-3" />
+            <span>{showRaw ? '结构化' : '原始 JSON'}</span>
+          </button>
+        </div>
+      </div>
+
+      {showRaw ? (
+        <JsonCodeBlock jsonText={formattedJson} />
+      ) : parsed.isEmpty ? (
+        <EmptyCard
+          icon={Settings}
+          title="当前配置文件为空或尚未创建"
+          subtitle="配置变更后会保存在上方路径的 settings.json 中。"
+        />
+      ) : (
+        <div className="space-y-3">
+          {hasCoreSettings && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>默认模型</span>
+                </div>
+                <div className="mt-1.5 break-words text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {parsed.model || (
+                    <span className="font-normal text-slate-400 dark:text-slate-500">未指定</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <Shield className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>审批模式</span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {parsed.approvalMode ? (
+                    <>
+                      <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-xs font-medium text-indigo-700 dark:text-indigo-300">
+                        {parsed.approvalMode}
+                      </span>
+                      {approvalHint && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {approvalHint}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-xs text-slate-400 dark:text-slate-500">未指定</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <Bell className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>CLI 通知</span>
+                </div>
+                <div className="mt-1.5">
+                  {parsed.notifications === null ? (
+                    <span className="text-xs text-slate-400 dark:text-slate-500">未指定</span>
+                  ) : parsed.notifications.kind === 'boolean' ? (
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        parsed.notifications.enabled
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          parsed.notifications.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                        }`}
+                      />
+                      {parsed.notifications.enabled ? '已开启' : '已关闭'}
+                    </span>
+                  ) : (
+                    <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                      {parsed.notifications.value}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {parsed.permissions !== null && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  <Shield className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>权限规则</span>
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  共 {parsed.permissions.totalCount} 条
+                </span>
+                <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                  Deny {parsed.permissions.denyCount}
+                </span>
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Ask {parsed.permissions.askCount}
+                </span>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  Allow {parsed.permissions.allowCount}
+                </span>
+              </div>
+              {onNavigateTab && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('permissions')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                >
+                  <span>前往 Permissions</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {parsed.commandHooks.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <Terminal className="h-3.5 w-3.5 text-indigo-500" />
+                <span>终端集成</span>
+                <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  {parsed.commandHooks.length}
+                </span>
+              </div>
+              <div className="space-y-2">
+                {parsed.commandHooks.map((hook) => (
+                  <div
+                    key={hook.key}
+                    className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          {hook.label}
+                        </span>
+                        {hook.type && (
+                          <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                            {hook.type}
+                          </span>
+                        )}
+                      </div>
+                      {hook.enabled !== null && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            hook.enabled
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              hook.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                            }`}
+                          />
+                          {hook.enabled ? '已启用' : '已禁用'}
+                        </span>
+                      )}
+                    </div>
+                    {hook.command && (
+                      <div className="agy-code-scroll overflow-x-auto rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 font-mono text-[11px] whitespace-nowrap text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                        {hook.command}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {parsed.trustedWorkspaces !== null && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <FolderOpen className="h-3.5 w-3.5 text-indigo-500" />
+                <span>受信任工作空间</span>
+                <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  {parsed.trustedWorkspaces.length}
+                </span>
+              </div>
+              {parsed.trustedWorkspaces.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-3.5 py-3 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400">
+                  暂未配置受信任工作空间。
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200/70 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/80 dark:divide-slate-800/80 dark:border-slate-800 dark:bg-slate-950/60">
+                  {parsed.trustedWorkspaces.map((wsPath, idx) => (
+                    <div key={`${wsPath}-${idx}`} className="flex items-start gap-2.5 px-3 py-2">
+                      <FolderOpen className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                          {getPathBasename(wsPath)}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] break-all text-slate-500 dark:text-slate-400">
+                          {wsPath}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {parsed.extraKeyCount > 0 && (
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/50">
+              <button
+                type="button"
+                onClick={() => setExtraOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-slate-100/80 dark:hover:bg-slate-900/60"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {extraOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  )}
+                  <span className="shrink-0 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    其他配置字段
+                  </span>
+                  <span className="shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                    {parsed.extraKeyCount} 项
+                  </span>
+                  {!extraOpen && (
+                    <span className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                      {extraKeys.join(', ')}
+                    </span>
+                  )}
+                </div>
+              </button>
+              {extraOpen && (
+                <div className="border-t border-slate-200/80 p-2.5 dark:border-slate-800">
+                  <JsonCodeBlock jsonText={extraJson} />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

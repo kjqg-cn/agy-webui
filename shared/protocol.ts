@@ -325,17 +325,70 @@ export interface SessionSnapshot {
   messages: ChatMessage[];
   totalMessages?: number;
   hasMoreMessages?: boolean;
+  /** True when viewing a detached historical window that does not include the live tail */
+  hasNewerMessages?: boolean;
   recentUserPrompts?: SessionUserPromptEntry[];
   pendingPermissions: PendingPermission[];
   pendingElicitations: PendingElicitation[];
   lastError?: string | null;
 }
 
+export type SessionMessagesWindowMode = 'contiguous' | 'around';
+export type SessionMessagesDirection = 'before' | 'after';
+
 export interface SessionMessagesPage {
   messages: ChatMessage[];
   totalMessages: number;
   hasMoreMessages: boolean;
+  hasNewerMessages?: boolean;
+  windowMode?: SessionMessagesWindowMode;
+  direction?: SessionMessagesDirection;
+  reachedTarget?: boolean;
   cursorExpired?: boolean;
+  stateVersion?: number;
+  bootId?: string;
+}
+
+export interface SessionOutlineItem {
+  turnIndex: number;
+  messageId: string;
+  summary: string;
+  timestamp?: string;
+  attachmentCount?: number;
+}
+
+export interface SessionOutlineResponse {
+  sessionId: string;
+  totalMessages: number;
+  totalTurns: number;
+  items: SessionOutlineItem[];
+  stateVersion?: number;
+  bootId?: string;
+}
+
+export type SessionSearchScope = 'all' | 'user' | 'assistant';
+export type SessionSearchBlockKind = 'text' | 'thought' | 'tool' | 'plan' | 'file' | 'image';
+
+export interface SessionSearchMatch {
+  messageId: string;
+  role: 'user' | 'assistant' | 'system';
+  turnIndex: number;
+  blockKind: SessionSearchBlockKind;
+  matchCount: number;
+  snippet: string;
+  matchStart: number;
+  matchLength: number;
+  timestamp?: string;
+}
+
+export interface SessionSearchResponse {
+  sessionId: string;
+  query: string;
+  scope: SessionSearchScope;
+  totalMessages: number;
+  totalMatches: number;
+  truncated: boolean;
+  matches: SessionSearchMatch[];
   stateVersion?: number;
   bootId?: string;
 }

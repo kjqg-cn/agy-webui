@@ -11,7 +11,11 @@ import express from 'express';
 import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { api, ApiError } from '../client/lib/api.js';
-import { resolveNextChatPinnedState, resolvePrependScrollAction } from '../client/lib/chatScroll.js';
+import {
+  computeMessageJumpScrollTop,
+  resolveNextChatPinnedState,
+  resolvePrependScrollAction,
+} from '../client/lib/chatScroll.js';
 import {
   computeCtrlLeftAcrossNewline,
   extractSessionUserHistory,
@@ -78,8 +82,17 @@ import {
   UNREAD_SESSIONS_STORAGE_KEY,
   writeStoredUnreadSessions,
 } from '../client/lib/sessionActivity.js';
+import {
+  applySessionDelta,
+  mergeAroundMessagesPage,
+  mergeIncomingSessionSnapshot,
+  mergeNewerMessagesPage,
+  mergeOlderMessagesPage,
+  mergeReturnToLatestSnapshot,
+  type ClientSessionSnapshot,
+} from '../client/lib/sessionWindow.js';
 import { extractTurnChangedFiles, isCompletedMutatingTool } from '../client/lib/turnChanges.js';
-import type { ChatBlock, ChatMessage, ToolCallItem } from '../shared/protocol.js';
+import type { ChatBlock, ChatMessage, SessionMessagesPage, ToolCallItem } from '../shared/protocol.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
   AuthService,
@@ -111,6 +124,7 @@ import {
   matchesSearchQuery,
   parseAgentsResult,
   parseChangelogResult,
+  parseConfigSettings,
   parseHelpResult,
   parseHooksResult,
   parsePermissionsResult,
@@ -3505,14 +3519,52 @@ test('P1-4: Composer Up/Down per-session history extraction, boundary checks, dr
     null
   );
 
-  // ArrowUp from line 1 enters latest single-line entry (caret at end) and saves draftSnapshot
+  // Non-empty draft: ArrowUp away from offset 0 (including mid line-1 or soft-wrapped lines) must NOT hijack native cursor
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: 'my unsent draft',
+      selectionStart: 4,
+      selectionEnd: 4,
+    }),
+    null
+  );
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: 'my unsent draft',
+      selectionStart: 'my unsent draft'.length,
+      selectionEnd: 'my unsent draft'.length,
+    }),
+    null
+  );
+
+  // Empty draft enters latest single-line entry immediately
+  const fromEmpty = stepComposerHistory({
+    direction: 'up',
+    state: INITIAL_COMPOSER_HISTORY_STATE,
+    history,
+    currentText: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+  });
+  assert.ok(fromEmpty);
+  assert.equal(fromEmpty.nextText, 'latest');
+  assert.equal(fromEmpty.caretPos, 'latest'.length);
+  assert.deepEqual(fromEmpty.state, { offsetFromEnd: 0, draftSnapshot: '' });
+
+  // Non-empty draft enters history ONLY when caret is at offset 0 (and saves draftSnapshot)
   const step1 = stepComposerHistory({
     direction: 'up',
     state: INITIAL_COMPOSER_HISTORY_STATE,
     history,
     currentText: 'my unsent draft',
-    selectionStart: 4,
-    selectionEnd: 4,
+    selectionStart: 0,
+    selectionEnd: 0,
   });
   assert.ok(step1);
   assert.equal(step1.nextText, 'latest');
@@ -3623,12 +3675,77 @@ test('P1-4: Composer Up/Down per-session history extraction, boundary checks, dr
   assert.equal(backToDraft.caretPos, 'my unsent draft'.length);
   assert.deepEqual(backToDraft.state, INITIAL_COMPOSER_HISTORY_STATE);
 
+  // Soft-wrapped single-paragraph history entry respects visual line boundaries & places caret at 0 on ArrowUp
+  const softWrapHistory = ['older', 'a very long single paragraph without newline that wraps visually'];
+  const recallSoft = stepComposerHistory({
+    direction: 'up',
+    state: INITIAL_COMPOSER_HISTORY_STATE,
+    history: softWrapHistory,
+    currentText: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    isTextVisuallyMultiline: (txt) => txt.length > 30,
+  });
+  assert.ok(recallSoft);
+  assert.equal(recallSoft.caretPos, 0);
+  // While caret is on visual line 2 (not first/last visual line), neither ArrowUp nor ArrowDown hijacks soft-wrap navigation
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
+      state: recallSoft.state,
+      history: softWrapHistory,
+      currentText: recallSoft.nextText,
+      selectionStart: 35,
+      selectionEnd: 35,
+      onFirstVisualLine: false,
+      onLastVisualLine: false,
+    }),
+    null
+  );
+  assert.equal(
+    stepComposerHistory({
+      direction: 'down',
+      state: recallSoft.state,
+      history: softWrapHistory,
+      currentText: recallSoft.nextText,
+      selectionStart: 35,
+      selectionEnd: 35,
+      onFirstVisualLine: false,
+      onLastVisualLine: false,
+    }),
+    null
+  );
+  // Once on visual first line, ArrowUp steps to older entry cleanly
+  const stepPastSoft = stepComposerHistory({
+    direction: 'up',
+    state: recallSoft.state,
+    history: softWrapHistory,
+    currentText: recallSoft.nextText,
+    selectionStart: 0,
+    selectionEnd: 0,
+    onFirstVisualLine: true,
+    onLastVisualLine: false,
+  });
+  assert.ok(stepPastSoft);
+  assert.equal(stepPastSoft.nextText, 'older');
+
   // 4. Manual edit exits history mode (reset to INITIAL_COMPOSER_HISTORY_STATE):
-  //    ArrowDown preserves user edit, and ArrowUp snapshots the edited text as the new draft.
+  //    ArrowDown preserves user edit; ArrowUp ignores caret away from 0 and snapshots edited draft only at offset 0.
   const editedText = 'latest + custom edit';
   assert.equal(
     stepComposerHistory({
       direction: 'down',
+      state: INITIAL_COMPOSER_HISTORY_STATE,
+      history,
+      currentText: editedText,
+      selectionStart: editedText.length,
+      selectionEnd: editedText.length,
+    }),
+    null
+  );
+  assert.equal(
+    stepComposerHistory({
+      direction: 'up',
       state: INITIAL_COMPOSER_HISTORY_STATE,
       history,
       currentText: editedText,
@@ -3642,8 +3759,8 @@ test('P1-4: Composer Up/Down per-session history extraction, boundary checks, dr
     state: INITIAL_COMPOSER_HISTORY_STATE,
     history,
     currentText: editedText,
-    selectionStart: editedText.length,
-    selectionEnd: editedText.length,
+    selectionStart: 0,
+    selectionEnd: 0,
   });
   assert.ok(reenter);
   assert.equal(reenter.nextText, 'latest');
@@ -4140,4 +4257,534 @@ test('P2-3: InfoModal structured parsers handle data, text/TSV fallbacks, empty 
     clearLoadingOnActiveTab: true,
     refreshActiveTab: null,
   });
+});
+
+test('P2-4: computeMessageJumpScrollTop positions target comfortably inside viewport and clamps bounds', () => {
+  // Standard desktop viewport (800px): 18% margin = 144 -> capped at 120px
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 1500,
+      containerClientHeight: 800,
+      containerScrollHeight: 4000,
+    }),
+    1380
+  );
+
+  // Mid mobile viewport (500px): 18% margin = 90px
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 600,
+      containerClientHeight: 500,
+      containerScrollHeight: 2000,
+    }),
+    510
+  );
+
+  // Short viewport (60px): 18% = 11px -> floored at 16px
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 100,
+      containerClientHeight: 60,
+      containerScrollHeight: 500,
+    }),
+    84
+  );
+
+  // Near top clamps cleanly to 0
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 40,
+      containerClientHeight: 600,
+      containerScrollHeight: 2000,
+    }),
+    0
+  );
+
+  // Near bottom clamps cleanly to max scrollable offset
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 1950,
+      containerClientHeight: 600,
+      containerScrollHeight: 2000,
+    }),
+    1400
+  );
+
+  // Content shorter than viewport clamps to 0
+  assert.equal(
+    computeMessageJumpScrollTop({
+      targetOffsetTop: 120,
+      containerClientHeight: 800,
+      containerScrollHeight: 400,
+    }),
+    0
+  );
+});
+
+test('Config panel: parseConfigSettings structures known settings and preserves unknown or non-standard fields', () => {
+  const empty = parseConfigSettings({});
+  assert.equal(empty.isEmpty, true);
+  assert.equal(empty.extraKeyCount, 0);
+  assert.equal(parseConfigSettings(null).isEmpty, true);
+
+  const standard = parseConfigSettings({
+    approvalMode: 'auto-edit',
+    model: 'Gemini 4 Neon (XHigh)',
+    notifications: true,
+    permissions: {
+      allow: ['read_file(*)', 'write_file(*)'],
+      deny: ['read_file(*.env*)'],
+      ask: ['command(git push*)', 'read_file(../*)', 'write_file(../*)'],
+    },
+    statusLine: { type: 'command', command: 'pwsh -File statusline.ps1', enabled: true },
+    title: { type: 'command', command: 'title.exe --no-prefix', enabled: false },
+    trustedWorkspaces: ['D:\\Projects\\Demo\\agy-webui', 'D:\\Projects\\Other'],
+  });
+  assert.equal(standard.isEmpty, false);
+  assert.equal(standard.model, 'Gemini 4 Neon (XHigh)');
+  assert.equal(standard.approvalMode, 'auto-edit');
+  assert.deepEqual(standard.notifications, { kind: 'boolean', enabled: true });
+  assert.deepEqual(standard.permissions, {
+    denyCount: 1,
+    askCount: 3,
+    allowCount: 2,
+    totalCount: 6,
+  });
+  assert.equal(standard.commandHooks.length, 2);
+  assert.equal(standard.commandHooks[0].key, 'statusLine');
+  assert.equal(standard.commandHooks[0].enabled, true);
+  assert.equal(standard.commandHooks[1].key, 'title');
+  assert.equal(standard.commandHooks[1].enabled, false);
+  assert.deepEqual(standard.trustedWorkspaces, ['D:\\Projects\\Demo\\agy-webui', 'D:\\Projects\\Other']);
+  assert.equal(standard.extraKeyCount, 0);
+
+  // Unknown keys and non-standard shapes must never be silently dropped
+  const mixed = parseConfigSettings({
+    notifications: { sound: true },
+    permissions: {
+      allow: ['read_file(*)'],
+      futurePolicy: 'strict',
+    },
+    statusLine: { type: 'command', command: 'echo hi', customInterval: 5 },
+    trustedWorkspaces: ['D:\\Valid', 123],
+    theme: 'solarized',
+  });
+  assert.equal(mixed.isEmpty, false);
+  assert.equal(mixed.notifications, null);
+  assert.deepEqual(mixed.permissions, {
+    denyCount: 0,
+    askCount: 0,
+    allowCount: 1,
+    totalCount: 1,
+  });
+  assert.equal(mixed.commandHooks.length, 0);
+  assert.equal(mixed.trustedWorkspaces, null);
+  assert.deepEqual(mixed.extra, {
+    notifications: { sound: true },
+    permissions: { futurePolicy: 'strict' },
+    statusLine: { type: 'command', command: 'echo hi', customInterval: 5 },
+    trustedWorkspaces: ['D:\\Valid', 123],
+    theme: 'solarized',
+  });
+  assert.equal(mixed.extraKeyCount, 5);
+});
+
+test('R38-01: detached historical pagination detects in-flight WS tail pushes across newer, around, and return-to-latest merges', () => {
+  const mkMsg = (id: string, text: string): ChatMessage => ({
+    id,
+    role: 'assistant',
+    blocks: [{ id: `blk_${id}`, kind: 'text', text }],
+    timestamp: '2026-12-11T08:00:00.000Z',
+  });
+  const baseSnap: ClientSessionSnapshot = {
+    sessionId: 'sess-r38-01',
+    cwd: 'D:\\Projects\\Demo\\agy-webui',
+    title: 'Detached tail test',
+    bootId: 'boot-1',
+    stateVersion: 1,
+    isRunning: false,
+    messages: [mkMsg('m58', 'msg 58'), mkMsg('m59', 'msg 59'), mkMsg('m60', 'msg 60')],
+    totalMessages: 65,
+    hasMoreMessages: true,
+    hasNewerMessages: true,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    usage: null,
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+
+  // 1) WS pushes m66 while detached (duplicate delivery is deduped)
+  const reqBaseSeq0 = baseSnap.tailObservationSeq ?? 0;
+  const afterWs1 = applySessionDelta(baseSnap, { kind: 'message_append', message: mkMsg('m66', 'msg 66') });
+  const afterWs2 = applySessionDelta(afterWs1, { kind: 'message_append', message: mkMsg('m66', 'msg 66') });
+  assert.equal(afterWs2.totalMessages, 66);
+  assert.equal(afterWs2.messages.length, 3);
+  assert.deepEqual(
+    afterWs2.detachedTailEntries?.map((e) => e.id),
+    ['m66']
+  );
+
+  // 2) Stale last-page HTTP response (up to m65, total=65, hasNewerMessages=false) must NOT clear hasNewerMessages
+  const staleLastPage: SessionMessagesPage = {
+    bootId: 'boot-1',
+    messages: [mkMsg('m61', 'msg 61'), mkMsg('m65', 'msg 65')],
+    totalMessages: 65,
+    hasMoreMessages: true,
+    hasNewerMessages: false,
+    direction: 'after',
+  };
+  const mergedWithGap = mergeNewerMessagesPage(afterWs2, staleLastPage, reqBaseSeq0);
+  assert.equal(mergedWithGap.hasNewerMessages, true);
+  assert.equal(mergedWithGap.totalMessages, 66);
+  assert.deepEqual(
+    mergedWithGap.detachedTailEntries?.map((e) => e.id),
+    ['m66']
+  );
+  assert.equal(mergedWithGap.messages[mergedWithGap.messages.length - 1].id, 'm65');
+
+  // 3) Follow-up catch-up page delivers m66 and cleanly rejoins live tail
+  const catchupPage: SessionMessagesPage = {
+    bootId: 'boot-1',
+    messages: [mkMsg('m66', 'msg 66')],
+    totalMessages: 66,
+    hasMoreMessages: true,
+    hasNewerMessages: false,
+    direction: 'after',
+  };
+  const rejoined = mergeNewerMessagesPage(mergedWithGap, catchupPage, mergedWithGap.tailObservationSeq ?? 0);
+  assert.equal(rejoined.hasNewerMessages, false);
+  assert.equal(rejoined.totalMessages, 66);
+  assert.equal(rejoined.detachedTailEntries, undefined);
+  assert.equal(rejoined.messages[rejoined.messages.length - 1].id, 'm66');
+
+  // 4) Reverse order: HTTP page already includes m66 that WS also pushed -> cleanly clears detached state
+  const upToDatePage: SessionMessagesPage = {
+    bootId: 'boot-1',
+    messages: [mkMsg('m61', 'msg 61'), mkMsg('m65', 'msg 65'), mkMsg('m66', 'msg 66')],
+    totalMessages: 66,
+    hasMoreMessages: true,
+    hasNewerMessages: false,
+    direction: 'after',
+  };
+  const reverseMerged = mergeNewerMessagesPage(afterWs2, upToDatePage, reqBaseSeq0);
+  assert.equal(reverseMerged.hasNewerMessages, false);
+  assert.equal(reverseMerged.detachedTailEntries, undefined);
+
+  // 5) Live-tail around jump racing with an in-flight WS push preserves tail gap instead of dropping m66
+  const liveTailBeforeJump: ClientSessionSnapshot = {
+    ...baseSnap,
+    messages: [mkMsg('m64', 'msg 64'), mkMsg('m65', 'msg 65')],
+    totalMessages: 65,
+    hasNewerMessages: false,
+    tailObservationSeq: 0,
+  };
+  const aroundReqBaseSeq = liveTailBeforeJump.tailObservationSeq ?? 0;
+  const liveTailAfterWs = applySessionDelta(liveTailBeforeJump, {
+    kind: 'message_append',
+    message: mkMsg('m66', 'msg 66'),
+  });
+  const staleAroundPage: SessionMessagesPage = {
+    bootId: 'boot-1',
+    messages: [mkMsg('m56', 'msg 56'), mkMsg('m65', 'msg 65')],
+    totalMessages: 65,
+    hasMoreMessages: true,
+    hasNewerMessages: false,
+    windowMode: 'around',
+    reachedTarget: true,
+  };
+  const aroundWithGap = mergeAroundMessagesPage(liveTailAfterWs, staleAroundPage, aroundReqBaseSeq);
+  assert.equal(aroundWithGap.hasNewerMessages, true);
+  assert.equal(aroundWithGap.totalMessages, 66);
+  assert.deepEqual(
+    aroundWithGap.detachedTailEntries?.map((e) => e.id),
+    ['m66']
+  );
+
+  // 6) Incoming WS session_snapshot while detached records the server tail ID without discarding detached slice
+  const afterSnap = mergeIncomingSessionSnapshot(baseSnap, {
+    ...baseSnap,
+    hasNewerMessages: false,
+    totalMessages: 67,
+    messages: [mkMsg('m66', 'msg 66'), mkMsg('m67', 'msg 67')],
+  });
+  assert.equal(afterSnap.hasNewerMessages, true);
+  assert.equal(afterSnap.totalMessages, 67);
+  assert.deepEqual(
+    afterSnap.detachedTailEntries?.map((e) => e.id),
+    ['m67']
+  );
+
+  // 7) Return-to-latest snapshot that predates an in-flight m67 keeps hasNewerMessages=true so catch-up runs
+  const staleReturn = mergeReturnToLatestSnapshot(
+    afterSnap,
+    {
+      ...baseSnap,
+      hasNewerMessages: false,
+      totalMessages: 66,
+      messages: [mkMsg('m65', 'msg 65'), mkMsg('m66', 'msg 66')],
+    },
+    reqBaseSeq0
+  );
+  assert.equal(staleReturn.hasNewerMessages, true);
+  assert.equal(staleReturn.totalMessages, 67);
+  assert.deepEqual(
+    staleReturn.detachedTailEntries?.map((e) => e.id),
+    ['m67']
+  );
+
+  // 8) Older page merge never regresses totalMessages below prior WS-updated count
+  const afterOlder = mergeOlderMessagesPage(afterWs2, {
+    bootId: 'boot-1',
+    messages: [mkMsg('m57', 'msg 57')],
+    totalMessages: 65,
+    hasMoreMessages: true,
+  });
+  assert.equal(afterOlder.totalMessages, 66);
+  assert.equal(afterOlder.messages[0].id, 'm57');
+});
+
+test('R39-01: returnToLatest and around tail merges prune earlier detached IDs and never stick in detached mode', () => {
+  const mkMsg = (n: number): ChatMessage => ({
+    id: `m${n}`,
+    role: n % 2 === 1 ? 'user' : 'assistant',
+    blocks: [{ id: `blk_m${n}`, kind: 'text', text: `msg ${n}` }],
+    timestamp: '2026-12-11T08:00:00.000Z',
+  });
+  let detached: ClientSessionSnapshot = {
+    sessionId: 'sess-r39-01',
+    cwd: 'D:\\Projects\\Demo\\agy-webui',
+    title: 'R39-01 test',
+    bootId: 'boot-1',
+    stateVersion: 1,
+    isRunning: false,
+    messages: [mkMsg(10), mkMsg(11), mkMsg(12)],
+    totalMessages: 66,
+    hasMoreMessages: true,
+    hasNewerMessages: true,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    usage: null,
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+
+  // Receive m67..m86 via WS while browsing the early detached window (20 messages)
+  for (let n = 67; n <= 86; n += 1) {
+    detached = applySessionDelta(detached, { kind: 'message_append', message: mkMsg(n) });
+  }
+  assert.equal(detached.totalMessages, 86);
+  assert.equal(detached.detachedTailEntries?.length, 20);
+  const seqBeforeReturn = detached.tailObservationSeq ?? 0;
+
+  // 1) Exact R39-01 repro: returnToLatest adaptive snapshot returns m75..m86 (m67..m74 are older than m75)
+  const adaptiveTail = Array.from({ length: 12 }, (_, idx) => mkMsg(75 + idx));
+  const returned = mergeReturnToLatestSnapshot(
+    detached,
+    {
+      ...detached,
+      messages: adaptiveTail,
+      totalMessages: 86,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+    },
+    seqBeforeReturn
+  );
+  assert.equal(returned.hasNewerMessages, false);
+  assert.equal(returned.detachedTailEntries, undefined);
+  assert.equal(returned.totalMessages, 86);
+
+  // Subsequent WS m87 renders immediately in live mode
+  const afterM87 = applySessionDelta(returned, { kind: 'message_append', message: mkMsg(87) });
+  assert.equal(afterM87.messages[afterM87.messages.length - 1].id, 'm87');
+  assert.equal(afterM87.totalMessages, 87);
+
+  // 2) R39-01 + in-flight m87 arriving DURING returnToLatest: m67..m74 are pruned, ONLY m87 stays pending
+  const detachedPlusInFlight87 = applySessionDelta(detached, { kind: 'message_append', message: mkMsg(87) });
+  const returnedWith87Gap = mergeReturnToLatestSnapshot(
+    detachedPlusInFlight87,
+    {
+      ...detached,
+      messages: adaptiveTail,
+      totalMessages: 86,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+    },
+    seqBeforeReturn
+  );
+  assert.equal(returnedWith87Gap.hasNewerMessages, true);
+  assert.deepEqual(
+    returnedWith87Gap.detachedTailEntries?.map((e) => e.id),
+    ['m87']
+  );
+  const caughtUp87 = mergeNewerMessagesPage(
+    returnedWith87Gap,
+    {
+      bootId: 'boot-1',
+      messages: [mkMsg(87)],
+      totalMessages: 87,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+      direction: 'after',
+    },
+    returnedWith87Gap.tailObservationSeq ?? 0
+  );
+  assert.equal(caughtUp87.hasNewerMessages, false);
+  assert.equal(caughtUp87.detachedTailEntries, undefined);
+  assert.equal(caughtUp87.messages[caughtUp87.messages.length - 1].id, 'm87');
+
+  // 3) Causality pruning when WS missed m68..m90 before clicking returnToLatest (zero overlap with m79..m90)
+  let shortDetached: ClientSessionSnapshot = {
+    ...detached,
+    totalMessages: 67,
+    detachedTailEntries: [
+      { id: 'm66', seq: 1 },
+      { id: 'm67', seq: 2 },
+    ],
+    tailObservationSeq: 2,
+  };
+  const disjointTail = Array.from({ length: 12 }, (_, idx) => mkMsg(79 + idx));
+  const returnedDisjoint = mergeReturnToLatestSnapshot(
+    shortDetached,
+    {
+      ...shortDetached,
+      messages: disjointTail,
+      totalMessages: 90,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+    },
+    shortDetached.tailObservationSeq ?? 0
+  );
+  assert.equal(returnedDisjoint.hasNewerMessages, false);
+  assert.equal(returnedDisjoint.detachedTailEntries, undefined);
+  assert.equal(returnedDisjoint.totalMessages, 90);
+
+  // 4) Out-of-order delayed WS flush of older m66..m68 while returnToLatest returned m79..m90:
+  // follow-up empty catch-up at tail m90 proves no newer messages exist and clears detached mode
+  shortDetached = applySessionDelta(
+    { ...detached, detachedTailEntries: undefined, tailObservationSeq: 0, totalMessages: 65 },
+    { kind: 'message_append', message: mkMsg(66) }
+  );
+  const delayedReturn = mergeReturnToLatestSnapshot(
+    shortDetached,
+    {
+      ...shortDetached,
+      messages: disjointTail,
+      totalMessages: 90,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+    },
+    0
+  );
+  assert.equal(delayedReturn.hasNewerMessages, true);
+  const emptyCatchup = mergeNewerMessagesPage(
+    delayedReturn,
+    {
+      bootId: 'boot-1',
+      messages: [],
+      totalMessages: 90,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+      direction: 'after',
+    },
+    delayedReturn.tailObservationSeq ?? 0
+  );
+  assert.equal(emptyCatchup.hasNewerMessages, false);
+  assert.equal(emptyCatchup.detachedTailEntries, undefined);
+
+  // 5) Sibling path: around jump near live tail [m78..m86] after receiving m67..m86 also prunes m67..m77 cleanly
+  const aroundNearTail = mergeAroundMessagesPage(
+    detached,
+    {
+      bootId: 'boot-1',
+      messages: Array.from({ length: 9 }, (_, idx) => mkMsg(78 + idx)),
+      totalMessages: 86,
+      hasMoreMessages: true,
+      hasNewerMessages: false,
+      windowMode: 'around',
+      reachedTarget: true,
+    },
+    seqBeforeReturn
+  );
+  assert.equal(aroundNearTail.hasNewerMessages, false);
+  assert.equal(aroundNearTail.detachedTailEntries, undefined);
+});
+
+test('R38-04: mergeSessionUserHistory preserves chronological order in detached historical windows', () => {
+  const mkUser = (id: string, text: string): ChatMessage => ({
+    id,
+    role: 'user',
+    blocks: [{ id: `blk_${id}`, kind: 'text', text }],
+    timestamp: '2026-12-11T08:00:00.000Z',
+  });
+  const recentTail = [
+    { id: 'u61', text: 'prompt 61' },
+    { id: 'u63', text: 'prompt 63' },
+    { id: 'u65', text: 'prompt 65' },
+  ];
+
+  // 1) Disjoint early detached window: older prompts come BEFORE recent tail prompts so ArrowUp recalls u65
+  const disjointDetached = mergeSessionUserHistory(
+    recentTail,
+    [mkUser('u9', 'prompt 9'), mkUser('u11', 'prompt 11')],
+    { hasNewerMessages: true }
+  );
+  assert.deepEqual(disjointDetached, ['prompt 9', 'prompt 11', 'prompt 61', 'prompt 63', 'prompt 65']);
+
+  // 2) Partially overlapping detached window: preserves earlier prompts, in-window oversized prompt, and newer tail
+  const partialOverlapDetached = mergeSessionUserHistory(
+    recentTail,
+    [mkUser('u59', 'prompt 59'), mkUser('u61', 'prompt 61'), mkUser('u62', 'oversized 62')],
+    { hasNewerMessages: true }
+  );
+  assert.deepEqual(partialOverlapDetached, [
+    'prompt 59',
+    'prompt 61',
+    'oversized 62',
+    'prompt 63',
+    'prompt 65',
+  ]);
+
+  // 3) Detached window strictly inside recentTail: keeps both earlier prefix and newer suffix
+  const innerWindowDetached = mergeSessionUserHistory(
+    [
+      { id: 'u59', text: 'prompt 59' },
+      { id: 'u61', text: 'prompt 61' },
+      { id: 'u63', text: 'prompt 63' },
+      { id: 'u65', text: 'prompt 65' },
+    ],
+    [mkUser('u61', 'prompt 61'), mkUser('u63', 'prompt 63')],
+    { hasNewerMessages: true }
+  );
+  assert.deepEqual(innerWindowDetached, ['prompt 59', 'prompt 61', 'prompt 63', 'prompt 65']);
+
+  // 4) Legacy plain string[] fallback in detached window places older loaded prompts before recent tail
+  assert.deepEqual(
+    mergeSessionUserHistory(
+      ['prompt 61', 'prompt 63', 'prompt 65'],
+      [mkUser('u9', 'prompt 9'), mkUser('u11', 'prompt 11')],
+      { hasNewerMessages: true }
+    ),
+    ['prompt 9', 'prompt 11', 'prompt 61', 'prompt 63', 'prompt 65']
+  );
+  assert.deepEqual(
+    mergeSessionUserHistory(
+      ['prompt 61', 'prompt 63', 'prompt 65'],
+      [mkUser('u59', 'prompt 59'), mkUser('u61', 'prompt 61')],
+      { hasNewerMessages: true }
+    ),
+    ['prompt 59', 'prompt 61', 'prompt 63', 'prompt 65']
+  );
+
+  // 5) Live tail (hasNewerMessages=false) still appends newer disjoint prompts after snapshot
+  assert.deepEqual(
+    mergeSessionUserHistory(
+      recentTail,
+      [mkUser('u90', 'prompt 90'), mkUser('u91', 'prompt 91')],
+      { hasNewerMessages: false }
+    ),
+    ['prompt 61', 'prompt 63', 'prompt 65', 'prompt 90', 'prompt 91']
+  );
 });

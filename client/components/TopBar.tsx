@@ -7,6 +7,7 @@ import {
   Copy,
   FolderGit2,
   GitBranch,
+  ListTree,
   Loader2,
   LogOut,
   Menu,
@@ -67,11 +68,13 @@ interface TopBarProps {
   backgroundRunningCount?: number;
   unreadCompletedCount?: number;
   unreadFailedCount?: number;
+  outlineDrawerOpen?: boolean;
   onToggleSidebar: () => void;
   onToggleDark: () => void;
   onChangeSoundVolume: (volume: NotificationVolume) => void;
   onChangeDesktopNotificationsEnabled: (enabled: boolean) => void;
   onOpenGitDrawer: () => void;
+  onToggleOutlineDrawer?: () => void;
   onOpenInfoModal: (tab: InfoModalTab) => void;
   onRefreshUsage: () => void;
   onSyncSession: () => void;
@@ -100,11 +103,13 @@ export function TopBar({
   backgroundRunningCount = 0,
   unreadCompletedCount = 0,
   unreadFailedCount = 0,
+  outlineDrawerOpen = false,
   onToggleSidebar,
   onToggleDark,
   onChangeSoundVolume,
   onChangeDesktopNotificationsEnabled,
   onOpenGitDrawer,
+  onToggleOutlineDrawer,
   onOpenInfoModal,
   onRefreshUsage,
   onSyncSession,
@@ -429,6 +434,28 @@ export function TopBar({
                   {gitStatus.changedCount}
                 </span>
               )}
+            </button>
+          )}
+
+          {/* Session Turn Outline & Cross-page Search Drawer Button */}
+          {sessionId && onToggleOutlineDrawer && (
+            <button
+              type="button"
+              onClick={() => {
+                closeInfoPopover();
+                closeSoundPopover();
+                onToggleOutlineDrawer();
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                outlineDrawerOpen
+                  ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+              }`}
+              title="提问目录与会话内搜索"
+              aria-label="提问目录与会话内搜索"
+              aria-expanded={outlineDrawerOpen}
+            >
+              <ListTree className="h-4 w-4" />
             </button>
           )}
 

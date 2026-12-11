@@ -10,6 +10,9 @@ import type {
   PluginToggleResponse,
   ServerWsMessage,
   SessionMessagesPage,
+  SessionOutlineResponse,
+  SessionSearchResponse,
+  SessionSearchScope,
   SessionSnapshot,
   SessionSummary,
   SystemStatus,
@@ -255,6 +258,49 @@ export const api = {
     if (cwd) params.set('cwd', cwd);
     return fetchJson<SessionMessagesPage>(
       `/api/sessions/${encodeURIComponent(sessionId)}/messages?${params.toString()}`
+    );
+  },
+  getNewerMessages: (sessionId: string, after: string, limit = 10, cwd?: string) => {
+    const params = new URLSearchParams({ after, limit: String(limit) });
+    if (cwd) params.set('cwd', cwd);
+    return fetchJson<SessionMessagesPage>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages?${params.toString()}`
+    );
+  },
+  getMessagesUntil: (
+    sessionId: string,
+    before: string,
+    until: string,
+    opts?: { after?: string; cwd?: string; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams({ until });
+    if (before) params.set('before', before);
+    if (opts?.after) params.set('after', opts.after);
+    if (opts?.cwd) params.set('cwd', opts.cwd);
+    return fetchJson<SessionMessagesPage>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages?${params.toString()}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
+  },
+  getSessionOutline: (sessionId: string, cwd?: string, signal?: AbortSignal) => {
+    const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+    return fetchJson<SessionOutlineResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/outline${qs}`,
+      signal ? { signal } : undefined
+    );
+  },
+  searchSessionMessages: (
+    sessionId: string,
+    q: string,
+    opts?: { scope?: SessionSearchScope; limit?: number; cwd?: string; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams({ q });
+    if (opts?.scope && opts.scope !== 'all') params.set('scope', opts.scope);
+    if (typeof opts?.limit === 'number' && opts.limit > 0) params.set('limit', String(opts.limit));
+    if (opts?.cwd) params.set('cwd', opts.cwd);
+    return fetchJson<SessionSearchResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/search?${params.toString()}`,
+      opts?.signal ? { signal: opts.signal } : undefined
     );
   },
   getToolCallDetail: (sessionId: string, toolCallId: string, cwd?: string) => {

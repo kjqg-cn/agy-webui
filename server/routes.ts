@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
-import type { SystemStatus } from '../shared/protocol.js';
+import type { SessionSearchScope, SystemStatus } from '../shared/protocol.js';
 import type { AcpClient } from './acp-client.js';
 import {
   AttachmentError,
@@ -12,7 +12,15 @@ import {
 import { isHttpsRequest, type AuthService } from './auth.js';
 import { LOCAL_FAST_INFO_COMMANDS, McpError, PluginError, type CliBridge } from './cli-bridge.js';
 import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
-import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
+import {
+  CONTIGUOUS_JUMP_MAX_GAP,
+  DEFAULT_SESSION_PAGE_LIMIT,
+  DEFAULT_SESSION_SEARCH_LIMIT,
+  MAX_SESSION_SEARCH_LIMIT,
+  MAX_SESSION_SEARCH_QUERY_CHARS,
+  type SessionManager,
+  type SessionMessageLimit,
+} from './session-manager.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 import {
@@ -423,15 +431,74 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.get('/sessions/:id/messages', async (req: Request, res: Response) => {
     try {
       const before = typeof req.query.before === 'string' ? req.query.before.trim() : '';
-      if (!before) {
-        res.status(400).json({ error: 'Missing required query parameter: before' });
+      const after = typeof req.query.after === 'string' ? req.query.after.trim() : '';
+      const until = typeof req.query.until === 'string' ? req.query.until.trim() : '';
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      if (until) {
+        const rawGap = typeof req.query.contiguousMaxGap === 'string' ? Number(req.query.contiguousMaxGap) : CONTIGUOUS_JUMP_MAX_GAP;
+        const contiguousMaxGap =
+          Number.isFinite(rawGap) && rawGap >= 0 ? Math.min(50, Math.floor(rawGap)) : CONTIGUOUS_JUMP_MAX_GAP;
+        const page = await sessions.getMessagesUntil(req.params.id, before, until, {
+          afterMessageId: after || undefined,
+          contiguousMaxGap,
+          rawCwd: cwd,
+        });
+        res.json(page);
         return;
       }
-      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
       const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : DEFAULT_SESSION_PAGE_LIMIT;
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : DEFAULT_SESSION_PAGE_LIMIT;
-      const page = await sessions.getMessagesBefore(req.params.id, before, limit, cwd);
-      res.json(page);
+      if (before) {
+        const page = await sessions.getMessagesBefore(req.params.id, before, limit, cwd);
+        res.json(page);
+        return;
+      }
+      if (after) {
+        const page = await sessions.getMessagesAfter(req.params.id, after, limit, cwd);
+        res.json(page);
+        return;
+      }
+      res.status(400).json({ error: 'Missing required query parameter: before, after, or until' });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/outline', async (req: Request, res: Response) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const outline = await sessions.getSessionOutline(req.params.id, cwd);
+      res.json(outline);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/search', async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      if (!q) {
+        res.status(400).json({ error: 'Missing required query parameter: q' });
+        return;
+      }
+      if (q.length > MAX_SESSION_SEARCH_QUERY_CHARS) {
+        res.status(400).json({ error: `Search query must be at most ${MAX_SESSION_SEARCH_QUERY_CHARS} characters` });
+        return;
+      }
+      const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim().toLowerCase() : 'all';
+      if (rawScope !== 'all' && rawScope !== 'user' && rawScope !== 'assistant') {
+        res.status(400).json({ error: 'Invalid scope parameter: expected all, user, or assistant' });
+        return;
+      }
+      const scope: SessionSearchScope = rawScope;
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : DEFAULT_SESSION_SEARCH_LIMIT;
+      const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.min(MAX_SESSION_SEARCH_LIMIT, Math.floor(rawLimit))
+          : DEFAULT_SESSION_SEARCH_LIMIT;
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const result = await sessions.searchSessionMessages(req.params.id, q, { scope, limit, cwd });
+      res.json(result);
     } catch (err) {
       handleRouteError(res, err);
     }

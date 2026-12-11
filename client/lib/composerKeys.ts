@@ -52,6 +52,11 @@ export interface ComposerHistoryStepInput {
   currentText: string;
   selectionStart: number;
   selectionEnd: number;
+  /** Optional DOM-measured visual line boundaries (for soft-wrapped text in history browsing mode). */
+  onFirstVisualLine?: boolean;
+  onLastVisualLine?: boolean;
+  /** Optional DOM-measured check for whether a recalled single-paragraph entry will soft-wrap onto multiple visual lines. */
+  isTextVisuallyMultiline?: (text: string) => boolean;
 }
 
 export interface ComposerHistoryStepResult {
@@ -132,12 +137,16 @@ export function extractSessionUserHistory(messages: readonly ChatMessage[] | und
 /**
  * Merges server-provided `recentUserPrompts` (from full server memory, up to 20 `{ id, text }` items)
  * with user prompts from the currently loaded `messages` window using stable message IDs so long
- * (>16KB) prompts filtered out of snapshots never break alignment or cause duplicates/reordering (R31-05).
+ * (>16KB) prompts filtered out of snapshots never break alignment or cause duplicates/reordering,
+ * and detached historical windows (`hasNewerMessages === true`) stay chronologically ordered before
+ * newer tail prompts (R31-05, R38-04).
  */
 export function mergeSessionUserHistory(
   snapshotPrompts: readonly (SessionUserPromptEntry | string)[] | undefined,
-  messages: readonly ChatMessage[] | undefined
+  messages: readonly ChatMessage[] | undefined,
+  options?: { hasNewerMessages?: boolean }
 ): string[] {
+  const hasNewerMessages = Boolean(options?.hasNewerMessages);
   const loadedEntries = extractLoadedUserEntries(messages);
   if (!snapshotPrompts || snapshotPrompts.length === 0) {
     return collapseAdjacentTexts(loadedEntries.map((e) => e.text));
@@ -163,13 +172,33 @@ export function mergeSessionUserHistory(
       snapIndexById.set(structuredSnap[i].id, i);
     }
     let firstMatchedSnapIdx = -1;
+    let lastMatchedSnapIdx = -1;
     for (const entry of loadedEntries) {
       const idx = snapIndexById.get(entry.id);
       if (idx !== undefined) {
-        firstMatchedSnapIdx = idx;
-        break;
+        if (firstMatchedSnapIdx < 0) firstMatchedSnapIdx = idx;
+        if (idx > lastMatchedSnapIdx) lastMatchedSnapIdx = idx;
       }
     }
+
+    if (hasNewerMessages) {
+      if (firstMatchedSnapIdx < 0) {
+        // Detached historical window strictly earlier than the recent tail snapshot: oldest -> newest
+        return collapseAdjacentTexts([
+          ...loadedEntries.map((e) => e.text),
+          ...structuredSnap.map((e) => e.text),
+        ]);
+      }
+      // Detached window overlaps the recent tail snapshot: keep earlier prefix + window + newer tail suffix
+      const prefix = structuredSnap.slice(0, firstMatchedSnapIdx);
+      const suffix = structuredSnap.slice(lastMatchedSnapIdx + 1);
+      return collapseAdjacentTexts([
+        ...prefix.map((e) => e.text),
+        ...loadedEntries.map((e) => e.text),
+        ...suffix.map((e) => e.text),
+      ]);
+    }
+
     const prefix =
       firstMatchedSnapIdx >= 0
         ? structuredSnap.slice(0, firstMatchedSnapIdx)
@@ -187,6 +216,22 @@ export function mergeSessionUserHistory(
   if (loadedTexts.length === 0) return snapTexts;
 
   const maxOverlap = Math.min(snapTexts.length, loadedTexts.length);
+  if (hasNewerMessages) {
+    for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+      let matches = true;
+      for (let i = 0; i < overlap; i++) {
+        if (loadedTexts[loadedTexts.length - overlap + i] !== snapTexts[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        return collapseAdjacentTexts([...loadedTexts.slice(0, loadedTexts.length - overlap), ...snapTexts]);
+      }
+    }
+    return collapseAdjacentTexts([...loadedTexts, ...snapTexts]);
+  }
+
   for (let overlap = maxOverlap; overlap >= 1; overlap--) {
     let matches = true;
     for (let i = 0; i < overlap; i++) {
@@ -216,8 +261,12 @@ export function isCaretOnLastLine(text: string, selectionStart: number, selectio
   return text.indexOf('\n', pos) === -1;
 }
 
-function computeRecalledCaretPos(text: string, direction: 'up' | 'down'): number {
-  if (direction === 'up' && text.includes('\n')) {
+function computeRecalledCaretPos(
+  text: string,
+  direction: 'up' | 'down',
+  isTextVisuallyMultiline?: (text: string) => boolean
+): number {
+  if (direction === 'up' && (text.includes('\n') || Boolean(isTextVisuallyMultiline?.(text)))) {
     return 0;
   }
   return text.length;
@@ -225,19 +274,33 @@ function computeRecalledCaretPos(text: string, direction: 'up' | 'down'): number
 
 /**
  * Advances or rewinds per-session input history on `ArrowUp` / `ArrowDown`.
+ * - In draft mode (`offsetFromEnd === null`), entering history requires a collapsed caret at offset `0`
+ *   (empty input or very start of a non-empty draft) so typing/navigating inside soft-wrapped drafts never misfires.
+ * - In history browsing mode (`offsetFromEnd !== null`), steps smoothly at visual (or logical) first/last line bounds.
  * Indexes from the end (`offsetFromEnd`) so prepending older paginated history never shifts
  * the active slot. Returns `null` when native caret movement should run untouched.
  */
 export function stepComposerHistory(
   input: ComposerHistoryStepInput
 ): ComposerHistoryStepResult | null {
-  const { direction, state, history, currentText, selectionStart, selectionEnd } = input;
+  const {
+    direction,
+    state,
+    history,
+    currentText,
+    selectionStart,
+    selectionEnd,
+    onFirstVisualLine,
+    onLastVisualLine,
+    isTextVisuallyMultiline,
+  } = input;
   if (history.length === 0) return null;
+  if (selectionStart !== selectionEnd) return null;
 
   if (direction === 'up') {
-    if (!isCaretOnFirstLine(currentText, selectionStart, selectionEnd)) return null;
-
     if (state.offsetFromEnd === null) {
+      // Non-empty draft: only enter history when caret is at the very beginning (`0`)
+      if (selectionStart !== 0) return null;
       const nextText = history[history.length - 1];
       return {
         state: {
@@ -245,9 +308,15 @@ export function stepComposerHistory(
           draftSnapshot: currentText,
         },
         nextText,
-        caretPos: computeRecalledCaretPos(nextText, 'up'),
+        caretPos: computeRecalledCaretPos(nextText, 'up', isTextVisuallyMultiline),
       };
     }
+
+    const canStepUp =
+      typeof onFirstVisualLine === 'boolean'
+        ? onFirstVisualLine
+        : isCaretOnFirstLine(currentText, selectionStart, selectionEnd);
+    if (!canStepUp) return null;
 
     const clampedOffset = Math.max(0, Math.min(state.offsetFromEnd, history.length - 1));
     if (clampedOffset >= history.length - 1) {
@@ -262,12 +331,16 @@ export function stepComposerHistory(
         draftSnapshot: state.draftSnapshot,
       },
       nextText,
-      caretPos: computeRecalledCaretPos(nextText, 'up'),
+      caretPos: computeRecalledCaretPos(nextText, 'up', isTextVisuallyMultiline),
     };
   }
 
   if (state.offsetFromEnd === null) return null;
-  if (!isCaretOnLastLine(currentText, selectionStart, selectionEnd)) return null;
+  const canStepDown =
+    typeof onLastVisualLine === 'boolean'
+      ? onLastVisualLine
+      : isCaretOnLastLine(currentText, selectionStart, selectionEnd);
+  if (!canStepDown) return null;
 
   const clampedOffset = Math.max(0, Math.min(state.offsetFromEnd, history.length - 1));
   if (clampedOffset <= 0) {
@@ -287,6 +360,6 @@ export function stepComposerHistory(
       draftSnapshot: state.draftSnapshot,
     },
     nextText,
-    caretPos: computeRecalledCaretPos(nextText, 'down'),
+    caretPos: computeRecalledCaretPos(nextText, 'down', isTextVisuallyMultiline),
   };
 }

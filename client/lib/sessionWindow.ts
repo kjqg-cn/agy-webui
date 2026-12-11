@@ -1,0 +1,428 @@
+import type {
+  ChatBlock,
+  SessionDeltaPatch,
+  SessionMessagesPage,
+  SessionSnapshot,
+} from '@shared/protocol';
+
+const MAX_DETACHED_TAIL_ENTRIES = 200;
+
+export interface DetachedTailEntry {
+  id: string;
+  seq: number;
+}
+
+export interface ClientSessionSnapshot extends SessionSnapshot {
+  /**
+   * Client-only tail message IDs observed via WS while browsing a detached historical window
+   * (`hasNewerMessages === true`), tagged with monotonic client arrival sequence numbers.
+   * Prevents stale last-page HTTP responses from clearing `hasNewerMessages` while ensuring
+   * messages already covered by or older than a fresh tail window are pruned (R38-01, R39-01).
+   */
+  detachedTailEntries?: DetachedTailEntry[];
+  /** Monotonic client counter incremented whenever a new live/detached tail message is observed. */
+  tailObservationSeq?: number;
+}
+
+function appendUniqueTailEntry(
+  existing: readonly DetachedTailEntry[] | undefined,
+  id: string | undefined,
+  seq: number
+): DetachedTailEntry[] | undefined {
+  if (!id) return existing && existing.length > 0 ? [...existing] : undefined;
+  if (existing?.some((entry) => entry.id === id)) {
+    return [...existing];
+  }
+  const next = [...(existing || []), { id, seq }];
+  return next.length > MAX_DETACHED_TAIL_ENTRIES ? next.slice(-MAX_DETACHED_TAIL_ENTRIES) : next;
+}
+
+function resolveRemainingDetachedEntries(
+  candidates: readonly DetachedTailEntry[] | undefined,
+  windowMessageIds: ReadonlySet<string>,
+  serverReachedTail: boolean,
+  reqBaseTailSeq: number | undefined
+): DetachedTailEntry[] {
+  if (!candidates || candidates.length === 0) return [];
+  // Rule 1: `candidates` is append-only chronological; any entry at or before the latest
+  // entry present in the merged window is already covered (inside or older than the window).
+  let lastMatchedIdx = -1;
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    if (windowMessageIds.has(candidates[i].id)) {
+      lastMatchedIdx = i;
+      break;
+    }
+  }
+  const afterMatched = lastMatchedIdx >= 0 ? candidates.slice(lastMatchedIdx + 1) : [...candidates];
+  if (!serverReachedTail || reqBaseTailSeq === undefined) {
+    return afterMatched;
+  }
+  // Rule 2 (causality): when the server response reached the live tail (`!hasNewerMessages`),
+  // every WS tail event observed before the HTTP request was sent (`seq <= reqBaseTailSeq`)
+  // already existed on the server when the response was built; only observations with
+  // `seq > reqBaseTailSeq` can represent messages appended after the response snapshot (R39-01).
+  return afterMatched.filter((entry) => entry.seq > reqBaseTailSeq);
+}
+
+export function applySessionDelta(
+  prev: ClientSessionSnapshot,
+  patch: SessionDeltaPatch
+): ClientSessionSnapshot {
+  switch (patch.kind) {
+    case 'message_append': {
+      if (prev.messages.some((m) => m.id === patch.message.id)) {
+        return prev;
+      }
+      const nextSeq = (prev.tailObservationSeq ?? 0) + 1;
+      // While browsing a detached historical window, keep the slice intact, record the unseen tail ID,
+      // and avoid double-counting duplicate prompt ACK + WS message_append notifications.
+      if (prev.hasNewerMessages) {
+        if (prev.detachedTailEntries?.some((entry) => entry.id === patch.message.id)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          detachedTailEntries: appendUniqueTailEntry(prev.detachedTailEntries, patch.message.id, nextSeq),
+          tailObservationSeq: nextSeq,
+          totalMessages:
+            typeof prev.totalMessages === 'number'
+              ? prev.totalMessages + 1
+              : prev.messages.length + 1,
+        };
+      }
+      return {
+        ...prev,
+        messages: [...prev.messages, patch.message],
+        tailObservationSeq: nextSeq,
+        totalMessages:
+          typeof prev.totalMessages === 'number'
+            ? prev.totalMessages + 1
+            : prev.messages.length + 1,
+      };
+    }
+
+    case 'block_text_delta': {
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        const idx = m.blocks.findIndex((b) => b.id === patch.blockId);
+        if (idx >= 0) {
+          const existing = m.blocks[idx];
+          if (existing.kind === 'text') {
+            const nextBlocks = [...m.blocks];
+            // If a provisionally-finalized text block resumes streaming, clear its interim timing until it settles again
+            nextBlocks[idx] = { id: existing.id, kind: 'text', text: existing.text + patch.delta };
+            return { ...m, blocks: nextBlocks };
+          }
+          if (existing.kind === 'thought') {
+            const nextBlocks = [...m.blocks];
+            nextBlocks[idx] = { ...existing, text: existing.text + patch.delta };
+            return { ...m, blocks: nextBlocks };
+          }
+        }
+        const nextBlock: ChatBlock =
+          patch.blockKind === 'thought'
+            ? {
+                id: patch.blockId,
+                kind: 'thought',
+                text: patch.delta,
+                ...(patch.startedAt ? { startedAt: patch.startedAt } : {}),
+              }
+            : {
+                id: patch.blockId,
+                kind: 'text',
+                text: patch.delta,
+              };
+        return { ...m, blocks: [...m.blocks, nextBlock] };
+      });
+      return { ...prev, messages };
+    }
+
+    case 'tool_upsert': {
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        const idx = m.blocks.findIndex(
+          (b) => b.kind === 'tool' && b.tool.toolCallId === patch.tool.toolCallId
+        );
+        const nextBlocks = [...m.blocks];
+        if (idx >= 0) {
+          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'tool', tool: patch.tool };
+        } else {
+          nextBlocks.push({ id: `blk_${patch.tool.toolCallId}`, kind: 'tool', tool: patch.tool });
+        }
+        return { ...m, blocks: nextBlocks };
+      });
+      return { ...prev, messages };
+    }
+
+    case 'plan_update': {
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        const idx = m.blocks.findIndex((b) => b.kind === 'plan');
+        const nextBlocks = [...m.blocks];
+        if (idx >= 0) {
+          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'plan', entries: patch.entries };
+        } else {
+          nextBlocks.push({ id: `blk_plan_${m.id}`, kind: 'plan', entries: patch.entries });
+        }
+        return { ...m, blocks: nextBlocks };
+      });
+      return { ...prev, messages };
+    }
+
+    case 'usage_update':
+      return { ...prev, usage: patch.usage };
+
+    case 'running_state':
+      return {
+        ...prev,
+        isRunning: patch.isRunning,
+        lastError: patch.lastError !== undefined ? patch.lastError : prev.lastError,
+        turnStartedAt:
+          patch.turnStartedAt !== undefined
+            ? patch.turnStartedAt
+            : patch.isRunning
+              ? (prev.turnStartedAt ?? null)
+              : null,
+      };
+
+    case 'message_meta_update': {
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        let nextBlocks = m.blocks;
+        if (patch.blockMeta) {
+          const bm = patch.blockMeta;
+          nextBlocks = m.blocks.map((b) => {
+            if (b.id !== bm.blockId) return b;
+            if (b.kind === 'text') {
+              return {
+                ...b,
+                ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
+                ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
+                ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
+                ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
+                ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
+              };
+            }
+            if (b.kind === 'thought') {
+              return {
+                ...b,
+                ...(bm.startedAt !== undefined ? { startedAt: bm.startedAt } : {}),
+                ...(bm.completedAt !== undefined ? { completedAt: bm.completedAt } : {}),
+                ...(bm.durationMs !== undefined ? { durationMs: bm.durationMs } : {}),
+              };
+            }
+            return b;
+          });
+        }
+        return {
+          ...m,
+          ...(patch.messageMeta?.timestamp !== undefined ? { timestamp: patch.messageMeta.timestamp } : {}),
+          ...(patch.messageMeta?.completedAt !== undefined ? { completedAt: patch.messageMeta.completedAt } : {}),
+          ...(patch.messageMeta?.durationMs !== undefined ? { durationMs: patch.messageMeta.durationMs } : {}),
+          ...(patch.messageMeta?.waitMs !== undefined ? { waitMs: patch.messageMeta.waitMs } : {}),
+          ...(patch.messageMeta?.timingSource !== undefined ? { timingSource: patch.messageMeta.timingSource } : {}),
+          ...(patch.messageMeta?.turnStatus !== undefined ? { turnStatus: patch.messageMeta.turnStatus } : {}),
+          blocks: nextBlocks,
+        };
+      });
+      return { ...prev, messages };
+    }
+
+    case 'metadata_update':
+      return {
+        ...prev,
+        title: patch.title ?? prev.title,
+        configOptions: patch.configOptions ?? prev.configOptions,
+        modes: patch.modes ?? prev.modes,
+        availableCommands: patch.availableCommands ?? prev.availableCommands,
+      };
+  }
+}
+
+export function mergeIncomingSessionSnapshot(
+  prev: ClientSessionSnapshot | null,
+  incoming: SessionSnapshot
+): ClientSessionSnapshot {
+  const sameSession = Boolean(prev && prev.sessionId === incoming.sessionId);
+  const preservedSeq = sameSession ? (prev?.tailObservationSeq ?? 0) : 0;
+
+  // Preserve an active detached historical window across WS reconnect / visibilitychange snapshots
+  // (unless server bootId changed, which invalidates old message cursors).
+  if (
+    prev &&
+    sameSession &&
+    prev.hasNewerMessages &&
+    !(incoming.bootId && prev.bootId && incoming.bootId !== prev.bootId)
+  ) {
+    const incomingTailId =
+      incoming.messages.length > 0 ? incoming.messages[incoming.messages.length - 1].id : undefined;
+    const isUnseenTail = Boolean(
+      incomingTailId &&
+        !prev.messages.some((m) => m.id === incomingTailId) &&
+        !prev.detachedTailEntries?.some((entry) => entry.id === incomingTailId)
+    );
+    const nextSeq = isUnseenTail ? preservedSeq + 1 : preservedSeq;
+    const nextEntries = isUnseenTail
+      ? appendUniqueTailEntry(prev.detachedTailEntries, incomingTailId, nextSeq)
+      : prev.detachedTailEntries;
+    return {
+      ...incoming,
+      messages: prev.messages,
+      hasMoreMessages: prev.hasMoreMessages,
+      hasNewerMessages: true,
+      detachedTailEntries: nextEntries,
+      tailObservationSeq: nextSeq,
+      totalMessages: Math.max(incoming.totalMessages ?? 0, prev.totalMessages ?? prev.messages.length),
+    };
+  }
+  if (
+    !prev ||
+    !sameSession ||
+    !incoming.hasMoreMessages ||
+    prev.messages.length <= incoming.messages.length ||
+    incoming.messages.length === 0
+  ) {
+    return { ...incoming, detachedTailEntries: undefined, tailObservationSeq: preservedSeq };
+  }
+  const firstIncomingId = incoming.messages[0].id;
+  const overlapIdx = prev.messages.findIndex((m) => m.id === firstIncomingId);
+  if (overlapIdx <= 0) {
+    return { ...incoming, detachedTailEntries: undefined, tailObservationSeq: preservedSeq };
+  }
+  const incomingIds = new Set(incoming.messages.map((m) => m.id));
+  const preservedOlder = prev.messages.slice(0, overlapIdx).filter((m) => !incomingIds.has(m.id));
+  const mergedMessages = [...preservedOlder, ...incoming.messages];
+  const totalMessages = Math.max(incoming.totalMessages ?? mergedMessages.length, mergedMessages.length);
+  return {
+    ...incoming,
+    messages: mergedMessages,
+    totalMessages,
+    hasMoreMessages: mergedMessages.length < totalMessages,
+    detachedTailEntries: undefined,
+    tailObservationSeq: preservedSeq,
+  };
+}
+
+export function mergeOlderMessagesPage(
+  prev: ClientSessionSnapshot,
+  page: SessionMessagesPage
+): ClientSessionSnapshot {
+  const existingIds = new Set(prev.messages.map((m) => m.id));
+  const uniqueOlder = page.messages.filter((m) => !existingIds.has(m.id));
+  const nextMessages = [...uniqueOlder, ...prev.messages];
+  return {
+    ...prev,
+    messages: nextMessages,
+    totalMessages: Math.max(prev.totalMessages ?? 0, page.totalMessages, nextMessages.length),
+    hasMoreMessages: page.hasMoreMessages && uniqueOlder.length > 0,
+  };
+}
+
+export function mergeNewerMessagesPage(
+  prev: ClientSessionSnapshot,
+  page: SessionMessagesPage,
+  reqBaseTailSeq?: number
+): ClientSessionSnapshot {
+  const existingIds = new Set(prev.messages.map((m) => m.id));
+  const uniqueNewer = page.messages.filter((m) => !existingIds.has(m.id));
+  const nextMessages = [...prev.messages, ...uniqueNewer];
+  const nextIds = new Set(nextMessages.map((m) => m.id));
+  const serverHasMoreNewer = Boolean(page.hasNewerMessages) && uniqueNewer.length > 0;
+  const remainingEntries = resolveRemainingDetachedEntries(
+    prev.detachedTailEntries,
+    nextIds,
+    !page.hasNewerMessages,
+    reqBaseTailSeq
+  );
+  const tailObservedDuringRequest =
+    reqBaseTailSeq === undefined || (prev.tailObservationSeq ?? 0) > reqBaseTailSeq;
+  const nextTotal =
+    !page.hasNewerMessages && !tailObservedDuringRequest
+      ? Math.max(page.totalMessages, nextMessages.length)
+      : Math.max(prev.totalMessages ?? 0, page.totalMessages, nextMessages.length);
+  const hasInFlightTailGap =
+    remainingEntries.length > 0 || (tailObservedDuringRequest && nextTotal > page.totalMessages);
+  const nextHasNewer = serverHasMoreNewer || hasInFlightTailGap;
+  return {
+    ...prev,
+    messages: nextMessages,
+    totalMessages: nextTotal,
+    hasNewerMessages: nextHasNewer,
+    detachedTailEntries: nextHasNewer && remainingEntries.length > 0 ? remainingEntries : undefined,
+  };
+}
+
+export function mergeAroundMessagesPage(
+  prev: ClientSessionSnapshot,
+  page: SessionMessagesPage,
+  reqBaseTailSeq?: number
+): ClientSessionSnapshot {
+  let candidateEntries = prev.detachedTailEntries;
+  if (!prev.hasNewerMessages && prev.messages.length > 0) {
+    candidateEntries = appendUniqueTailEntry(
+      candidateEntries,
+      prev.messages[prev.messages.length - 1].id,
+      prev.tailObservationSeq ?? 0
+    );
+  }
+  const nextIds = new Set(page.messages.map((m) => m.id));
+  const remainingEntries = resolveRemainingDetachedEntries(
+    candidateEntries,
+    nextIds,
+    !page.hasNewerMessages,
+    reqBaseTailSeq
+  );
+  const tailObservedDuringRequest =
+    reqBaseTailSeq === undefined || (prev.tailObservationSeq ?? 0) > reqBaseTailSeq;
+  const nextTotal =
+    !page.hasNewerMessages && !tailObservedDuringRequest
+      ? Math.max(page.totalMessages, page.messages.length)
+      : Math.max(prev.totalMessages ?? 0, page.totalMessages, page.messages.length);
+  const hasInFlightTailGap =
+    remainingEntries.length > 0 || (tailObservedDuringRequest && nextTotal > page.totalMessages);
+  const nextHasNewer = Boolean(page.hasNewerMessages) || hasInFlightTailGap;
+  return {
+    ...prev,
+    messages: page.messages,
+    totalMessages: nextTotal,
+    hasMoreMessages: page.hasMoreMessages,
+    hasNewerMessages: nextHasNewer,
+    detachedTailEntries: nextHasNewer && remainingEntries.length > 0 ? remainingEntries : undefined,
+  };
+}
+
+export function mergeReturnToLatestSnapshot(
+  prev: ClientSessionSnapshot | null,
+  fresh: SessionSnapshot,
+  reqBaseTailSeq?: number
+): ClientSessionSnapshot {
+  if (
+    !prev ||
+    prev.sessionId !== fresh.sessionId ||
+    (fresh.bootId && prev.bootId && fresh.bootId !== prev.bootId)
+  ) {
+    return { ...fresh, hasNewerMessages: false, detachedTailEntries: undefined, tailObservationSeq: 0 };
+  }
+  const freshIds = new Set(fresh.messages.map((m) => m.id));
+  const remainingEntries = resolveRemainingDetachedEntries(
+    prev.detachedTailEntries,
+    freshIds,
+    true,
+    reqBaseTailSeq
+  );
+  const freshTotal = fresh.totalMessages ?? fresh.messages.length;
+  const tailObservedDuringRequest =
+    reqBaseTailSeq === undefined || (prev.tailObservationSeq ?? 0) > reqBaseTailSeq;
+  const nextTotal = tailObservedDuringRequest
+    ? Math.max(prev.totalMessages ?? 0, freshTotal, fresh.messages.length)
+    : Math.max(freshTotal, fresh.messages.length);
+  const hasInFlightTailGap =
+    remainingEntries.length > 0 || (tailObservedDuringRequest && nextTotal > freshTotal);
+  return {
+    ...fresh,
+    totalMessages: nextTotal,
+    hasNewerMessages: hasInFlightTailGap,
+    detachedTailEntries: hasInFlightTailGap && remainingEntries.length > 0 ? remainingEntries : undefined,
+    tailObservationSeq: prev.tailObservationSeq ?? 0,
+  };
+}

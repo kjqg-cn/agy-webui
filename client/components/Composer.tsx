@@ -69,6 +69,104 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
 const SAFE_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 const EMPTY_USER_HISTORY: string[] = [];
 
+function createTextareaMeasureMirror(textarea: HTMLTextAreaElement, style: CSSStyleDeclaration): HTMLDivElement {
+  const mirror = document.createElement('div');
+  mirror.setAttribute('aria-hidden', 'true');
+  mirror.style.position = 'fixed';
+  mirror.style.top = '-9999px';
+  mirror.style.left = '-9999px';
+  mirror.style.visibility = 'hidden';
+  mirror.style.pointerEvents = 'none';
+  mirror.style.boxSizing = 'border-box';
+  mirror.style.width = `${textarea.clientWidth}px`;
+  mirror.style.padding = style.padding;
+  mirror.style.border = '0';
+  mirror.style.font = style.font;
+  mirror.style.fontFamily = style.fontFamily;
+  mirror.style.fontSize = style.fontSize;
+  mirror.style.fontWeight = style.fontWeight;
+  mirror.style.lineHeight = style.lineHeight;
+  mirror.style.letterSpacing = style.letterSpacing;
+  mirror.style.wordSpacing = style.wordSpacing;
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.overflowWrap = 'break-word';
+  mirror.style.wordBreak = style.wordBreak;
+  return mirror;
+}
+
+function measureTextareaVisualLineBoundary(
+  textarea: HTMLTextAreaElement,
+  pos: number
+): { onFirstVisualLine: boolean; onLastVisualLine: boolean } {
+  const value = textarea.value;
+  if (!value) {
+    return { onFirstVisualLine: true, onLastVisualLine: true };
+  }
+  const clampedPos = Math.max(0, Math.min(pos, value.length));
+  const logicallyFirst = clampedPos === 0 || value.lastIndexOf('\n', clampedPos - 1) === -1;
+  const logicallyLast = value.indexOf('\n', clampedPos) === -1;
+  if (!logicallyFirst && !logicallyLast) {
+    return { onFirstVisualLine: false, onLastVisualLine: false };
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined' || textarea.clientWidth <= 0) {
+    return { onFirstVisualLine: logicallyFirst, onLastVisualLine: logicallyLast };
+  }
+
+  const style = window.getComputedStyle(textarea);
+  const lineHeight = parseFloat(style.lineHeight) || 20;
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  if (!value.includes('\n') && textarea.scrollHeight <= padY + lineHeight * 1.5) {
+    return { onFirstVisualLine: true, onLastVisualLine: true };
+  }
+
+  const mirror = createTextareaMeasureMirror(textarea, style);
+  const firstMarker = document.createElement('span');
+  firstMarker.textContent = '\u200b';
+  const caretMarker = document.createElement('span');
+  caretMarker.textContent = '\u200b';
+  const lastMarker = document.createElement('span');
+  lastMarker.textContent = '\u200b';
+
+  mirror.appendChild(firstMarker);
+  mirror.appendChild(document.createTextNode(value.slice(0, clampedPos)));
+  mirror.appendChild(caretMarker);
+  mirror.appendChild(document.createTextNode(value.slice(clampedPos)));
+  mirror.appendChild(lastMarker);
+
+  document.body.appendChild(mirror);
+  try {
+    const firstTop = firstMarker.getBoundingClientRect().top;
+    const caretTop = caretMarker.getBoundingClientRect().top;
+    const lastTop = lastMarker.getBoundingClientRect().top;
+    const tolerance = Math.max(2, lineHeight * 0.35);
+    return {
+      onFirstVisualLine: logicallyFirst && Math.abs(caretTop - firstTop) <= tolerance,
+      onLastVisualLine: logicallyLast && Math.abs(lastTop - caretTop) <= tolerance,
+    };
+  } finally {
+    mirror.remove();
+  }
+}
+
+function isTextVisuallyMultilineInTextarea(textarea: HTMLTextAreaElement, candidate: string): boolean {
+  if (!candidate) return false;
+  if (candidate.includes('\n')) return true;
+  if (typeof window === 'undefined' || typeof document === 'undefined' || textarea.clientWidth <= 0) {
+    return false;
+  }
+  const style = window.getComputedStyle(textarea);
+  const lineHeight = parseFloat(style.lineHeight) || 20;
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const mirror = createTextareaMeasureMirror(textarea, style);
+  mirror.textContent = candidate;
+  document.body.appendChild(mirror);
+  try {
+    return mirror.scrollHeight > padY + lineHeight * 1.5;
+  } finally {
+    mirror.remove();
+  }
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -434,13 +532,22 @@ export function Composer({
       userHistory.length > 0
     ) {
       const target = e.currentTarget;
+      const selStart = target.selectionStart ?? 0;
+      const selEnd = target.selectionEnd ?? 0;
+      const visualBoundary =
+        historyState.offsetFromEnd !== null && selStart === selEnd
+          ? measureTextareaVisualLineBoundary(target, selStart)
+          : undefined;
       const step = stepComposerHistory({
         direction: e.key === 'ArrowUp' ? 'up' : 'down',
         state: historyState,
         history: userHistory,
         currentText: target.value,
-        selectionStart: target.selectionStart ?? 0,
-        selectionEnd: target.selectionEnd ?? 0,
+        selectionStart: selStart,
+        selectionEnd: selEnd,
+        onFirstVisualLine: visualBoundary?.onFirstVisualLine,
+        onLastVisualLine: visualBoundary?.onLastVisualLine,
+        isTextVisuallyMultiline: (candidate) => isTextVisuallyMultilineInTextarea(target, candidate),
       });
       if (step) {
         e.preventDefault();

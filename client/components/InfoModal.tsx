@@ -32,7 +32,12 @@ import { copyText } from '../lib/clipboard';
 import { formatMessageTime, formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
 import { getInfoToggleImpact } from '../lib/infoParsers';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
-import { InfoStructuredPanel, type StructuredInfoTab } from './InfoStructuredPanels';
+import {
+  ConfigStructuredPanel,
+  InfoStructuredPanel,
+  JsonCodeBlock,
+  type StructuredInfoTab,
+} from './InfoStructuredPanels';
 import { MarkdownContent } from './MarkdownContent';
 
 const STRUCTURED_INFO_TABS = new Set<string>([
@@ -1806,18 +1811,17 @@ export function InfoModal({
                 {error}
               </div>
             ) : configData ? (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {error && (
                   <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-500 dark:text-rose-300">
                     刷新失败：{error}
                   </div>
                 )}
-                <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                  配置文件：{configData.settingsPath}
-                </div>
-                <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-                  {JSON.stringify(configData.settings, null, 2)}
-                </pre>
+                <ConfigStructuredPanel
+                  settingsPath={configData.settingsPath}
+                  settings={configData.settings}
+                  onNavigateTab={onSelectTab}
+                />
               </div>
             ) : null
           ) : loading && !currentCliData ? (
@@ -1863,12 +1867,10 @@ export function InfoModal({
               ) : (
                 <>
                   {currentCliData.data !== undefined ? (
-                    <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-                      {JSON.stringify(currentCliData.data, null, 2)}
-                    </pre>
+                    <JsonCodeBlock value={currentCliData.data} />
                   ) : null}
                   {currentCliData.response && (
-                    <pre className="overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                    <pre className="agy-code-scroll overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
                       {currentCliData.response}
                     </pre>
                   )}

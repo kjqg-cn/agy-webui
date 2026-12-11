@@ -40,7 +40,7 @@ import {
   SessionManager,
 } from '../server/session-manager.js';
 import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from '../server/turn-metrics-store.js';
-import { WorkspaceService } from '../server/workspace-service.js';
+import { WorkspaceError, WorkspaceService } from '../server/workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
 import { mergeSessionUserHistory } from '../client/lib/composerKeys.js';
 import { SessionStateVersionTracker } from '../shared/protocol.js';
@@ -6001,5 +6001,423 @@ test('R32-01 & R32-02: MCP redacts standalone env vars and split JSON args in bo
     assert.equal(hooksExecCount, 1, 'source=cli must still work for hooks');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('P2-4: session outline, cross-page search, until jump slicing, validation, and live workspace trust enforcement', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p24-'));
+  let workspaceTrusted = true;
+  const norm = normalizeWorkspacePath(tmpDir);
+  const wsInfo = { id: 'ws-p24', name: 'p24', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const };
+  const fakeWorkspaces = {
+    listTrusted: () => (workspaceTrusted ? [wsInfo] : []),
+    assertTrusted: () => {
+      if (!workspaceTrusted) {
+        throw new WorkspaceError('Workspace trust revoked', 403);
+      }
+      return wsInfo;
+    },
+  };
+
+  const fakeAcp = Object.assign(new EventEmitter(), {
+    async recycle() {},
+    async request(method: string, params: Record<string, unknown>) {
+      if (method === 'session/load') {
+        const sid = String(params.sessionId);
+        // Emit 25 user turns + 25 assistant turns = 50 messages spanning multiple pages
+        for (let turn = 1; turn <= 25; turn++) {
+          const userText =
+            turn === 1
+              ? `   第一轮问题   foo[bar](baz).*?   ${'长内容'.repeat(60)}`
+              : turn === 3
+                ? '请排查 foo[bar](baz).*? 的异常行为并检查 auth'
+                : turn === 4
+                  ? ''
+                  : `第 ${turn} 轮提问：常规任务说明`;
+          if (turn === 4) {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+                },
+              },
+            });
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+                },
+              },
+            });
+          } else {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  content: { type: 'text', text: userText },
+                },
+              },
+            });
+          }
+
+          if (turn === 2) {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_thought_chunk',
+                  content: { type: 'text', text: '仅出现在思考里的 unique_thought_marker 细节' },
+                },
+              },
+            });
+          }
+          if (turn === 3) {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_thought_chunk',
+                  content: { type: 'text', text: '思考里也提到 foo[bar](baz).*?' },
+                },
+              },
+            });
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'tool-p24-turn3',
+                  name: 'read_file',
+                  title: 'Read special_tool_target.ts',
+                  status: 'completed',
+                  locations: [{ path: path.join(tmpDir, 'src/special_tool_target.ts'), line: 12 }],
+                  rawInput: { path: 'src/special_tool_target.ts' },
+                  rawOutput: { content: 'RAW_OUTPUT_ONLY_MARKER_SHOULD_NOT_SCAN '.repeat(200) },
+                },
+              },
+            });
+          }
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: {
+                  type: 'text',
+                  text:
+                    turn === 3
+                      ? '正文优先命中 foo[bar](baz).*? 以及第二次 foo[bar](baz).*? 排查结论'
+                      : `第 ${turn} 轮助手回复`,
+                },
+              },
+            },
+          });
+        }
+        return { sessionId: sid, configOptions: [] };
+      }
+      return {};
+    },
+  });
+
+  const token = 'strong-p24-token-12345678';
+  const auth = new AuthService(token);
+  const bootId = 'boot-p24-test';
+  const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0, bootId });
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: { agySettingsPath: '/nonexistent', processPerSession: false, allowedOrigins: [] } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: true, version: '1.5.28', serverName: 'test' }) } as unknown as AcpClient,
+      cli: {} as unknown as CliBridge,
+      workspaces: fakeWorkspaces as unknown as WorkspaceService,
+      sessions: mgr,
+      bootId,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+  const headers = { Authorization: `Bearer ${token}` };
+
+  try {
+    // 1. Load initial tail window (last 6 messages of 50)
+    const initRes = await fetch(`${base}/api/sessions/sess-p24?cwd=${encodeURIComponent(tmpDir)}&limit=6`, { headers });
+    assert.equal(initRes.status, 200);
+    const snap = (await initRes.json()) as {
+      messages: Array<{ id: string }>;
+      totalMessages: number;
+      hasMoreMessages: boolean;
+      bootId?: string;
+    };
+    assert.equal(snap.totalMessages, 50);
+    assert.equal(snap.messages.length, 6);
+    assert.equal(snap.hasMoreMessages, true);
+    assert.equal(snap.bootId, bootId);
+    const oldestLoadedId = snap.messages[0].id;
+
+    // 2. GET /api/sessions/:id/outline returns all 25 user turns with collapsed/truncated summaries & attachment fallback
+    const outlineRes = await fetch(`${base}/api/sessions/sess-p24/outline`, { headers });
+    assert.equal(outlineRes.status, 200);
+    const outline = (await outlineRes.json()) as {
+      totalMessages: number;
+      totalTurns: number;
+      items: Array<{ turnIndex: number; messageId: string; summary: string; attachmentCount?: number }>;
+      bootId?: string;
+    };
+    assert.equal(outline.totalMessages, 50);
+    assert.equal(outline.totalTurns, 25);
+    assert.equal(outline.bootId, bootId);
+    assert.equal(outline.items[0].turnIndex, 1);
+    assert.ok(outline.items[0].summary.length <= 140);
+    assert.ok(outline.items[0].summary.endsWith('…'));
+    assert.ok(!outline.items[0].summary.includes('   '));
+    assert.equal(outline.items[3].turnIndex, 4);
+    assert.equal(outline.items[3].summary, '[图片 ×2]');
+    assert.equal(outline.items[3].attachmentCount, 2);
+
+    // 3. GET /api/sessions/:id/search validation (empty, >120 chars, invalid scope)
+    assert.equal((await fetch(`${base}/api/sessions/sess-p24/search?q=`, { headers })).status, 400);
+    assert.equal(
+      (await fetch(`${base}/api/sessions/sess-p24/search?q=${'a'.repeat(121)}`, { headers })).status,
+      400
+    );
+    assert.equal(
+      (await fetch(`${base}/api/sessions/sess-p24/search?q=test&scope=invalid`, { headers })).status,
+      400
+    );
+
+    // 4. Literal search with regex metacharacters (ReDoS-safe) + multi-block priority + scope + limit/truncation
+    const regexNeedle = 'foo[bar](baz).*?';
+    const searchAllRes = await fetch(
+      `${base}/api/sessions/sess-p24/search?q=${encodeURIComponent(regexNeedle)}`,
+      { headers }
+    );
+    assert.equal(searchAllRes.status, 200);
+    const searchAll = (await searchAllRes.json()) as {
+      totalMatches: number;
+      truncated: boolean;
+      matches: Array<{
+        messageId: string;
+        role: string;
+        turnIndex: number;
+        blockKind: string;
+        matchCount: number;
+        snippet: string;
+        matchStart: number;
+        matchLength: number;
+      }>;
+    };
+    // Hits: turn 1 user, turn 3 user, turn 3 assistant (text + thought -> text prioritized, total count = 3)
+    assert.equal(searchAll.totalMatches, 3);
+    assert.equal(searchAll.truncated, false);
+    const assistantHit = searchAll.matches.find((m) => m.role === 'assistant');
+    assert.ok(assistantHit);
+    assert.equal(assistantHit.turnIndex, 3);
+    assert.equal(assistantHit.blockKind, 'text');
+    assert.equal(assistantHit.matchCount, 3);
+    assert.equal(
+      assistantHit.snippet.slice(assistantHit.matchStart, assistantHit.matchStart + assistantHit.matchLength).toLowerCase(),
+      regexNeedle.toLowerCase()
+    );
+
+    // Scope=user + limit=1 reports totalMatches=2 and truncated=true
+    const searchUserRes = await fetch(
+      `${base}/api/sessions/sess-p24/search?q=${encodeURIComponent(regexNeedle)}&scope=user&limit=1`,
+      { headers }
+    );
+    const searchUser = (await searchUserRes.json()) as { totalMatches: number; truncated: boolean; matches: Array<{ role: string }> };
+    assert.equal(searchUser.totalMatches, 2);
+    assert.equal(searchUser.truncated, true);
+    assert.equal(searchUser.matches.length, 1);
+    assert.equal(searchUser.matches[0].role, 'user');
+
+    // Thought-only hit & tool-path hit work; huge rawOutput is NOT scanned
+    const thoughtHit = (await (
+      await fetch(`${base}/api/sessions/sess-p24/search?q=unique_thought_marker`, { headers })
+    ).json()) as { matches: Array<{ blockKind: string; turnIndex: number }> };
+    assert.equal(thoughtHit.matches.length, 1);
+    assert.equal(thoughtHit.matches[0].blockKind, 'thought');
+    assert.equal(thoughtHit.matches[0].turnIndex, 2);
+
+    const toolHit = (await (
+      await fetch(`${base}/api/sessions/sess-p24/search?q=special_tool_target.ts`, { headers })
+    ).json()) as { matches: Array<{ blockKind: string; turnIndex: number }> };
+    assert.equal(toolHit.matches.length, 1);
+    assert.equal(toolHit.matches[0].blockKind, 'tool');
+    assert.equal(toolHit.matches[0].turnIndex, 3);
+
+    const rawOutHit = (await (
+      await fetch(`${base}/api/sessions/sess-p24/search?q=RAW_OUTPUT_ONLY_MARKER_SHOULD_NOT_SCAN`, { headers })
+    ).json()) as { totalMatches: number };
+    assert.equal(rawOutHit.totalMatches, 0);
+
+    // 5a. Far jump (> 20 messages gap) returns a bounded O(1) 12-message centered window (`windowMode: 'around'`)
+    const turn3UserId = outline.items[2].messageId; // index 4 (0-based), gap = 44 - 4 = 40 > 20
+    const farJumpRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(oldestLoadedId)}&until=${encodeURIComponent(turn3UserId)}`,
+      { headers }
+    );
+    assert.equal(farJumpRes.status, 200);
+    const farJumpPage = (await farJumpRes.json()) as {
+      messages: Array<{ id: string; blocks: Array<{ kind: string; tool?: { detailOmitted?: boolean; rawOutput?: unknown } }> }>;
+      hasMoreMessages: boolean;
+      hasNewerMessages?: boolean;
+      windowMode?: string;
+      reachedTarget?: boolean;
+      totalMessages: number;
+    };
+    assert.equal(farJumpPage.reachedTarget, true);
+    assert.equal(farJumpPage.windowMode, 'around');
+    assert.equal(farJumpPage.messages.length, 12); // indices 0..11 inclusive (4 before + target + 7 after)
+    assert.equal(farJumpPage.messages[4].id, turn3UserId);
+    assert.equal(farJumpPage.hasMoreMessages, false); // start=0
+    assert.equal(farJumpPage.hasNewerMessages, true); // end=12 < 50
+    const toolBlock = farJumpPage.messages
+      .flatMap((m) => m.blocks)
+      .find((b) => b.kind === 'tool' && b.tool);
+    assert.equal(toolBlock?.tool?.detailOmitted, true);
+    assert.equal(toolBlock?.tool?.rawOutput, undefined);
+
+    // 5b. Near jump (<= 20 messages gap) stays contiguous and prepends target + 2 leading context messages
+    const turn18UserId = outline.items[17].messageId; // index 34 (0-based), gap = 44 - 34 = 10 <= 20
+    const nearJumpRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(oldestLoadedId)}&until=${encodeURIComponent(turn18UserId)}`,
+      { headers }
+    );
+    const nearJumpPage = (await nearJumpRes.json()) as {
+      messages: Array<{ id: string }>;
+      windowMode?: string;
+      direction?: string;
+      hasMoreMessages: boolean;
+      hasNewerMessages?: boolean;
+      reachedTarget?: boolean;
+    };
+    assert.equal(nearJumpPage.reachedTarget, true);
+    assert.equal(nearJumpPage.windowMode, 'contiguous');
+    assert.equal(nearJumpPage.direction, 'before');
+    assert.equal(nearJumpPage.hasMoreMessages, true);
+    assert.equal(nearJumpPage.hasNewerMessages, false);
+    assert.equal(nearJumpPage.messages.length, 12); // indices 32..43 inclusive
+    assert.equal(nearJumpPage.messages[2].id, turn18UserId);
+
+    // 5c. From detached window [0..11], near forward jump (<= 20) appends contiguously, far forward jumps to tail
+    const detachedFirstId = farJumpPage.messages[0].id;
+    const detachedLastId = farJumpPage.messages[farJumpPage.messages.length - 1].id; // index 11
+    const turn10UserId = outline.items[9].messageId; // index 18 (18 - 11 = 7 <= 20)
+    const forwardNearRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(detachedFirstId)}&after=${encodeURIComponent(detachedLastId)}&until=${encodeURIComponent(turn10UserId)}`,
+      { headers }
+    );
+    const forwardNearPage = (await forwardNearRes.json()) as {
+      messages: Array<{ id: string }>;
+      windowMode?: string;
+      direction?: string;
+      hasMoreMessages: boolean;
+      hasNewerMessages?: boolean;
+      reachedTarget?: boolean;
+    };
+    assert.equal(forwardNearPage.reachedTarget, true);
+    assert.equal(forwardNearPage.windowMode, 'contiguous');
+    assert.equal(forwardNearPage.direction, 'after');
+    assert.equal(forwardNearPage.hasMoreMessages, false);
+    assert.equal(forwardNearPage.hasNewerMessages, true);
+    assert.ok(forwardNearPage.messages.some((m) => m.id === turn10UserId));
+
+    // Far forward jump near tail (turn 24 -> index 46) returns centered window reaching end with hasNewerMessages=false
+    const turn24UserId = outline.items[23].messageId;
+    const forwardFarRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(detachedFirstId)}&after=${encodeURIComponent(detachedLastId)}&until=${encodeURIComponent(turn24UserId)}`,
+      { headers }
+    );
+    const forwardFarPage = (await forwardFarRes.json()) as {
+      messages: Array<{ id: string }>;
+      windowMode?: string;
+      hasMoreMessages: boolean;
+      hasNewerMessages?: boolean;
+      reachedTarget?: boolean;
+    };
+    assert.equal(forwardFarPage.reachedTarget, true);
+    assert.equal(forwardFarPage.windowMode, 'around');
+    assert.equal(forwardFarPage.messages.length, 12); // indices 38..49
+    assert.equal(forwardFarPage.hasMoreMessages, true);
+    assert.equal(forwardFarPage.hasNewerMessages, false);
+
+    // 5d. Downward paging via `after=<id>&limit=10` returns next 10 messages symmetrically
+    const afterRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?after=${encodeURIComponent(detachedLastId)}&limit=10`,
+      { headers }
+    );
+    assert.equal(afterRes.status, 200);
+    const afterPage = (await afterRes.json()) as {
+      messages: Array<{ id: string }>;
+      direction?: string;
+      hasNewerMessages?: boolean;
+    };
+    assert.equal(afterPage.direction, 'after');
+    assert.equal(afterPage.messages.length, 10);
+    assert.equal(afterPage.hasNewerMessages, true);
+
+    // Target already inside loaded window returns empty messages with reachedTarget=true
+    const alreadyLoadedRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(oldestLoadedId)}&until=${encodeURIComponent(snap.messages[2].id)}`,
+      { headers }
+    );
+    const alreadyLoadedPage = (await alreadyLoadedRes.json()) as { messages: unknown[]; reachedTarget?: boolean };
+    assert.equal(alreadyLoadedPage.messages.length, 0);
+    assert.equal(alreadyLoadedPage.reachedTarget, true);
+
+    // Unknown cursor returns cursorExpired=true (both until and after)
+    const expiredRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(oldestLoadedId)}&until=nonexistent-id`,
+      { headers }
+    );
+    const expiredPage = (await expiredRes.json()) as { cursorExpired?: boolean; reachedTarget?: boolean };
+    assert.equal(expiredPage.cursorExpired, true);
+    assert.equal(expiredPage.reachedTarget, false);
+
+    const expiredAfterRes = await fetch(
+      `${base}/api/sessions/sess-p24/messages?after=nonexistent-id&limit=10`,
+      { headers }
+    );
+    assert.equal(((await expiredAfterRes.json()) as { cursorExpired?: boolean }).cursorExpired, true);
+
+    // 6. Live workspace trust revocation blocks outline, search, until jump, and after paging with 403
+    workspaceTrusted = false;
+    assert.equal((await fetch(`${base}/api/sessions/sess-p24/outline`, { headers })).status, 403);
+    assert.equal((await fetch(`${base}/api/sessions/sess-p24/search?q=test`, { headers })).status, 403);
+    assert.equal(
+      (
+        await fetch(
+          `${base}/api/sessions/sess-p24/messages?before=${encodeURIComponent(oldestLoadedId)}&until=${encodeURIComponent(turn3UserId)}`,
+          { headers }
+        )
+      ).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${base}/api/sessions/sess-p24/messages?after=${encodeURIComponent(detachedLastId)}&limit=10`, { headers })).status,
+      403
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });

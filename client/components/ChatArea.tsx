@@ -33,6 +33,7 @@ import type {
 import { api } from '../lib/api';
 import {
   CHAT_REPIN_BOTTOM_PX,
+  computeMessageJumpScrollTop,
   resolveNextChatPinnedState,
   resolvePrependScrollAction,
 } from '../lib/chatScroll';
@@ -262,16 +263,26 @@ function TimingPopover({
   );
 }
 
+export interface ChatJumpTarget {
+  messageId: string;
+  seq: number;
+}
+
 interface ChatAreaProps {
   session: SessionSnapshot | null;
   sessionLoading: boolean;
   loadingOlderMessages: boolean;
+  loadingNewerMessages?: boolean;
   clockOffsetMs: number;
   selectedWorkspaceName: string;
   recentSessions: SessionSummary[];
+  jumpTarget?: ChatJumpTarget | null;
+  pinBottomSeq?: number;
   onFocusComposer: () => void;
   onOpenSession: (sessionId: string, cwd: string) => void;
   onLoadOlderMessages: () => Promise<boolean> | void;
+  onLoadNewerMessages?: () => Promise<boolean> | void;
+  onReturnToLatest?: () => Promise<boolean> | void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
   isGitRepo?: boolean;
@@ -282,12 +293,17 @@ export function ChatArea({
   session,
   sessionLoading,
   loadingOlderMessages,
+  loadingNewerMessages = false,
   clockOffsetMs,
   selectedWorkspaceName,
   recentSessions,
+  jumpTarget = null,
+  pinBottomSeq = 0,
   onFocusComposer,
   onOpenSession,
   onLoadOlderMessages,
+  onLoadNewerMessages,
+  onReturnToLatest,
   onOpenFile,
   onPreviewImage,
   isGitRepo = false,
@@ -297,11 +313,19 @@ export function ChatArea({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const prevClientHeightRef = useRef(0);
+  const prevClientWidthRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const isRunningRef = useRef(Boolean(session?.isRunning));
   const lastUserMessageIdRef = useRef<string | null>(null);
   const smoothRafRef = useRef<number | null>(null);
   const smoothScrollingRef = useRef(false);
+  const pendingJumpRef = useRef<ChatJumpTarget | null>(null);
+  const appliedJumpSeqRef = useRef(0);
+  const appliedPinBottomSeqRef = useRef(pinBottomSeq);
+  const flashedMessageElRef = useRef<HTMLElement | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const wasDetachedWindowRef = useRef(false);
+  const prevFirstMessageIdRef = useRef<string | null>(null);
   const prependAnchorRef = useRef<{
     firstId: string;
     firstOffsetTop: number | null;
@@ -324,19 +348,57 @@ export function ChatArea({
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const hasSessionContainer = !sessionLoading && Boolean(session);
 
-  const measureMessageOffsetInContent = useCallback((messageId: string): number | null => {
+  const findMessageElement = useCallback((messageId: string): HTMLElement | null => {
     const contentEl = contentRef.current;
     if (!contentEl) return null;
-    const contentRect = contentEl.getBoundingClientRect();
-    if (contentRect.height <= 0) return null;
     for (let i = 0; i < contentEl.children.length; i += 1) {
       const child = contentEl.children[i];
       if (child instanceof HTMLElement && child.dataset.messageId === messageId) {
-        return child.getBoundingClientRect().top - contentRect.top;
+        return child;
       }
     }
     return null;
   }, []);
+
+  const clearMessageFlash = useCallback(() => {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    if (flashedMessageElRef.current) {
+      flashedMessageElRef.current.classList.remove('agy-return-flash');
+      flashedMessageElRef.current = null;
+    }
+  }, []);
+
+  const flashMessageElement = useCallback(
+    (msgEl: HTMLElement) => {
+      clearMessageFlash();
+      if (!msgEl.isConnected) return;
+      msgEl.classList.remove('agy-return-flash');
+      void msgEl.offsetWidth;
+      msgEl.classList.add('agy-return-flash');
+      flashedMessageElRef.current = msgEl;
+      flashTimerRef.current = window.setTimeout(() => {
+        msgEl.classList.remove('agy-return-flash');
+        if (flashedMessageElRef.current === msgEl) flashedMessageElRef.current = null;
+        flashTimerRef.current = null;
+      }, 1600);
+    },
+    [clearMessageFlash]
+  );
+
+  const measureMessageOffsetInContent = useCallback(
+    (messageId: string): number | null => {
+      const contentEl = contentRef.current;
+      if (!contentEl) return null;
+      const contentRect = contentEl.getBoundingClientRect();
+      if (contentRect.height <= 0) return null;
+      const child = findMessageElement(messageId);
+      return child ? child.getBoundingClientRect().top - contentRect.top : null;
+    },
+    [findMessageElement]
+  );
 
   const triggerLoadOlder = () => {
     if (!session?.hasMoreMessages || loadingOlderMessages) return;
@@ -365,18 +427,90 @@ export function ChatArea({
     smoothScrollingRef.current = false;
   }, []);
 
-  useEffect(() => cancelSmoothScroll, [cancelSmoothScroll]);
+  useEffect(() => {
+    return () => {
+      cancelSmoothScroll();
+      clearMessageFlash();
+    };
+  }, [cancelSmoothScroll, clearMessageFlash]);
+
+  const scrollToMessageElement = useCallback(
+    (el: HTMLDivElement, msgEl: HTMLElement) => {
+      cancelSmoothScroll();
+      if (pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = false;
+        setPinnedToBottom(false);
+      }
+      const computeTargetTop = (container: HTMLDivElement, rowEl: HTMLElement): number => {
+        const targetOffsetTop = rowEl.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+        return computeMessageJumpScrollTop({
+          targetOffsetTop,
+          containerClientHeight: container.clientHeight,
+          containerScrollHeight: container.scrollHeight,
+        });
+      };
+
+      const startTop = el.scrollTop;
+      const desiredTop = computeTargetTop(el, msgEl);
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+      if (prefersReduced || Math.abs(desiredTop - startTop) <= 4) {
+        el.scrollTop = desiredTop;
+        lastScrollTopRef.current = el.scrollTop;
+        flashMessageElement(msgEl);
+        return;
+      }
+
+      smoothScrollingRef.current = true;
+      const duration = Math.min(420, Math.max(220, Math.round(Math.abs(desiredTop - startTop) * 0.25)));
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        if (!smoothScrollingRef.current) return;
+        const container = containerRef.current;
+        if (!container || !msgEl.isConnected) {
+          cancelSmoothScroll();
+          return;
+        }
+        const t = Math.max(0, Math.min(1, (now - startTime) / duration));
+        const eased = 1 - (1 - t) ** 3;
+        const liveTargetTop = computeTargetTop(container, msgEl);
+        container.scrollTop = startTop + (liveTargetTop - startTop) * eased;
+        lastScrollTopRef.current = container.scrollTop;
+
+        if (t < 1) {
+          smoothRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          container.scrollTop = computeTargetTop(container, msgEl);
+          lastScrollTopRef.current = container.scrollTop;
+          smoothRafRef.current = null;
+          smoothScrollingRef.current = false;
+          flashMessageElement(msgEl);
+        }
+      };
+
+      smoothRafRef.current = window.requestAnimationFrame(step);
+    },
+    [cancelSmoothScroll, flashMessageElement]
+  );
 
   const handleScroll = () => {
     const el = containerRef.current;
     if (!el) return;
 
-    // If the scroll viewport just resized (e.g. mobile virtual keyboard, composer wrap, approval bar)
-    // before ResizeObserver fires, keep pinned users anchored without falsely treating clamping as scroll-up.
+    // If the scroll viewport just resized (e.g. mobile virtual keyboard, composer wrap, approval bar,
+    // or docked desktop outline drawer) before ResizeObserver fires, keep pinned users anchored
+    // without falsely treating clamping as scroll-up.
     const prevH = prevClientHeightRef.current;
-    if (prevH > 0 && el.clientHeight !== prevH) {
-      const shrank = el.clientHeight < prevH;
+    const prevW = prevClientWidthRef.current;
+    const heightChanged = prevH > 0 && el.clientHeight !== prevH;
+    const widthChanged = prevW > 0 && el.clientWidth !== prevW;
+    if (heightChanged || widthChanged) {
+      const shrank = el.clientHeight < prevH || el.clientWidth < prevW;
       prevClientHeightRef.current = el.clientHeight;
+      prevClientWidthRef.current = el.clientWidth;
       if (pinnedToBottomRef.current && !smoothScrollingRef.current) {
         if (shrank) {
           pinScrollToBottom(el);
@@ -387,6 +521,7 @@ export function ChatArea({
       }
     } else {
       prevClientHeightRef.current = el.clientHeight;
+      prevClientWidthRef.current = el.clientWidth;
     }
 
     const currentTop = el.scrollTop;
@@ -395,22 +530,25 @@ export function ChatArea({
 
     if (smoothScrollingRef.current) return;
 
-    const nextPinned = resolveNextChatPinnedState({
-      wasPinned: pinnedToBottomRef.current,
-      prevScrollTop: prevTop,
-      scrollTop: currentTop,
-      scrollHeight: el.scrollHeight,
-      clientHeight: el.clientHeight,
-      isRunning: Boolean(session?.isRunning),
-    });
+    const nextPinned = session?.hasNewerMessages
+      ? false
+      : resolveNextChatPinnedState({
+          wasPinned: pinnedToBottomRef.current,
+          prevScrollTop: prevTop,
+          scrollTop: currentTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          isRunning: Boolean(session?.isRunning),
+        });
     if (nextPinned !== pinnedToBottomRef.current) {
       pinnedToBottomRef.current = nextPinned;
       setPinnedToBottom(nextPinned);
     }
 
-    // Auto-load older messages when scrolling near the top (never fires while pinned at bottom or animating)
+    // Auto-load older messages when actively scrolling upward near the top (never fires while pinned, animating, or landing on a jump)
     if (
       currentTop < 120 &&
+      currentTop < prevTop &&
       !nextPinned &&
       el.scrollHeight > el.clientHeight + 20 &&
       session?.hasMoreMessages &&
@@ -513,6 +651,7 @@ export function ChatArea({
     const el = containerRef.current;
     if (!el) return;
     prevClientHeightRef.current = el.clientHeight;
+    prevClientWidthRef.current = el.clientWidth;
     lastScrollTopRef.current = el.scrollTop;
     if (typeof ResizeObserver === 'undefined') return;
 
@@ -521,9 +660,12 @@ export function ChatArea({
       for (const entry of entries) {
         if (entry.target === el) {
           const nextH = el.clientHeight;
+          const nextW = el.clientWidth;
           const prevH = prevClientHeightRef.current;
+          const prevW = prevClientWidthRef.current;
           prevClientHeightRef.current = nextH;
-          if (nextH !== prevH && pinnedToBottomRef.current && !smoothScrollingRef.current) {
+          prevClientWidthRef.current = nextW;
+          if ((nextH !== prevH || nextW !== prevW) && pinnedToBottomRef.current && !smoothScrollingRef.current) {
             shouldPin = true;
           }
         } else if (
@@ -550,8 +692,13 @@ export function ChatArea({
   // Jump to bottom synchronously before paint when switching sessions or remounting the scroll container
   useLayoutEffect(() => {
     cancelSmoothScroll();
+    clearMessageFlash();
+    pendingJumpRef.current = null;
+    appliedPinBottomSeqRef.current = pinBottomSeq;
     prependAnchorRef.current = null;
     autoFillRoundsRef.current = 0;
+    wasDetachedWindowRef.current = Boolean(session?.hasNewerMessages);
+    prevFirstMessageIdRef.current = session?.messages?.[0]?.id ?? null;
     const msgs = session?.messages;
     let tailUserId: string | null = null;
     if (msgs) {
@@ -568,11 +715,12 @@ export function ChatArea({
     if (!el) return;
     pinScrollToBottom(el);
     prevClientHeightRef.current = el.clientHeight;
+    prevClientWidthRef.current = el.clientWidth;
     prevScrollHeightRef.current = el.scrollHeight;
     pinnedToBottomRef.current = true;
     setPinnedToBottom(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Only reset tailUserId when switching sessions / remounting
-  }, [session?.sessionId, hasSessionContainer, cancelSmoothScroll, pinScrollToBottom]);
+  }, [session?.sessionId, hasSessionContainer, cancelSmoothScroll, clearMessageFlash, pinScrollToBottom]);
 
   // Clear any unconsumed prepend anchor once a pagination request finishes (e.g. error or empty page)
   useEffect(() => {
@@ -589,6 +737,17 @@ export function ChatArea({
     if (!el) return;
     const msgs = session?.messages;
 
+    const isDetachedWindow = Boolean(session?.hasNewerMessages);
+    const wasDetachedWindow = wasDetachedWindowRef.current;
+    const prevFirstId = prevFirstMessageIdRef.current;
+    const currFirstId = msgs?.[0]?.id ?? null;
+    const replacedDetachedWithTail =
+      wasDetachedWindow &&
+      !isDetachedWindow &&
+      Boolean(prevFirstId && msgs && !msgs.some((m) => m.id === prevFirstId));
+    wasDetachedWindowRef.current = isDetachedWindow;
+    prevFirstMessageIdRef.current = currFirstId;
+
     let tailUserId: string | null = null;
     if (msgs) {
       for (let i = msgs.length - 1; i >= 0; i -= 1) {
@@ -598,9 +757,73 @@ export function ChatArea({
         }
       }
     }
-    const hasNewUserMessage = Boolean(tailUserId && tailUserId !== lastUserMessageIdRef.current);
+    const hasNewUserMessage = Boolean(
+      !isDetachedWindow && !wasDetachedWindow && tailUserId && tailUserId !== lastUserMessageIdRef.current
+    );
     if (hasNewUserMessage) {
       lastUserMessageIdRef.current = tailUserId;
+      pendingJumpRef.current = null;
+    } else if ((isDetachedWindow || wasDetachedWindow) && tailUserId) {
+      // Keep tailUserId aligned while browsing or exiting a detached historical window so paging down never auto-pins
+      lastUserMessageIdRef.current = tailUserId;
+    }
+
+    const hasNewJumpTarget = Boolean(jumpTarget && jumpTarget.seq !== appliedJumpSeqRef.current);
+    if (!jumpTarget) {
+      pendingJumpRef.current = null;
+    } else if (hasNewJumpTarget && jumpTarget) {
+      appliedJumpSeqRef.current = jumpTarget.seq;
+      pendingJumpRef.current = jumpTarget;
+      prependAnchorRef.current = null;
+      if (pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = false;
+        setPinnedToBottom(false);
+      }
+    }
+
+    const explicitReturnToLatest = pinBottomSeq !== appliedPinBottomSeqRef.current;
+    if (explicitReturnToLatest) {
+      appliedPinBottomSeqRef.current = pinBottomSeq;
+    }
+
+    if (explicitReturnToLatest && !hasNewJumpTarget) {
+      pendingJumpRef.current = null;
+      prependAnchorRef.current = null;
+      cancelSmoothScroll();
+      if (!isDetachedWindow) {
+        pinnedToBottomRef.current = true;
+        setPinnedToBottom(true);
+      }
+      pinScrollToBottom(el);
+      prevScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+
+    if (pendingJumpRef.current && !hasNewUserMessage) {
+      const targetEl = findMessageElement(pendingJumpRef.current.messageId);
+      if (targetEl) {
+        pendingJumpRef.current = null;
+        prependAnchorRef.current = null;
+        scrollToMessageElement(el, targetEl);
+        prevScrollHeightRef.current = el.scrollHeight;
+        return;
+      }
+      // Target message is still being fetched across pages: stay unpinned until it lands
+      if (pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = false;
+        setPinnedToBottom(false);
+      }
+      prevScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+
+    if (replacedDetachedWithTail) {
+      cancelSmoothScroll();
+      pinnedToBottomRef.current = true;
+      setPinnedToBottom(true);
+      pinScrollToBottom(el);
+      prevScrollHeightRef.current = el.scrollHeight;
+      return;
     }
 
     const anchor = prependAnchorRef.current;
@@ -644,25 +867,47 @@ export function ChatArea({
       return;
     }
 
+    if (isDetachedWindow) {
+      if (pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = false;
+        setPinnedToBottom(false);
+      }
+      prevScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+
     if (pinnedToBottomRef.current && !smoothScrollingRef.current) {
       pinScrollToBottom(el);
     }
     prevScrollHeightRef.current = el.scrollHeight;
   }, [
     session?.messages,
+    session?.hasNewerMessages,
     session?.isRunning,
     session?.lastError,
     session?.pendingPermissions?.length,
     session?.pendingElicitations?.length,
+    jumpTarget,
+    pinBottomSeq,
     cancelSmoothScroll,
+    findMessageElement,
     measureMessageOffsetInContent,
     pinScrollToBottom,
+    scrollToMessageElement,
   ]);
 
   // Real DOM viewport fill: if the initial adaptive slice still doesn't fill at least one screen
   // (e.g. tall desktop or 4K portrait monitor), automatically top up older messages cleanly (capped at 3 rounds).
   useEffect(() => {
-    if (!hasSessionContainer || !session?.hasMoreMessages || loadingOlderMessages) return;
+    if (
+      !hasSessionContainer ||
+      !session?.hasMoreMessages ||
+      session?.hasNewerMessages ||
+      loadingOlderMessages ||
+      pendingJumpRef.current
+    ) {
+      return;
+    }
     if (autoFillRoundsRef.current >= 3) return;
     const el = containerRef.current;
     if (!el || el.clientHeight <= 0) return;
@@ -689,6 +934,7 @@ export function ChatArea({
     session?.sessionId,
     session?.messages,
     session?.hasMoreMessages,
+    session?.hasNewerMessages,
     loadingOlderMessages,
     measureMessageOffsetInContent,
   ]);
@@ -802,7 +1048,9 @@ export function ChatArea({
                     <ArrowUp className="h-3.5 w-3.5" />
                     <span>
                       加载更早记录
-                      {typeof session.totalMessages === 'number' && session.totalMessages > session.messages.length
+                      {!session.hasNewerMessages &&
+                      typeof session.totalMessages === 'number' &&
+                      session.totalMessages > session.messages.length
                         ? `（还有 ${session.totalMessages - session.messages.length} 条）`
                         : ''}
                     </span>
@@ -814,6 +1062,7 @@ export function ChatArea({
 
           {session.messages.length > 0 &&
             !session.hasMoreMessages &&
+            !session.hasNewerMessages &&
             (session.totalMessages ?? session.messages.length) > 6 && (
               <div className="text-center text-[11px] text-slate-400 dark:text-slate-500">
                 已显示全部 {session.totalMessages ?? session.messages.length} 条记录
@@ -844,7 +1093,43 @@ export function ChatArea({
             ))
           )}
 
-          {session.isRunning && (() => {
+          {session.hasNewerMessages && (
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {onLoadNewerMessages && (
+                <button
+                  type="button"
+                  onClick={() => void onLoadNewerMessages()}
+                  disabled={loadingNewerMessages}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/90 px-3.5 py-1.5 text-xs font-medium text-slate-600 shadow-xs transition hover:border-indigo-400/60 hover:text-indigo-600 disabled:opacity-60 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
+                >
+                  {loadingNewerMessages ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                      <span>正在加载更新记录...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDown className="h-3.5 w-3.5" />
+                      <span>加载更新记录</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {onReturnToLatest && (
+                <button
+                  type="button"
+                  onClick={() => void onReturnToLatest()}
+                  disabled={loadingNewerMessages}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-1.5 text-xs font-medium text-indigo-600 shadow-xs transition hover:bg-indigo-500/20 disabled:opacity-60 dark:border-sky-400/35 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  <span>{session.isRunning ? '回到最新（回复中）' : '回到最新'}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {session.isRunning && !session.hasNewerMessages && (() => {
             const waitingForUser =
               (session.pendingPermissions?.length || 0) + (session.pendingElicitations?.length || 0) > 0;
             return (
@@ -891,17 +1176,30 @@ export function ChatArea({
         type="button"
         onPointerDown={handleScrollBtnPointerDown}
         onMouseDown={handleScrollBtnMouseDown}
-        onClick={scrollToBottom}
-        aria-hidden={pinnedToBottom}
-        tabIndex={pinnedToBottom ? -1 : 0}
-        className={`absolute right-4 bottom-4 flex items-center gap-1 rounded-full border border-slate-300 bg-white/95 px-3 py-1.5 text-xs font-medium text-slate-700 shadow-lg backdrop-blur transition-all duration-200 ease-out hover:bg-slate-50 active:scale-95 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 ${
-          pinnedToBottom
+        onClick={() => {
+          if (session.hasNewerMessages && onReturnToLatest) {
+            void onReturnToLatest();
+          } else {
+            scrollToBottom();
+          }
+        }}
+        aria-hidden={pinnedToBottom && !session.hasNewerMessages}
+        tabIndex={pinnedToBottom && !session.hasNewerMessages ? -1 : 0}
+        className={`absolute right-4 bottom-4 flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur transition-all duration-200 ease-out active:scale-95 ${
+          session.hasNewerMessages
+            ? 'border-indigo-500/40 bg-indigo-600 text-white hover:bg-indigo-500 dark:border-sky-400/40 dark:bg-indigo-600 dark:hover:bg-indigo-500'
+            : 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200'
+        } ${
+          pinnedToBottom && !session.hasNewerMessages
             ? 'pointer-events-none translate-y-3 scale-95 opacity-0'
             : 'pointer-events-auto translate-y-0 scale-100 opacity-100'
         }`}
       >
+        {session.hasNewerMessages && session.isRunning && (
+          <span className="h-2 w-2 animate-pulse rounded-full bg-sky-300" />
+        )}
         <ArrowDown className="h-3.5 w-3.5" />
-        回到底部
+        {session.hasNewerMessages ? '回到最新' : '回到底部'}
       </button>
     </div>
   );
@@ -934,7 +1232,7 @@ const MessageBubble = React.memo(function MessageBubble({
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
-      <div data-message-id={message.id} className="flex flex-col items-end">
+      <div data-message-id={message.id} className="flex flex-col items-end rounded-2xl">
         <div className="max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
@@ -1071,7 +1369,7 @@ const MessageBubble = React.memo(function MessageBubble({
       : '';
 
   return (
-    <div data-message-id={message.id} className="space-y-2.5">
+    <div data-message-id={message.id} className="space-y-2.5 rounded-2xl">
       {message.blocks.map((block) => {
         if (block.kind === 'thought') {
           return (

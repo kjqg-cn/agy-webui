@@ -4,13 +4,11 @@ import {
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
-  type ChatBlock,
   type ChatMessage,
   type GitStatusSummary,
   type PendingElicitation,
   type PendingPermission,
   type ServerWsMessage,
-  type SessionDeltaPatch,
   type SessionSnapshot,
   type SessionSummary,
   type SystemStatus,
@@ -44,6 +42,17 @@ import {
   type SessionActivityState,
   type UnreadFinishStatus,
 } from '../lib/sessionActivity';
+import {
+  applySessionDelta,
+  mergeAroundMessagesPage,
+  mergeIncomingSessionSnapshot,
+  mergeNewerMessagesPage,
+  mergeOlderMessagesPage,
+  mergeReturnToLatestSnapshot,
+  type ClientSessionSnapshot,
+} from '../lib/sessionWindow';
+
+const MAX_TAIL_CATCHUP_ROUNDS = 2;
 
 export interface BackgroundSessionNotice {
   id: string;
@@ -85,159 +94,6 @@ export type InfoModalTab =
   | 'updates'
   | 'help'
   | null;
-
-function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): SessionSnapshot {
-  switch (patch.kind) {
-    case 'message_append':
-      if (prev.messages.some((m) => m.id === patch.message.id)) {
-        return prev;
-      }
-      return {
-        ...prev,
-        messages: [...prev.messages, patch.message],
-        totalMessages:
-          typeof prev.totalMessages === 'number'
-            ? prev.totalMessages + 1
-            : prev.messages.length + 1,
-      };
-
-    case 'block_text_delta': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex((b) => b.id === patch.blockId);
-        if (idx >= 0) {
-          const existing = m.blocks[idx];
-          if (existing.kind === 'text') {
-            const nextBlocks = [...m.blocks];
-            // If a provisionally-finalized text block resumes streaming, clear its interim timing until it settles again
-            nextBlocks[idx] = { id: existing.id, kind: 'text', text: existing.text + patch.delta };
-            return { ...m, blocks: nextBlocks };
-          }
-          if (existing.kind === 'thought') {
-            const nextBlocks = [...m.blocks];
-            nextBlocks[idx] = { ...existing, text: existing.text + patch.delta };
-            return { ...m, blocks: nextBlocks };
-          }
-        }
-        const nextBlock: ChatBlock =
-          patch.blockKind === 'thought'
-            ? {
-                id: patch.blockId,
-                kind: 'thought',
-                text: patch.delta,
-                ...(patch.startedAt ? { startedAt: patch.startedAt } : {}),
-              }
-            : {
-                id: patch.blockId,
-                kind: 'text',
-                text: patch.delta,
-              };
-        return { ...m, blocks: [...m.blocks, nextBlock] };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'tool_upsert': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex(
-          (b) => b.kind === 'tool' && b.tool.toolCallId === patch.tool.toolCallId
-        );
-        const nextBlocks = [...m.blocks];
-        if (idx >= 0) {
-          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'tool', tool: patch.tool };
-        } else {
-          nextBlocks.push({ id: `blk_${patch.tool.toolCallId}`, kind: 'tool', tool: patch.tool });
-        }
-        return { ...m, blocks: nextBlocks };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'plan_update': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex((b) => b.kind === 'plan');
-        const nextBlocks = [...m.blocks];
-        if (idx >= 0) {
-          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'plan', entries: patch.entries };
-        } else {
-          nextBlocks.push({ id: `blk_plan_${m.id}`, kind: 'plan', entries: patch.entries });
-        }
-        return { ...m, blocks: nextBlocks };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'usage_update':
-      return { ...prev, usage: patch.usage };
-
-    case 'running_state':
-      return {
-        ...prev,
-        isRunning: patch.isRunning,
-        lastError: patch.lastError !== undefined ? patch.lastError : prev.lastError,
-        turnStartedAt:
-          patch.turnStartedAt !== undefined
-            ? patch.turnStartedAt
-            : patch.isRunning
-              ? (prev.turnStartedAt ?? null)
-              : null,
-      };
-
-    case 'message_meta_update': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        let nextBlocks = m.blocks;
-        if (patch.blockMeta) {
-          const bm = patch.blockMeta;
-          nextBlocks = m.blocks.map((b) => {
-            if (b.id !== bm.blockId) return b;
-            if (b.kind === 'text') {
-              return {
-                ...b,
-                ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
-                ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
-                ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
-                ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
-                ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
-              };
-            }
-            if (b.kind === 'thought') {
-              return {
-                ...b,
-                ...(bm.startedAt !== undefined ? { startedAt: bm.startedAt } : {}),
-                ...(bm.completedAt !== undefined ? { completedAt: bm.completedAt } : {}),
-                ...(bm.durationMs !== undefined ? { durationMs: bm.durationMs } : {}),
-              };
-            }
-            return b;
-          });
-        }
-        return {
-          ...m,
-          ...(patch.messageMeta?.timestamp !== undefined ? { timestamp: patch.messageMeta.timestamp } : {}),
-          ...(patch.messageMeta?.completedAt !== undefined ? { completedAt: patch.messageMeta.completedAt } : {}),
-          ...(patch.messageMeta?.durationMs !== undefined ? { durationMs: patch.messageMeta.durationMs } : {}),
-          ...(patch.messageMeta?.waitMs !== undefined ? { waitMs: patch.messageMeta.waitMs } : {}),
-          ...(patch.messageMeta?.timingSource !== undefined ? { timingSource: patch.messageMeta.timingSource } : {}),
-          ...(patch.messageMeta?.turnStatus !== undefined ? { turnStatus: patch.messageMeta.turnStatus } : {}),
-          blocks: nextBlocks,
-        };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'metadata_update':
-      return {
-        ...prev,
-        title: patch.title ?? prev.title,
-        configOptions: patch.configOptions ?? prev.configOptions,
-        modes: patch.modes ?? prev.modes,
-        availableCommands: patch.availableCommands ?? prev.availableCommands,
-      };
-  }
-}
 
 const LAST_USAGE_STORAGE_KEY = 'agy_webui_last_usage';
 const SESSION_CONFIG_PREFS_STORAGE_KEY = 'agy_webui_session_config_prefs';
@@ -342,33 +198,6 @@ function pickNewerUsage(a: UsageSummary | null, b: UsageSummary | null): UsageSu
   return a;
 }
 
-function mergeSessionSnapshot(prev: SessionSnapshot | null, incoming: SessionSnapshot): SessionSnapshot {
-  if (
-    !prev ||
-    prev.sessionId !== incoming.sessionId ||
-    !incoming.hasMoreMessages ||
-    prev.messages.length <= incoming.messages.length ||
-    incoming.messages.length === 0
-  ) {
-    return incoming;
-  }
-  const firstIncomingId = incoming.messages[0].id;
-  const overlapIdx = prev.messages.findIndex((m) => m.id === firstIncomingId);
-  if (overlapIdx <= 0) {
-    return incoming;
-  }
-  const incomingIds = new Set(incoming.messages.map((m) => m.id));
-  const preservedOlder = prev.messages.slice(0, overlapIdx).filter((m) => !incomingIds.has(m.id));
-  const mergedMessages = [...preservedOlder, ...incoming.messages];
-  const totalMessages = Math.max(incoming.totalMessages ?? mergedMessages.length, mergedMessages.length);
-  return {
-    ...incoming,
-    messages: mergedMessages,
-    totalMessages,
-    hasMoreMessages: mergedMessages.length < totalMessages,
-  };
-}
-
 export function useAgyWebUI() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -383,9 +212,11 @@ export function useAgyWebUI() {
   const [sessionActivity, setSessionActivity] = useState<SessionActivityState>(() =>
     createInitialSessionActivity()
   );
-  const [activeSession, setActiveSession] = useState<SessionSnapshot | null>(null);
+  const [activeSession, setActiveSession] = useState<ClientSessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [loadingNewerMessages, setLoadingNewerMessages] = useState(false);
+  const [pinBottomSeq, setPinBottomSeq] = useState(0);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [draftConfigOptions, setDraftConfigOptions] = useState<AcpConfigOption[]>([]);
   const [draftModes, setDraftModes] = useState<AcpModesState | null>(null);
@@ -407,6 +238,7 @@ export function useAgyWebUI() {
   const backgroundNoticeTimerRef = useRef<number | null>(null);
   const lastMarkReadSentRef = useRef<{ sessionId: string; atMs: number } | null>(null);
   const openSessionRef = useRef<((sessionId: string, cwd?: string) => Promise<void>) | null>(null);
+  const activeSessionRef = useRef<ClientSessionSnapshot | null>(activeSession);
   const activeSessionIdRef = useRef<string | null>(null);
   const activeSessionMetaRef = useRef<{ title: string; cwd: string }>({ title: '', cwd: '' });
   const activeSessionConfigRef = useRef<AcpConfigOption[]>([]);
@@ -421,6 +253,8 @@ export function useAgyWebUI() {
   const gitStatusReqIdRef = useRef(0);
   const loadingOlderRef = useRef(false);
   const olderMessagesReqIdRef = useRef(0);
+  const loadingNewerRef = useRef(false);
+  const newerMessagesReqIdRef = useRef(0);
   const clockOffsetMsRef = useRef(0);
   const hasClockCalibrationRef = useRef(false);
   const soundVolumeRef = useRef<NotificationVolume>(soundVolume);
@@ -444,6 +278,9 @@ export function useAgyWebUI() {
     olderMessagesReqIdRef.current += 1;
     loadingOlderRef.current = false;
     setLoadingOlderMessages(false);
+    newerMessagesReqIdRef.current += 1;
+    loadingNewerRef.current = false;
+    setLoadingNewerMessages(false);
   }, []);
 
   const updateClockOffset = useCallback((serverNow?: string) => {
@@ -527,22 +364,37 @@ export function useAgyWebUI() {
     }
   }, []);
 
+  const updateActiveSession = useCallback(
+    (updater: (prev: ClientSessionSnapshot | null) => ClientSessionSnapshot | null): ClientSessionSnapshot | null => {
+      const next = updater(activeSessionRef.current);
+      if (next === activeSessionRef.current) return next;
+      activeSessionRef.current = next;
+      setActiveSession(next);
+      return next;
+    },
+    []
+  );
+
   const setActiveSessionSync = useCallback(
     (snap: SessionSnapshot | null) => {
       invalidateOlderMessagesLoad();
       if (snap?.serverNow) {
         updateClockOffset(snap.serverNow);
       }
-      activeSessionIdRef.current = snap?.sessionId || null;
-      activeSessionMetaRef.current = snap ? { title: snap.title, cwd: snap.cwd } : { title: '', cwd: '' };
-      activeSessionConfigRef.current = snap?.configOptions || [];
-      if (snap?.sessionId) {
-        updateSessionActivity((prev) => clearSessionUnread(prev, snap.sessionId));
-        removeStoredSessionUnread(snap.sessionId);
-        notifySessionRead(snap.sessionId);
-        setBackgroundNotice((curr) => (curr?.sessionId === snap.sessionId ? null : curr));
+      const nextSnap: ClientSessionSnapshot | null = snap
+        ? { ...snap, detachedTailEntries: undefined, tailObservationSeq: 0 }
+        : null;
+      activeSessionRef.current = nextSnap;
+      activeSessionIdRef.current = nextSnap?.sessionId || null;
+      activeSessionMetaRef.current = nextSnap ? { title: nextSnap.title, cwd: nextSnap.cwd } : { title: '', cwd: '' };
+      activeSessionConfigRef.current = nextSnap?.configOptions || [];
+      if (nextSnap?.sessionId) {
+        updateSessionActivity((prev) => clearSessionUnread(prev, nextSnap.sessionId));
+        removeStoredSessionUnread(nextSnap.sessionId);
+        notifySessionRead(nextSnap.sessionId);
+        setBackgroundNotice((curr) => (curr?.sessionId === nextSnap.sessionId ? null : curr));
       }
-      setActiveSession(snap);
+      setActiveSession(nextSnap);
     },
     [invalidateOlderMessagesLoad, notifySessionRead, updateClockOffset, updateSessionActivity]
   );
@@ -684,7 +536,7 @@ export function useAgyWebUI() {
         if (currentId) {
           const matched = res.sessions.find((s) => s.sessionId === currentId);
           if (matched?.title) {
-            setActiveSession((prev) =>
+            updateActiveSession((prev) =>
               prev && prev.sessionId === currentId && prev.title !== matched.title
                 ? { ...prev, title: matched.title }
                 : prev
@@ -702,7 +554,7 @@ export function useAgyWebUI() {
         }
       }
     },
-    [updateSessionActivity]
+    [updateActiveSession, updateSessionActivity]
   );
 
   const refreshStatus = useCallback(async () => {
@@ -872,7 +724,7 @@ export function useAgyWebUI() {
               pendingElicitationCount: elicitBySession.get(s.sessionId) || 0,
             }))
           );
-          setActiveSession((prev) => {
+          updateActiveSession((prev) => {
             if (!prev) return prev;
             return {
               ...prev,
@@ -897,8 +749,8 @@ export function useAgyWebUI() {
           }
           if (msg.snapshot.sessionId === activeSessionIdRef.current) {
             invalidateOlderMessagesLoad();
-            setActiveSession((prev) => {
-              const merged = mergeSessionSnapshot(prev, msg.snapshot);
+            updateActiveSession((prev) => {
+              const merged = mergeIncomingSessionSnapshot(prev, msg.snapshot);
               activeSessionIdRef.current = merged.sessionId;
               activeSessionMetaRef.current = { title: merged.title, cwd: merged.cwd };
               activeSessionConfigRef.current = merged.configOptions || [];
@@ -961,9 +813,9 @@ export function useAgyWebUI() {
                 updateClockOffset(msg.patch.serverNow);
               }
             }
-            setActiveSession((prev) => {
+            updateActiveSession((prev) => {
               if (!prev || prev.sessionId !== msg.sessionId) return prev;
-              return applyDeltaToSnapshot(prev, msg.patch);
+              return applySessionDelta(prev, msg.patch);
             });
             if (turnJustFinished) {
               const turnError =
@@ -1096,7 +948,7 @@ export function useAgyWebUI() {
                 : s
             )
           );
-          setActiveSession((prev) => {
+          updateActiveSession((prev) => {
             if (!prev || prev.sessionId !== msg.permission.sessionId) return prev;
             if (prev.pendingPermissions.some((p) => p.requestId === msg.permission.requestId)) return prev;
             return { ...prev, pendingPermissions: [...prev.pendingPermissions, msg.permission] };
@@ -1118,7 +970,7 @@ export function useAgyWebUI() {
                 : s
             )
           );
-          setActiveSession((prev) => {
+          updateActiveSession((prev) => {
             if (!prev || prev.sessionId !== msg.sessionId) return prev;
             return {
               ...prev,
@@ -1138,7 +990,7 @@ export function useAgyWebUI() {
                 : s
             )
           );
-          setActiveSession((prev) => {
+          updateActiveSession((prev) => {
             if (!prev || prev.sessionId !== msg.elicitation.sessionId) return prev;
             if ((prev.pendingElicitations || []).some((e) => e.requestId === msg.elicitation.requestId)) {
               return prev;
@@ -1165,7 +1017,7 @@ export function useAgyWebUI() {
                 : s
             )
           );
-          setActiveSession((prev) => {
+          updateActiveSession((prev) => {
             if (!prev || prev.sessionId !== msg.sessionId) return prev;
             return {
               ...prev,
@@ -1280,6 +1132,7 @@ export function useAgyWebUI() {
     showBackgroundNotice,
     showError,
     syncPendingFromSnapshot,
+    updateActiveSession,
     updateClockOffset,
     updateSessionActivity,
   ]);
@@ -1537,20 +1390,12 @@ export function useAgyWebUI() {
         prevRunningRef.current = fresh.isRunning;
         return true;
       }
-      setActiveSession((prev) => {
+      updateActiveSession((prev) => {
         if (olderMessagesReqIdRef.current !== reqId) return prev;
         if (!prev || prev.sessionId !== targetSessionId) return prev;
         if (prev.messages[0]?.id !== oldestId) return prev;
         if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
-        const existingIds = new Set(prev.messages.map((m) => m.id));
-        const uniqueOlder = page.messages.filter((m) => !existingIds.has(m.id));
-        const nextMessages = [...uniqueOlder, ...prev.messages];
-        return {
-          ...prev,
-          messages: nextMessages,
-          totalMessages: Math.max(page.totalMessages, nextMessages.length),
-          hasMoreMessages: page.hasMoreMessages && uniqueOlder.length > 0,
-        };
+        return mergeOlderMessagesPage(prev, page);
       });
       return true;
     } catch (err) {
@@ -1566,7 +1411,300 @@ export function useAgyWebUI() {
         setLoadingOlderMessages(false);
       }
     }
-  }, [activeSession, setActiveSessionSync, showError, syncPendingFromSnapshot]);
+  }, [activeSession, setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
+
+  useEffect(() => {
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
+
+  const loadNewerMessages = useCallback(async (): Promise<boolean> => {
+    if (loadingNewerRef.current) return false;
+    const current = activeSessionRef.current;
+    if (!current || !current.hasNewerMessages || current.messages.length === 0) return false;
+
+    const reqId = ++newerMessagesReqIdRef.current;
+    const targetSessionId = current.sessionId;
+    let newestId = current.messages[current.messages.length - 1].id;
+    const baseBootId = current.bootId;
+    loadingNewerRef.current = true;
+    setLoadingNewerMessages(true);
+    try {
+      for (let catchupRound = 0; catchupRound <= MAX_TAIL_CATCHUP_ROUNDS; catchupRound += 1) {
+        const reqBaseTailSeq = activeSessionRef.current?.tailObservationSeq ?? 0;
+        const page = await api.getNewerMessages(targetSessionId, newestId, 10, current.cwd);
+        if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+          return false;
+        }
+        const bootChanged = Boolean(page.bootId && baseBootId && page.bootId !== baseBootId);
+        if (page.cursorExpired || bootChanged) {
+          const fresh = await api.loadSession(
+            targetSessionId,
+            current.cwd,
+            false,
+            readSessionConfigPrefs(targetSessionId),
+            getAdaptiveMessageLimit()
+          );
+          if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+            return false;
+          }
+          if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
+            return false;
+          }
+          setActiveSessionSync(fresh);
+          syncPendingFromSnapshot(fresh);
+          prevRunningRef.current = fresh.isRunning;
+          return true;
+        }
+        let mergedSnapshot: ClientSessionSnapshot | null = null;
+        let didMerge = false;
+        updateActiveSession((prev) => {
+          if (newerMessagesReqIdRef.current !== reqId) return prev;
+          if (!prev || prev.sessionId !== targetSessionId) return prev;
+          if (prev.messages[prev.messages.length - 1]?.id !== newestId) return prev;
+          if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
+          didMerge = true;
+          mergedSnapshot = mergeNewerMessagesPage(prev, page, reqBaseTailSeq);
+          return mergedSnapshot;
+        });
+        if (!didMerge || !mergedSnapshot) {
+          return true;
+        }
+        const applied: ClientSessionSnapshot = mergedSnapshot;
+        // If server reached its end-of-session but WS delivered newer message(s) while this page was
+        // in flight (R38-01), immediately run a bounded catch-up fetch before leaving detached mode.
+        if (!page.hasNewerMessages && applied.hasNewerMessages && catchupRound < MAX_TAIL_CATCHUP_ROUNDS) {
+          const nextNewestId = applied.messages[applied.messages.length - 1]?.id;
+          if (nextNewestId) {
+            newestId = nextNewestId;
+            continue;
+          }
+        }
+        return true;
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+      } else if (newerMessagesReqIdRef.current === reqId && activeSessionIdRef.current === targetSessionId) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      if (newerMessagesReqIdRef.current === reqId) {
+        loadingNewerRef.current = false;
+        setLoadingNewerMessages(false);
+      }
+    }
+  }, [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
+
+  const returnToLatest = useCallback(async (): Promise<boolean> => {
+    const current = activeSessionRef.current;
+    if (!current) return false;
+    const targetSessionId = current.sessionId;
+    const targetCwd = current.cwd;
+    const reqId = ++newerMessagesReqIdRef.current;
+    olderMessagesReqIdRef.current += 1;
+    loadingOlderRef.current = false;
+    setLoadingOlderMessages(false);
+    loadingNewerRef.current = true;
+    setLoadingNewerMessages(true);
+    const reqBaseTailSeq = current.tailObservationSeq ?? 0;
+    try {
+      const fresh = await api.loadSession(
+        targetSessionId,
+        targetCwd,
+        false,
+        readSessionConfigPrefs(targetSessionId),
+        getAdaptiveMessageLimit()
+      );
+      if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+        return false;
+      }
+      if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
+        return false;
+      }
+      if (fresh.serverNow) {
+        updateClockOffset(fresh.serverNow);
+      }
+      updateActiveSession((prev) => {
+        const merged = mergeReturnToLatestSnapshot(prev, fresh, reqBaseTailSeq);
+        activeSessionIdRef.current = merged.sessionId;
+        activeSessionMetaRef.current = { title: merged.title, cwd: merged.cwd };
+        activeSessionConfigRef.current = merged.configOptions || [];
+        return merged;
+      });
+      syncPendingFromSnapshot(fresh);
+      prevRunningRef.current = fresh.isRunning;
+      updateSessionActivity((prev) => clearSessionUnread(prev, fresh.sessionId));
+      removeStoredSessionUnread(fresh.sessionId);
+      notifySessionRead(fresh.sessionId);
+      setBackgroundNotice((curr) => (curr?.sessionId === fresh.sessionId ? null : curr));
+
+      // Catch up if a WS message_append arrived while loadSession was in flight (R38-01, R39-01)
+      for (let catchupRound = 0; catchupRound < MAX_TAIL_CATCHUP_ROUNDS; catchupRound += 1) {
+        const snap = activeSessionRef.current;
+        if (!snap || snap.sessionId !== targetSessionId || !snap.hasNewerMessages) break;
+        const tailId = snap.messages[snap.messages.length - 1]?.id;
+        if (!tailId) break;
+        const catchupBaseTailSeq = snap.tailObservationSeq ?? 0;
+        try {
+          const page = await api.getNewerMessages(targetSessionId, tailId, 10, targetCwd);
+          if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+            return false;
+          }
+          if (page.cursorExpired || (page.bootId && snap.bootId && page.bootId !== snap.bootId)) {
+            break;
+          }
+          updateActiveSession((prev) => {
+            if (newerMessagesReqIdRef.current !== reqId) return prev;
+            if (!prev || prev.sessionId !== targetSessionId) return prev;
+            if (prev.messages[prev.messages.length - 1]?.id !== tailId) return prev;
+            if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
+            return mergeNewerMessagesPage(prev, page, catchupBaseTailSeq);
+          });
+        } catch {
+          break;
+        }
+      }
+
+      // Explicitly signal ChatArea to pin to bottom even when old detached window overlapped the tail (R38-03)
+      setPinBottomSeq((n) => n + 1);
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+      } else if (newerMessagesReqIdRef.current === reqId && activeSessionIdRef.current === targetSessionId) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      if (newerMessagesReqIdRef.current === reqId) {
+        loadingNewerRef.current = false;
+        setLoadingNewerMessages(false);
+      }
+    }
+  }, [
+    notifySessionRead,
+    showError,
+    syncPendingFromSnapshot,
+    updateActiveSession,
+    updateClockOffset,
+    updateSessionActivity,
+  ]);
+
+  const loadMessagesUntil = useCallback(
+    async (targetMessageId: string): Promise<{ ok: boolean; aborted?: boolean; error?: string }> => {
+      if (!targetMessageId) return { ok: false, error: '无效的目标消息' };
+      const current = activeSessionRef.current;
+      if (!current) return { ok: false, error: '当前没有打开的会话' };
+      if (current.messages.some((m) => m.id === targetMessageId)) {
+        return { ok: true };
+      }
+      if ((!current.hasMoreMessages && !current.hasNewerMessages) || current.messages.length === 0) {
+        return { ok: false, error: '当前会话中未找到目标消息' };
+      }
+
+      // Supersede any passive top/bottom page load so jump loading stays single-flight and bounded O(1)
+      const reqId = ++olderMessagesReqIdRef.current;
+      newerMessagesReqIdRef.current += 1;
+      loadingNewerRef.current = false;
+      setLoadingNewerMessages(false);
+      const targetSessionId = current.sessionId;
+      const targetCwd = current.cwd;
+      const initialOldestId = current.messages[0].id;
+      const initialNewestId = current.messages[current.messages.length - 1].id;
+      const wasDetached = Boolean(current.hasNewerMessages);
+      const baseBootId = current.bootId;
+      const reqBaseTailSeq = current.tailObservationSeq ?? 0;
+      loadingOlderRef.current = true;
+      setLoadingOlderMessages(true);
+
+      try {
+        const page = await api.getMessagesUntil(targetSessionId, initialOldestId, targetMessageId, {
+          after: wasDetached ? initialNewestId : undefined,
+          cwd: targetCwd,
+        });
+        if (olderMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+          return { ok: false, aborted: true };
+        }
+        const bootChanged = Boolean(page.bootId && baseBootId && page.bootId !== baseBootId);
+        if (page.cursorExpired || bootChanged) {
+          const fresh = await api.loadSession(
+            targetSessionId,
+            targetCwd,
+            false,
+            readSessionConfigPrefs(targetSessionId),
+            getAdaptiveMessageLimit()
+          );
+          if (olderMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+            return { ok: false, aborted: true };
+          }
+          if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
+            return { ok: false, error: '会话快照已过期，请刷新后重试' };
+          }
+          setActiveSessionSync(fresh);
+          syncPendingFromSnapshot(fresh);
+          prevRunningRef.current = fresh.isRunning;
+          if (fresh.messages.some((m) => m.id === targetMessageId)) {
+            return { ok: true };
+          }
+          return { ok: false, error: '会话记录已重新同步，请刷新目录或搜索结果后重试' };
+        }
+
+        if (page.windowMode === 'around') {
+          updateActiveSession((prev) => {
+            if (olderMessagesReqIdRef.current !== reqId) return prev;
+            if (!prev || prev.sessionId !== targetSessionId) return prev;
+            if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
+            return mergeAroundMessagesPage(prev, page, reqBaseTailSeq);
+          });
+        } else if (page.messages.length > 0 && page.direction === 'after') {
+          updateActiveSession((prev) => {
+            if (olderMessagesReqIdRef.current !== reqId) return prev;
+            if (!prev || prev.sessionId !== targetSessionId) return prev;
+            if (prev.messages[prev.messages.length - 1]?.id !== initialNewestId) return prev;
+            if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
+            return mergeNewerMessagesPage(prev, page, reqBaseTailSeq);
+          });
+        } else if (page.messages.length > 0) {
+          updateActiveSession((prev) => {
+            if (olderMessagesReqIdRef.current !== reqId) return prev;
+            if (!prev || prev.sessionId !== targetSessionId) return prev;
+            if (prev.messages[0]?.id !== initialOldestId) return prev;
+            if (page.bootId && prev.bootId && page.bootId !== prev.bootId) return prev;
+            return mergeOlderMessagesPage(prev, page);
+          });
+        }
+
+        const latest = activeSessionRef.current;
+        const found =
+          Boolean(page.reachedTarget) ||
+          page.messages.some((m) => m.id === targetMessageId) ||
+          Boolean(latest?.sessionId === targetSessionId && latest.messages.some((m) => m.id === targetMessageId));
+        if (!found) {
+          return { ok: false, error: '未能定位到目标消息，请刷新目录或搜索结果后重试' };
+        }
+        return { ok: true };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return { ok: false, error: '登录会话已过期，请重新登录' };
+        }
+        if (olderMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
+          return { ok: false, aborted: true };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        showError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        if (olderMessagesReqIdRef.current === reqId) {
+          loadingOlderRef.current = false;
+          setLoadingOlderMessages(false);
+        }
+      }
+    },
+    [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]
+  );
 
   const sendPrompt = useCallback(
     async (text: string, files: File[] = [], clientMessageId?: string): Promise<boolean> => {
@@ -1779,17 +1917,18 @@ export function useAgyWebUI() {
       if (ackBootMismatch) {
         void refreshStatus();
       } else if (activeSessionIdRef.current === sid) {
+        const wasDetachedWindow = Boolean(activeSessionRef.current?.hasNewerMessages);
         if (shouldApplyRunningFromAck) {
           prevRunningRef.current = true;
         }
-        setActiveSession((prev) => {
+        updateActiveSession((prev) => {
           if (!prev || prev.sessionId !== sid) return prev;
-          const withMsg = applyDeltaToSnapshot(prev, {
+          const withMsg = applySessionDelta(prev, {
             kind: 'message_append',
             message: acceptedMessage,
           });
           if (!shouldApplyRunningFromAck) return withMsg;
-          return applyDeltaToSnapshot(withMsg, {
+          return applySessionDelta(withMsg, {
             kind: 'running_state',
             isRunning: true,
             lastError: null,
@@ -1797,6 +1936,9 @@ export function useAgyWebUI() {
             turnStartedAt: withMsg.turnStartedAt || acceptedMessage.timestamp || new Date().toISOString(),
           });
         });
+        if (wasDetachedWindow) {
+          void returnToLatest();
+        }
         // Guarantee WS subscription exists (critical when server auto-loaded an evicted/restarted session)
         wsRef.current?.send({
           type: 'subscribe',
@@ -1846,8 +1988,10 @@ export function useAgyWebUI() {
       refreshSessions,
       refreshStatus,
       recordSessionRunEpoch,
+      returnToLatest,
       setActiveSessionSync,
       showError,
+      updateActiveSession,
       updateSessionActivity,
     ]
   );
@@ -1892,7 +2036,7 @@ export function useAgyWebUI() {
         } else if (configId === 'thought_level') {
           writeSessionConfigPrefs(sid, { thoughtLevel: value });
         }
-        setActiveSession((prev) =>
+        updateActiveSession((prev) =>
           prev
             ? {
                 ...prev,
@@ -1915,7 +2059,7 @@ export function useAgyWebUI() {
         prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt))
       );
     },
-    [showError]
+    [showError, updateActiveSession]
   );
 
   const setMode = useCallback(
@@ -1927,21 +2071,21 @@ export function useAgyWebUI() {
           showError('WebSocket 尚未连接，执行模式未生效，请稍后重试');
           return;
         }
-        setActiveSession((prev) =>
+        updateActiveSession((prev) =>
           prev && prev.modes ? { ...prev, modes: { ...prev.modes, currentModeId: modeId } } : prev
         );
         return;
       }
       setDraftModes((prev) => (prev ? { ...prev, currentModeId: modeId } : prev));
     },
-    [showError]
+    [showError, updateActiveSession]
   );
 
   const respondPermission = useCallback(
     (sessionId: string, requestId: string, outcome: 'selected' | 'cancelled', optionId?: string) => {
       const clearLocalPermission = () => {
         setGlobalPermissions((prev) => prev.filter((p) => p.requestId !== requestId));
-        setActiveSession((prev) =>
+        updateActiveSession((prev) =>
           prev && prev.sessionId === sessionId
             ? { ...prev, pendingPermissions: prev.pendingPermissions.filter((p) => p.requestId !== requestId) }
             : prev
@@ -1971,7 +2115,7 @@ export function useAgyWebUI() {
           }
         });
     },
-    [showError]
+    [showError, updateActiveSession]
   );
 
   const respondElicitation = useCallback(
@@ -1983,7 +2127,7 @@ export function useAgyWebUI() {
     ) => {
       const clearLocalElicitation = () => {
         setGlobalElicitations((prev) => prev.filter((e) => e.requestId !== requestId));
-        setActiveSession((prev) =>
+        updateActiveSession((prev) =>
           prev && prev.sessionId === sessionId
             ? {
                 ...prev,
@@ -2016,7 +2160,7 @@ export function useAgyWebUI() {
           }
         });
     },
-    [showError]
+    [showError, updateActiveSession]
   );
 
   return {
@@ -2042,7 +2186,12 @@ export function useAgyWebUI() {
     activeSession,
     sessionLoading,
     loadingOlderMessages,
+    loadingNewerMessages,
+    pinBottomSeq,
     loadOlderMessages,
+    loadNewerMessages,
+    returnToLatest,
+    loadMessagesUntil,
     clockOffsetMs,
     draftConfigOptions,
     draftModes,

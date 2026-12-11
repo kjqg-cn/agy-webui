@@ -22,7 +22,13 @@ import {
   type SessionDeltaPatch,
   type SessionFinishNotice,
   type SessionMessagesPage,
+  type SessionOutlineItem,
+  type SessionOutlineResponse,
   type SessionReadNotice,
+  type SessionSearchBlockKind,
+  type SessionSearchMatch,
+  type SessionSearchResponse,
+  type SessionSearchScope,
   type SessionSnapshot,
   type SessionSummary,
   type SessionUserPromptEntry,
@@ -58,6 +64,16 @@ import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 export { WEBUI_BRIDGED_COMMANDS };
 
 const MAX_TOOL_OUTPUT_CHARS = 128 * 1024;
+export const CONTIGUOUS_JUMP_MAX_GAP = 20;
+export const AROUND_WINDOW_BEFORE = 4;
+export const AROUND_WINDOW_AFTER = 7;
+export const AROUND_WINDOW_SIZE = AROUND_WINDOW_BEFORE + 1 + AROUND_WINDOW_AFTER;
+export const MAX_SESSION_SEARCH_QUERY_CHARS = 120;
+export const DEFAULT_SESSION_SEARCH_LIMIT = 50;
+export const MAX_SESSION_SEARCH_LIMIT = 100;
+const UNTIL_CONTEXT_BEFORE = 2;
+const MAX_OUTLINE_SUMMARY_CHARS = 140;
+const MAX_SEARCH_SNIPPET_CHARS = 140;
 
 function clampString(val: string, limit = MAX_TOOL_OUTPUT_CHARS): string {
   if (val.length <= limit) return val;
@@ -1560,6 +1576,225 @@ export class SessionManager {
       totalMessages: state.messages.length,
       hasMoreMessages: start > 0,
       ...versionMeta,
+    };
+  }
+
+  async getMessagesAfter(
+    sessionId: string,
+    afterMessageId: string,
+    limit = DEFAULT_SESSION_PAGE_LIMIT,
+    rawCwd?: string
+  ): Promise<SessionMessagesPage> {
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, rawCwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    this.assertSessionTrusted(state);
+    state.lastActiveAt = Date.now();
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || DEFAULT_SESSION_PAGE_LIMIT)));
+    const idx = afterMessageId ? state.messages.findIndex((m) => m.id === afterMessageId) : -1;
+    const versionMeta = {
+      stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
+    };
+    if (idx === -1) {
+      return {
+        messages: [],
+        totalMessages: state.messages.length,
+        hasMoreMessages: state.messages.length > 0,
+        hasNewerMessages: false,
+        direction: 'after',
+        cursorExpired: true,
+        ...versionMeta,
+      };
+    }
+    if (idx >= state.messages.length - 1) {
+      return {
+        messages: [],
+        totalMessages: state.messages.length,
+        hasMoreMessages: idx > 0,
+        hasNewerMessages: false,
+        direction: 'after',
+        ...versionMeta,
+      };
+    }
+    const end = Math.min(state.messages.length, idx + 1 + safeLimit);
+    return {
+      messages: state.messages.slice(idx + 1, end).map((m) => cloneMessage(m, true)),
+      totalMessages: state.messages.length,
+      hasMoreMessages: idx > 0,
+      hasNewerMessages: end < state.messages.length,
+      direction: 'after',
+      ...versionMeta,
+    };
+  }
+
+  async getMessagesUntil(
+    sessionId: string,
+    beforeMessageId: string,
+    untilMessageId: string,
+    opts?: { afterMessageId?: string; contiguousMaxGap?: number; rawCwd?: string }
+  ): Promise<SessionMessagesPage> {
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, opts?.rawCwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    this.assertSessionTrusted(state);
+    state.lastActiveAt = Date.now();
+    const total = state.messages.length;
+    const versionMeta = {
+      stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
+    };
+    const targetIdx = untilMessageId ? state.messages.findIndex((m) => m.id === untilMessageId) : -1;
+    const beforeIdx = beforeMessageId ? state.messages.findIndex((m) => m.id === beforeMessageId) : -1;
+    const afterMessageId = opts?.afterMessageId?.trim() || '';
+    const afterIdx = afterMessageId ? state.messages.findIndex((m) => m.id === afterMessageId) : total - 1;
+
+    if (
+      targetIdx === -1 ||
+      (beforeMessageId && beforeIdx === -1) ||
+      (afterMessageId && afterIdx === -1) ||
+      (beforeMessageId && afterMessageId && beforeIdx > afterIdx)
+    ) {
+      return {
+        messages: [],
+        totalMessages: total,
+        hasMoreMessages: total > 0,
+        hasNewerMessages: false,
+        reachedTarget: false,
+        cursorExpired: true,
+        ...versionMeta,
+      };
+    }
+
+    const safeContiguousGap = Math.max(
+      0,
+      Math.min(50, Math.floor(opts?.contiguousMaxGap ?? CONTIGUOUS_JUMP_MAX_GAP))
+    );
+
+    if (beforeMessageId) {
+      // Target is already inside the caller's loaded window
+      if (targetIdx >= beforeIdx && targetIdx <= afterIdx) {
+        return {
+          messages: [],
+          totalMessages: total,
+          hasMoreMessages: beforeIdx > 0,
+          hasNewerMessages: afterIdx < total - 1,
+          windowMode: 'contiguous',
+          direction: 'before',
+          reachedTarget: true,
+          ...versionMeta,
+        };
+      }
+      // Close jump upward (<= 20 messages gap): contiguous prepend with 2 leading context messages
+      if (targetIdx < beforeIdx && beforeIdx - targetIdx <= safeContiguousGap) {
+        const start = Math.max(0, targetIdx - UNTIL_CONTEXT_BEFORE);
+        return {
+          messages: state.messages.slice(start, beforeIdx).map((m) => cloneMessage(m, true)),
+          totalMessages: total,
+          hasMoreMessages: start > 0,
+          hasNewerMessages: afterIdx < total - 1,
+          windowMode: 'contiguous',
+          direction: 'before',
+          reachedTarget: true,
+          ...versionMeta,
+        };
+      }
+      // Close jump downward from a detached historical window (<= 20 messages gap): contiguous append
+      if (targetIdx > afterIdx && targetIdx - afterIdx <= safeContiguousGap) {
+        const end = Math.min(total, targetIdx + 1 + UNTIL_CONTEXT_BEFORE);
+        return {
+          messages: state.messages.slice(afterIdx + 1, end).map((m) => cloneMessage(m, true)),
+          totalMessages: total,
+          hasMoreMessages: beforeIdx > 0,
+          hasNewerMessages: end < total,
+          windowMode: 'contiguous',
+          direction: 'after',
+          reachedTarget: true,
+          ...versionMeta,
+        };
+      }
+    }
+
+    // Far jump (> 20 messages gap) or direct around-target load: return a bounded O(1) window centered on target
+    let start = Math.max(0, targetIdx - AROUND_WINDOW_BEFORE);
+    const end = Math.min(total, Math.max(targetIdx + 1 + AROUND_WINDOW_AFTER, start + AROUND_WINDOW_SIZE));
+    if (end === total) {
+      start = Math.max(0, end - AROUND_WINDOW_SIZE);
+    }
+    return {
+      messages: state.messages.slice(start, end).map((m) => cloneMessage(m, true)),
+      totalMessages: total,
+      hasMoreMessages: start > 0,
+      hasNewerMessages: end < total,
+      windowMode: 'around',
+      reachedTarget: true,
+      ...versionMeta,
+    };
+  }
+
+  async getSessionOutline(sessionId: string, rawCwd?: string): Promise<SessionOutlineResponse> {
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, rawCwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    this.assertSessionTrusted(state);
+    state.lastActiveAt = Date.now();
+    const items = buildSessionOutline(state.messages);
+    return {
+      sessionId: state.sessionId,
+      totalMessages: state.messages.length,
+      totalTurns: items.length,
+      items,
+      stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
+    };
+  }
+
+  async searchSessionMessages(
+    sessionId: string,
+    rawQuery: string,
+    opts?: { scope?: SessionSearchScope; limit?: number; cwd?: string }
+  ): Promise<SessionSearchResponse> {
+    const query = rawQuery.trim();
+    if (!query || query.length > MAX_SESSION_SEARCH_QUERY_CHARS) {
+      throw new Error(`Search query must be 1-${MAX_SESSION_SEARCH_QUERY_CHARS} characters`);
+    }
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, opts?.cwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    this.assertSessionTrusted(state);
+    state.lastActiveAt = Date.now();
+    const scope: SessionSearchScope = opts?.scope === 'user' || opts?.scope === 'assistant' ? opts.scope : 'all';
+    const safeLimit = Math.max(
+      1,
+      Math.min(MAX_SESSION_SEARCH_LIMIT, Math.floor(opts?.limit || DEFAULT_SESSION_SEARCH_LIMIT))
+    );
+    const { matches, totalMatches, truncated } = searchMessagesInMemory(state.messages, query, scope, safeLimit);
+    return {
+      sessionId: state.sessionId,
+      query,
+      scope,
+      totalMessages: state.messages.length,
+      totalMatches,
+      truncated,
+      matches,
+      stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
     };
   }
 
@@ -3941,6 +4176,198 @@ function extractRecentUserPrompts(messages: readonly ChatMessage[]): SessionUser
   return deduped.length > MAX_RECENT_USER_PROMPTS
     ? deduped.slice(-MAX_RECENT_USER_PROMPTS)
     : deduped;
+}
+
+function summarizeUserMessageForOutline(msg: ChatMessage): { summary: string; attachmentCount: number } {
+  const textParts: string[] = [];
+  let imageCount = 0;
+  const fileNames: string[] = [];
+  for (const block of msg.blocks) {
+    if (block.kind === 'text' && block.text) {
+      textParts.push(block.text);
+    } else if (block.kind === 'image') {
+      imageCount += 1;
+    } else if (block.kind === 'file') {
+      fileNames.push(block.name || '文件');
+    }
+  }
+  const attachmentCount = imageCount + fileNames.length;
+  const collapsed = textParts.join(' ').replace(/\s+/g, ' ').trim();
+  if (collapsed) {
+    const summary =
+      collapsed.length > MAX_OUTLINE_SUMMARY_CHARS
+        ? `${collapsed.slice(0, MAX_OUTLINE_SUMMARY_CHARS - 1).trimEnd()}…`
+        : collapsed;
+    return { summary, attachmentCount };
+  }
+  if (fileNames.length === 1 && imageCount === 0) {
+    return { summary: `[附件: ${fileNames[0]}]`, attachmentCount };
+  }
+  if (imageCount > 0 && fileNames.length === 0) {
+    return { summary: imageCount > 1 ? `[图片 ×${imageCount}]` : '[图片]', attachmentCount };
+  }
+  if (attachmentCount > 0) {
+    return { summary: `[附件 ×${attachmentCount}]`, attachmentCount };
+  }
+  return { summary: '(空消息)', attachmentCount: 0 };
+}
+
+function buildSessionOutline(messages: readonly ChatMessage[]): SessionOutlineItem[] {
+  const items: SessionOutlineItem[] = [];
+  let turnIndex = 0;
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue;
+    turnIndex += 1;
+    const { summary, attachmentCount } = summarizeUserMessageForOutline(msg);
+    items.push({
+      turnIndex,
+      messageId: msg.id,
+      summary,
+      ...(msg.timestamp ? { timestamp: msg.timestamp } : {}),
+      ...(attachmentCount > 0 ? { attachmentCount } : {}),
+    });
+  }
+  return items;
+}
+
+interface MessageSearchSegment {
+  blockKind: SessionSearchBlockKind;
+  text: string;
+}
+
+function extractMessageSearchSegments(msg: ChatMessage): MessageSearchSegment[] {
+  const textBlocks: MessageSearchSegment[] = [];
+  const planBlocks: MessageSearchSegment[] = [];
+  const toolBlocks: MessageSearchSegment[] = [];
+  const attachmentBlocks: MessageSearchSegment[] = [];
+  const thoughtBlocks: MessageSearchSegment[] = [];
+  for (const block of msg.blocks) {
+    if (block.kind === 'text' && block.text) {
+      textBlocks.push({ blockKind: 'text', text: block.text });
+    } else if (block.kind === 'plan' && block.entries.length > 0) {
+      const joined = block.entries.map((e) => e.content).filter(Boolean).join(' · ');
+      if (joined) planBlocks.push({ blockKind: 'plan', text: joined });
+    } else if (block.kind === 'tool') {
+      const parts = [
+        block.tool.name,
+        block.tool.title,
+        ...(block.tool.locations || []).map((loc) => loc.path),
+      ].filter(Boolean);
+      if (parts.length > 0) toolBlocks.push({ blockKind: 'tool', text: parts.join(' ') });
+    } else if (block.kind === 'file' && block.name) {
+      attachmentBlocks.push({ blockKind: 'file', text: block.name });
+    } else if (block.kind === 'image' && block.name) {
+      attachmentBlocks.push({ blockKind: 'image', text: block.name });
+    } else if (block.kind === 'thought' && block.text) {
+      thoughtBlocks.push({ blockKind: 'thought', text: block.text });
+    }
+  }
+  // Priority order: user/assistant visible text > plan > tool titles/paths > attachment names > collapsed thoughts
+  return [...textBlocks, ...planBlocks, ...toolBlocks, ...attachmentBlocks, ...thoughtBlocks];
+}
+
+function buildSearchSnippet(
+  rawText: string,
+  needle: string
+): { count: number; snippet: string; matchStart: number; matchLength: number } | null {
+  const flat = rawText.replace(/\s+/g, ' ').trim();
+  if (!flat) return null;
+  const lower = flat.toLowerCase();
+  const firstIdx = lower.indexOf(needle);
+  if (firstIdx === -1) return null;
+
+  let count = 0;
+  let pos = firstIdx;
+  const step = Math.max(1, needle.length);
+  while (pos !== -1) {
+    count += 1;
+    pos = lower.indexOf(needle, pos + step);
+  }
+
+  const contextBefore = 42;
+  const windowStart = Math.max(0, firstIdx - contextBefore);
+  const windowEnd = Math.min(
+    flat.length,
+    Math.max(windowStart + MAX_SEARCH_SNIPPET_CHARS, firstIdx + needle.length + 24)
+  );
+  const prefix = windowStart > 0 ? '…' : '';
+  const suffix = windowEnd < flat.length ? '…' : '';
+  const snippet = `${prefix}${flat.slice(windowStart, windowEnd)}${suffix}`;
+  const snippetLower = snippet.toLowerCase();
+  const hitInSnippet = snippetLower.indexOf(needle);
+  // Guard rare Unicode case-folding length shifts so matchStart/matchLength always stay in-bounds
+  const matchStart = hitInSnippet >= 0 && hitInSnippet + needle.length <= snippet.length ? hitInSnippet : 0;
+  const matchLength = hitInSnippet >= 0 && hitInSnippet + needle.length <= snippet.length ? needle.length : 0;
+  return { count, snippet, matchStart, matchLength };
+}
+
+function searchMessagesInMemory(
+  messages: readonly ChatMessage[],
+  query: string,
+  scope: SessionSearchScope,
+  limit: number
+): { matches: SessionSearchMatch[]; totalMatches: number; truncated: boolean } {
+  const needle = query.replace(/\s+/g, ' ').toLowerCase();
+  const matches: SessionSearchMatch[] = [];
+  let totalMatches = 0;
+  let turnIndex = 0;
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      turnIndex += 1;
+    }
+    if (scope === 'user' && msg.role !== 'user') continue;
+    if (scope === 'assistant' && msg.role !== 'assistant') continue;
+
+    const segments = extractMessageSearchSegments(msg);
+    let bestHit: {
+      blockKind: SessionSearchBlockKind;
+      snippet: string;
+      matchStart: number;
+      matchLength: number;
+    } | null = null;
+    let totalMsgHits = 0;
+
+    for (const seg of segments) {
+      if (matches.length >= limit && bestHit) {
+        // Already past limit and confirmed this message matches; no need to count further segments
+        break;
+      }
+      const hit = buildSearchSnippet(seg.text, needle);
+      if (!hit) continue;
+      totalMsgHits += hit.count;
+      if (!bestHit) {
+        bestHit = {
+          blockKind: seg.blockKind,
+          snippet: hit.snippet,
+          matchStart: hit.matchStart,
+          matchLength: hit.matchLength,
+        };
+      }
+    }
+
+    if (!bestHit) continue;
+    totalMatches += 1;
+    if (matches.length < limit) {
+      matches.push({
+        messageId: msg.id,
+        role: msg.role,
+        turnIndex,
+        blockKind: bestHit.blockKind,
+        matchCount: totalMsgHits,
+        snippet: bestHit.snippet,
+        matchStart: bestHit.matchStart,
+        matchLength: bestHit.matchLength,
+        ...(msg.timestamp || msg.completedAt ? { timestamp: msg.timestamp || msg.completedAt } : {}),
+      });
+    }
+  }
+
+  return {
+    matches,
+    totalMatches,
+    truncated: totalMatches > matches.length,
+  };
 }
 
 const MAX_SNAPSHOT_TOOL_LOCATIONS = 20;
