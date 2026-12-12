@@ -1,11 +1,36 @@
 import type {
   ChatBlock,
+  ChatMessage,
   SessionDeltaPatch,
   SessionMessagesPage,
   SessionSnapshot,
+  SessionStateVersionTracker,
 } from '@shared/protocol';
 
 const MAX_DETACHED_TAIL_ENTRIES = 200;
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'canceled']);
+
+function hasUnclosedLiveBlocks(msg: ChatMessage): boolean {
+  if (msg.role !== 'assistant') return false;
+  for (const b of msg.blocks) {
+    if (b.kind === 'thought' && b.startedAt && !b.completedAt && b.durationMs === undefined) {
+      return true;
+    }
+    if (b.kind === 'tool') {
+      const t = b.tool;
+      const status = (t.status || '').toLowerCase();
+      if (
+        t.startedAt &&
+        !t.completedAt &&
+        t.durationMs === undefined &&
+        !TERMINAL_TOOL_STATUSES.has(status)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export interface DetachedTailEntry {
   id: string;
@@ -291,6 +316,11 @@ export function mergeIncomingSessionSnapshot(
   }
   const incomingIds = new Set(incoming.messages.map((m) => m.id));
   const preservedOlder = prev.messages.slice(0, overlapIdx).filter((m) => !incomingIds.has(m.id));
+  // Never keep pre-disconnect messages with unclosed live thought/tool timers outside the server's tail
+  // window (mobile background wake can miss completion deltas; scrolling up will fetch authoritative copies).
+  if (preservedOlder.some(hasUnclosedLiveBlocks)) {
+    return { ...incoming, detachedTailEntries: undefined, tailObservationSeq: preservedSeq };
+  }
   const mergedMessages = [...preservedOlder, ...incoming.messages];
   const totalMessages = Math.max(incoming.totalMessages ?? mergedMessages.length, mergedMessages.length);
   return {
@@ -425,4 +455,18 @@ export function mergeReturnToLatestSnapshot(
     detachedTailEntries: hasInFlightTailGap && remainingEntries.length > 0 ? remainingEntries : undefined,
     tailObservationSeq: prev.tailObservationSeq ?? 0,
   };
+}
+
+/**
+ * Decides whether a resolved prompt ACK should mark the session as running.
+ * Prompts confirmed via live WS snapshot/delta already receive authoritative `isRunning`
+ * from WS and must never re-mark an already-completed turn as running (R41-03).
+ */
+export function shouldApplyRunningFromPromptAck(
+  tracker: Pick<SessionStateVersionTracker, 'shouldApplyPromptAck'>,
+  sessionId: string,
+  ack: { fromWs?: boolean; stateVersion?: number; bootId?: string }
+): boolean {
+  if (ack.fromWs) return false;
+  return tracker.shouldApplyPromptAck(sessionId, ack.stateVersion, ack.bootId);
 }

@@ -5,20 +5,28 @@ import {
   FileCode2,
   FileText,
   Image as ImageIcon,
+  Loader2,
   Paperclip,
+  Plus,
+  Search,
   Send,
+  Settings2,
   ShieldCheck,
   Slash,
   Square,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AcpConfigOption,
   AcpModesState,
   AcpSlashCommand,
   FilePreviewRequest,
+  PromptSnippet,
 } from '@shared/protocol';
+import type { PromptSendStage } from '../hooks/useAgyWebUI';
 import { api } from '../lib/api';
+import { computeComposerPopoverMaxHeight } from '../lib/chatScroll';
 import {
   computeCtrlLeftAcrossNewline,
   INITIAL_COMPOSER_HISTORY_STATE,
@@ -26,6 +34,11 @@ import {
   stepComposerHistory,
   type ComposerHistoryState,
 } from '../lib/composerKeys';
+import {
+  insertSnippetAtCursor,
+  resolveSnippetClickBehavior,
+  selectQuickSlashCommands,
+} from '../lib/promptSnippets';
 import { CustomSelect } from './CustomSelect';
 import type { ImagePreviewTarget } from './ImageLightbox';
 
@@ -38,7 +51,15 @@ interface ComposerProps {
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
   userHistory?: string[];
-  onSend: (text: string, files: File[], clientMessageId?: string) => Promise<boolean>;
+  promptSnippets?: PromptSnippet[];
+  promptSnippetsSynced?: boolean;
+  onOpenSnippetsManager?: () => void;
+  onSend: (
+    text: string,
+    files: File[],
+    clientMessageId?: string,
+    onStage?: (stage: PromptSendStage) => void
+  ) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
@@ -68,6 +89,7 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
 ]);
 const SAFE_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 const EMPTY_USER_HISTORY: string[] = [];
+const EMPTY_PROMPT_SNIPPETS: PromptSnippet[] = [];
 
 function createTextareaMeasureMirror(textarea: HTMLTextAreaElement, style: CSSStyleDeclaration): HTMLDivElement {
   const mirror = document.createElement('div');
@@ -212,6 +234,9 @@ export function Composer({
   modes,
   availableCommands,
   userHistory = EMPTY_USER_HISTORY,
+  promptSnippets = EMPTY_PROMPT_SNIPPETS,
+  promptSnippetsSynced = false,
+  onOpenSnippetsManager,
   onSend,
   onCancel,
   onSetConfig,
@@ -226,8 +251,14 @@ export function Composer({
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const [showAllSlash, setShowAllSlash] = useState(false);
+  const [quickSlashOverflows, setQuickSlashOverflows] = useState(false);
+  const [popoverAvailableHeight, setPopoverAvailableHeight] = useState<number | null>(null);
+  const [snippetFilter, setSnippetFilter] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [sending, setSending] = useState(false);
+  const [sendStage, setSendStage] = useState<PromptSendStage | null>(null);
   const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [activeMention, setActiveMention] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -278,7 +309,12 @@ export function Composer({
     el.setSelectionRange(clamped, clamped, 'none');
     el.scrollTop = clamped === 0 ? 0 : el.scrollHeight;
   }, [text, historyState, textareaRef]);
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const popoverAnchorRef = useRef<HTMLDivElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickMenuRef = useRef<HTMLDivElement | null>(null);
+  const quickTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quickSlashStripRef = useRef<HTMLDivElement | null>(null);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
 
   useEffect(() => {
@@ -326,6 +362,31 @@ export function Composer({
     };
   }, [attachMenuOpen]);
 
+  // Close quick snippets & slash-bar popover on outside click / Escape
+  useEffect(() => {
+    if (!quickMenuOpen) {
+      setSnippetFilter('');
+      setShowAllSlash(false);
+      return;
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (quickMenuRef.current?.contains(target) || quickTriggerRef.current?.contains(target)) {
+        return;
+      }
+      setQuickMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setQuickMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [quickMenuOpen]);
+
   const modelOpt = configOptions.find((o) => o.id === 'model' || o.category === 'model');
   const thoughtOpt = configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
 
@@ -344,6 +405,96 @@ export function Composer({
         (c.aliases || []).some((a) => a.toLowerCase().includes(slashQuery))
     );
   }, [availableCommands, slashQuery, slashDismissed]);
+
+  const quickSlashCommands = useMemo(
+    () => selectQuickSlashCommands(availableCommands, 9),
+    [availableCommands]
+  );
+
+  // Only display the horizontal swipe hint when the quick `/` strip actually overflows its container
+  useLayoutEffect(() => {
+    if (!quickMenuOpen) {
+      setQuickSlashOverflows(false);
+      return;
+    }
+    const el = quickSlashStripRef.current;
+    if (!el) return;
+    const measure = () => {
+      setQuickSlashOverflows(el.scrollWidth > el.clientWidth + 2);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [quickMenuOpen, quickSlashCommands, availableCommands.length, showAllSlash]);
+
+  const filteredSnippets = useMemo(() => {
+    const q = snippetFilter.trim().toLowerCase();
+    if (!q) return promptSnippets;
+    return promptSnippets.filter(
+      (s) => s.title.toLowerCase().includes(q) || s.content.toLowerCase().includes(q)
+    );
+  }, [promptSnippets, snippetFilter]);
+
+  const anyUpwardPopoverOpen =
+    quickMenuOpen ||
+    matchedCommands.length > 0 ||
+    Boolean(activeMention && fileSuggestions.length > 0);
+
+  // Measure real visible space above Composer (between TopBar clipping edge and control bar)
+  // so mobile soft keyboards or tall drafts never push `@` / `/` / `⚡` popovers behind TopBar.
+  useLayoutEffect(() => {
+    if (!anyUpwardPopoverOpen) {
+      setPopoverAvailableHeight(null);
+      return;
+    }
+    const rootEl = composerRootRef.current;
+    const anchorEl = popoverAnchorRef.current;
+    if (!rootEl || !anchorEl) return;
+
+    let clipContainer: HTMLElement | null = rootEl.parentElement;
+    while (clipContainer && clipContainer !== document.documentElement) {
+      const oy = window.getComputedStyle(clipContainer).overflowY;
+      if (oy === 'hidden' || oy === 'clip') break;
+      clipContainer = clipContainer.parentElement;
+    }
+
+    const measure = () => {
+      const anchorTop = anchorEl.getBoundingClientRect().top;
+      const clipTop =
+        clipContainer && clipContainer !== document.documentElement
+          ? clipContainer.getBoundingClientRect().top
+          : 0;
+      // Reserve 8px for bottom margin (mb-2) + 8px top breathing room
+      setPopoverAvailableHeight(Math.floor(anchorTop - clipTop - 16));
+    };
+
+    measure();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', measure);
+    vv?.addEventListener('resize', measure);
+    vv?.addEventListener('scroll', measure);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      ro.observe(rootEl);
+      if (clipContainer && clipContainer !== document.documentElement) {
+        ro.observe(clipContainer);
+      }
+    }
+
+    return () => {
+      window.removeEventListener('resize', measure);
+      vv?.removeEventListener('resize', measure);
+      vv?.removeEventListener('scroll', measure);
+      ro?.disconnect();
+    };
+  }, [anyUpwardPopoverOpen, text, attachments.length]);
 
   // Mirror text for zero-collapse CSS Grid textarea auto-grow (avoids `height = 'auto'` reflow thrash
   // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
@@ -390,6 +541,7 @@ export function Composer({
     setText(val);
     setSelectedIndex(0);
     setSlashDismissed(false);
+    setQuickMenuOpen(false);
     setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     detectMention(val, e.target.selectionStart ?? val.length);
   };
@@ -397,18 +549,77 @@ export function Composer({
   const applySlashCommand = (cmd: AcpSlashCommand) => {
     setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     setSlashDismissed(false);
+    setQuickMenuOpen(false);
+    const trimmedStart = text.trimStart();
+    const isSlashInput = trimmedStart.startsWith('/');
     if (cmd.name === 'resume') {
-      setText('');
+      if (isSlashInput) setText('');
       onOpenResume();
       return;
     }
     if (cmd.source === 'webui') {
-      setText('');
+      if (isSlashInput) setText('');
       void onSend(`/${cmd.name}`, []);
       return;
     }
-    setText(`/${cmd.name} `);
+    const nextText = !isSlashInput && text.trim().length > 0 ? `/${cmd.name} ${text}` : `/${cmd.name} `;
+    setText(nextText);
+    pendingCaretPosRef.current = cmd.name.length + 2;
     textareaRef.current?.focus();
+  };
+
+  const handleSelectSnippet = async (snippet: PromptSnippet, forceInsert = false) => {
+    if (sending) return;
+    setQuickMenuOpen(false);
+    const behavior = resolveSnippetClickBehavior(snippet, text, attachments.length, forceInsert);
+
+    if (behavior === 'send') {
+      if (snippet.content.trim() === '/resume') {
+        setText('');
+        setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+        setSlashDismissed(false);
+        onOpenResume();
+        return;
+      }
+      const clientMessageId = createClientMessageId();
+      setSending(true);
+      setSendStage({ phase: 'sending' });
+      try {
+        const ok = await onSend(snippet.content, [], clientMessageId, setSendStage);
+        if (ok) {
+          pendingSubmitRef.current = null;
+          setText('');
+          setActiveMention(null);
+          setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+          setSlashDismissed(false);
+        } else {
+          // Preserve snippet text and idempotency key on failure so retrying never duplicates messages
+          const latestSessionId = sessionIdRef.current;
+          pendingSubmitRef.current = {
+            signature: JSON.stringify([latestSessionId ?? '', cwd, snippet.content, []]),
+            clientMessageId,
+          };
+          setText(snippet.content);
+          pendingCaretPosRef.current = snippet.content.length;
+        }
+      } finally {
+        setSending(false);
+        setSendStage(null);
+      }
+      return;
+    }
+
+    const el = textareaRef.current;
+    const selStart = el?.selectionStart ?? text.length;
+    const selEnd = el?.selectionEnd ?? selStart;
+    const { nextText, caretPos } = insertSnippetAtCursor(text, selStart, selEnd, snippet.content);
+    setText(nextText);
+    setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+    setActiveMention(null);
+    setFileSuggestions([]);
+    setSlashDismissed(true);
+    pendingCaretPosRef.current = caretPos;
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const applyFileMention = (relPath: string) => {
@@ -446,9 +657,15 @@ export function Composer({
         : createClientMessageId();
     pendingSubmitRef.current = { signature: submitSignature, clientMessageId };
     setAttachMenuOpen(false);
+    setQuickMenuOpen(false);
     setSending(true);
+    setSendStage(
+      payloadFiles.length > 0
+        ? { phase: 'uploading', uploaded: 0, total: payloadFiles.length }
+        : { phase: 'sending' }
+    );
     try {
-      const ok = await onSend(payloadText, payloadFiles, clientMessageId);
+      const ok = await onSend(payloadText, payloadFiles, clientMessageId, setSendStage);
       if (ok) {
         pendingSubmitRef.current = null;
         for (const item of payloadItems) {
@@ -469,6 +686,7 @@ export function Composer({
       }
     } finally {
       setSending(false);
+      setSendStage(null);
     }
   };
 
@@ -651,8 +869,9 @@ export function Composer({
     if (sending) return;
     setAttachMenuOpen(false);
     if (isTouchDevice) {
-      // Blur textarea cleanly BEFORE launching native mobile picker so returning on Cancel never traps --app-height
+      // Blur textarea cleanly BEFORE launching native mobile picker so returning never traps --app-height
       textareaRef.current?.blur();
+      triggerViewportResync();
     }
     ref.current?.click();
   };
@@ -717,66 +936,326 @@ export function Composer({
     }
   };
 
+  // Prevent tapping toolbar blanks/buttons or popover items from stealing focus from textarea
+  // (avoids closing/bouncing the mobile soft keyboard while typing; real modal/picker actions blur explicitly).
+  const preserveTextareaFocusOnMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea')) return;
+    if (document.activeElement === textareaRef.current) {
+      e.preventDefault();
+    }
+  };
+
+  const handleInputBoxClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (disabled || sending) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, textarea')) return;
+    textareaRef.current?.focus();
+  };
+
+  const isDesktopViewport = typeof window !== 'undefined' && window.innerWidth >= 640;
+  const quickPopoverMaxHeight =
+    popoverAvailableHeight !== null
+      ? computeComposerPopoverMaxHeight(popoverAvailableHeight, isDesktopViewport ? 384 : 288)
+      : undefined;
+  const slashPopoverMaxHeight =
+    popoverAvailableHeight !== null
+      ? computeComposerPopoverMaxHeight(popoverAvailableHeight, 256)
+      : undefined;
+  const mentionPopoverMaxHeight =
+    popoverAvailableHeight !== null
+      ? computeComposerPopoverMaxHeight(popoverAvailableHeight, 240)
+      : undefined;
+
   return (
-    <div className="safe-pb relative shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 dark:border-slate-800 dark:bg-slate-900 sm:px-6">
-      <div className="relative mx-auto max-w-4xl">
+    <div
+      ref={composerRootRef}
+      className="safe-pb relative shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 dark:border-slate-800 dark:bg-slate-900 sm:px-6"
+    >
+      <div ref={popoverAnchorRef} className="relative mx-auto max-w-4xl">
+        {/* Quick Snippets & Common Slash Commands Popover */}
+        {quickMenuOpen && (
+          <div
+            ref={quickMenuRef}
+            role="dialog"
+            aria-label="快捷短语与常用指令"
+            onMouseDown={preserveTextareaFocusOnMouseDown}
+            style={quickPopoverMaxHeight !== undefined ? { maxHeight: `${quickPopoverMaxHeight}px` } : undefined}
+            className="agy-pop-up absolute right-0 bottom-full left-0 z-40 mb-2 flex max-h-72 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white/98 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/98 sm:max-h-96"
+          >
+            {/* Unified scrollable body (slash strip + search + snippets) so cramped mobile viewports never trap the list in a tiny slit */}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {/* Common Slash Commands Horizontal Strip */}
+              <div className="border-b border-slate-200/80 px-3 py-2 dark:border-slate-800">
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <span className="flex items-center gap-1">
+                    <Slash className="h-3 w-3" />
+                    常用指令
+                  </span>
+                  {quickSlashOverflows && !showAllSlash && (
+                    <span className="font-normal normal-case tracking-normal text-slate-400">
+                      左右滑动查看更多
+                    </span>
+                  )}
+                </div>
+                <div ref={quickSlashStripRef} className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {quickSlashCommands.map((cmd) => (
+                    <button
+                      key={cmd.name}
+                      type="button"
+                      onClick={() => applySlashCommand(cmd)}
+                      title={cmd.description}
+                      className="inline-flex shrink-0 items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-500/10 hover:text-indigo-700 active:scale-95 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200"
+                    >
+                      /{cmd.name}
+                    </button>
+                  ))}
+                  {availableCommands.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllSlash((v) => !v)}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                        showAllSlash
+                          ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                          : 'border-dashed border-slate-300 text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-400 dark:hover:border-indigo-500/60 dark:hover:text-indigo-300'
+                      }`}
+                    >
+                      <span>{showAllSlash ? '返回短语' : `全部 / (${availableCommands.length})`}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Prompt Snippets Search (shown when > 6 snippets and not viewing all slash commands) */}
+              {!showAllSlash && promptSnippets.length > 6 && (
+                <div className="border-b border-slate-200/70 px-3 py-1.5 dark:border-slate-800">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={snippetFilter}
+                      onChange={(e) => setSnippetFilter(e.target.value)}
+                      placeholder="筛选快捷短语..."
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1 pr-7 pl-8 text-xs text-slate-800 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    {snippetFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setSnippetFilter('')}
+                        className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        aria-label="清空短语筛选"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Prompt Snippets List or Full Slash Commands List */}
+              <div className="p-1.5">
+              {showAllSlash ? (
+                <div className="space-y-0.5">
+                  {availableCommands.map((cmd) => (
+                    <button
+                      key={cmd.name}
+                      type="button"
+                      onClick={() => applySlashCommand(cmd)}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/90"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-semibold">/{cmd.name}</span>
+                        <span className="ml-2 text-slate-500 dark:text-slate-400">{cmd.description}</span>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          cmd.source === 'acp'
+                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                            : 'bg-purple-500/15 text-purple-600 dark:text-purple-300'
+                        }`}
+                      >
+                        {cmd.source === 'acp' ? 'ACP' : 'WebUI'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : promptSnippets.length === 0 ? (
+                <div className="px-3 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                  暂无快捷短语，可点击右下角「管理短语」添加。
+                </div>
+              ) : filteredSnippets.length === 0 ? (
+                <div className="px-3 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                  未找到匹配的短语。
+                </div>
+              ) : (
+                <div className="space-y-0.5">
+                  {filteredSnippets.map((snippet) => {
+                    const effectiveMode = resolveSnippetClickBehavior(
+                      snippet,
+                      text,
+                      attachments.length,
+                      false
+                    );
+                    const downgradedFromSend = snippet.mode === 'send' && effectiveMode === 'insert';
+                    return (
+                      <div
+                        key={snippet.id}
+                        className="group flex items-center gap-1 rounded-xl transition hover:bg-slate-100 dark:hover:bg-slate-800/90"
+                      >
+                        <button
+                          type="button"
+                          disabled={disabled || sending}
+                          onClick={() => void handleSelectSnippet(snippet, false)}
+                          className="min-w-0 flex-1 px-2.5 py-2 text-left disabled:opacity-40"
+                          title={
+                            downgradedFromSend
+                              ? '当前已有草稿或附件，点击将改为插入到光标处'
+                              : snippet.mode === 'send'
+                                ? '点击立即发送'
+                                : '点击插入到输入框光标处'
+                          }
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
+                              {snippet.title}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                effectiveMode === 'send'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-slate-200/80 text-slate-600 dark:bg-slate-700/80 dark:text-slate-300'
+                              }`}
+                            >
+                              {effectiveMode === 'send'
+                                ? '直发'
+                                : downgradedFromSend
+                                  ? '插入(有草稿)'
+                                  : '插入'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                            {snippet.content}
+                          </div>
+                        </button>
+                        {effectiveMode === 'send' && (
+                          <button
+                            type="button"
+                            disabled={disabled || sending}
+                            onClick={() => void handleSelectSnippet(snippet, true)}
+                            className="mr-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-200 hover:text-indigo-600 disabled:opacity-40 dark:hover:bg-slate-700 dark:hover:text-indigo-300"
+                            title="仅插入输入框（不直接发送）"
+                            aria-label={`仅插入短语 ${snippet.title}`}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200/80 bg-slate-50/80 px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  promptSnippetsSynced
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {promptSnippetsSynced ? '跨端同步' : '本地缓存'}
+              </span>
+              {onOpenSnippetsManager && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickMenuOpen(false);
+                    textareaRef.current?.blur();
+                    triggerViewportResync();
+                    onOpenSnippetsManager();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:text-indigo-300"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span>管理短语</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Slash Commands Popover */}
-        {matchedCommands.length > 0 && (
-          <div className="agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
-            <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+        {!quickMenuOpen && matchedCommands.length > 0 && (
+          <div
+            onMouseDown={preserveTextareaFocusOnMouseDown}
+            style={slashPopoverMaxHeight !== undefined ? { maxHeight: `${slashPopoverMaxHeight}px` } : undefined}
+            className="agy-pop-up absolute right-0 bottom-full left-0 z-40 mb-2 flex max-h-64 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white/95 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95"
+          >
+            <div className="flex shrink-0 items-center gap-1.5 px-3.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               <Slash className="h-3 w-3" />
               指令补全
             </div>
-            {matchedCommands.map((cmd, idx) => (
-              <button
-                key={cmd.name}
-                type="button"
-                onClick={() => applySlashCommand(cmd)}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
-                  idx === selectedIndex
-                    ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
-                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-                }`}
-              >
-                <div className="min-w-0">
-                  <span className="font-mono font-semibold">/{cmd.name}</span>
-                  <span className="ml-2 text-slate-500 dark:text-slate-400">{cmd.description}</span>
-                </div>
-                <span
-                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                    cmd.source === 'acp'
-                      ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                      : 'bg-purple-500/15 text-purple-600 dark:text-purple-300'
+            <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
+              {matchedCommands.map((cmd, idx) => (
+                <button
+                  key={cmd.name}
+                  type="button"
+                  onClick={() => applySlashCommand(cmd)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                    idx === selectedIndex
+                      ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {cmd.source === 'acp' ? 'ACP' : 'WebUI'}
-                </span>
-              </button>
-            ))}
+                  <div className="min-w-0">
+                    <span className="font-mono font-semibold">/{cmd.name}</span>
+                    <span className="ml-2 text-slate-500 dark:text-slate-400">{cmd.description}</span>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      cmd.source === 'acp'
+                        ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                        : 'bg-purple-500/15 text-purple-600 dark:text-purple-300'
+                    }`}
+                  >
+                    {cmd.source === 'acp' ? 'ACP' : 'WebUI'}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
         {/* @ File Mention Popover */}
-        {activeMention && fileSuggestions.length > 0 && (
-          <div className="agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
-            <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+        {!quickMenuOpen && activeMention && fileSuggestions.length > 0 && (
+          <div
+            onMouseDown={preserveTextareaFocusOnMouseDown}
+            style={mentionPopoverMaxHeight !== undefined ? { maxHeight: `${mentionPopoverMaxHeight}px` } : undefined}
+            className="agy-pop-up absolute right-0 bottom-full left-0 z-40 mb-2 flex max-h-60 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white/95 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95"
+          >
+            <div className="flex shrink-0 items-center gap-1.5 px-3.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               <FileCode2 className="h-3 w-3" />
               引用工作区文件
             </div>
-            {fileSuggestions.map((file, idx) => (
-              <button
-                key={file}
-                type="button"
-                onClick={() => applyFileMention(file)}
-                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition ${
-                  idx === selectedIndex
-                    ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
-                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-                }`}
-              >
-                <span className="truncate">{file}</span>
-              </button>
-            ))}
+            <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
+              {fileSuggestions.map((file, idx) => (
+                <button
+                  key={file}
+                  type="button"
+                  onClick={() => applyFileMention(file)}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition ${
+                    idx === selectedIndex
+                      ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span className="truncate">{file}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
@@ -816,7 +1295,7 @@ export function Composer({
                 menuWidthClass="min-w-40 max-w-60"
                 options={thoughtOpt.options.map((opt) => ({
                   value: opt.value,
-                  label: opt.value.toLowerCase() === 'xhigh' ? 'Xhigh' : opt.name,
+                  label: opt.value.toLowerCase() === 'xhigh' ? 'XHigh' : opt.name,
                   description: opt.description,
                 }))}
               />
@@ -846,7 +1325,7 @@ export function Composer({
 
         {/* Pending Attachment Previews (click image thumbnail to view original; click text file to preview) */}
         {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
+          <div className={`mb-2 flex flex-wrap items-center gap-2 transition-opacity ${sending ? 'opacity-70' : ''}`}>
             {attachments.map((att) =>
               att.kind === 'image' && att.previewUrl ? (
                 <div key={att.id} className="group relative">
@@ -911,12 +1390,14 @@ export function Composer({
           </div>
         )}
 
-        {/* Input Box */}
+        {/* Input Box: 2-row full-width textarea + compact bottom action row on mobile (< sm), classic single row on desktop (sm+) */}
         <div
+          onMouseDown={preserveTextareaFocusOnMouseDown}
+          onClick={handleInputBoxClick}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`flex items-end gap-2 rounded-2xl border bg-slate-50 px-2.5 py-2 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 ${
+          className={`flex flex-wrap items-end gap-x-2 gap-y-1 rounded-2xl border bg-slate-50 px-2.5 pt-2 pb-1.5 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 sm:flex-nowrap sm:gap-2 sm:py-2 ${
             dragActive
               ? 'border-indigo-500 ring-2 ring-indigo-500/30'
               : 'border-slate-300 dark:border-slate-700'
@@ -946,48 +1427,73 @@ export function Composer({
             }}
           />
 
-          <div ref={attachMenuRef} className="relative shrink-0">
-            {attachMenuOpen && (
-              <div className="agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
-                <button
-                  type="button"
-                  onClick={() => openPicker(imageInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
-                  <span>图片 / 相册</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openPicker(fileInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <FileText className="h-3.5 w-3.5 text-indigo-500" />
-                  <span>选择文件</span>
-                </button>
-              </div>
-            )}
+          <div className="order-2 flex shrink-0 items-center gap-1 sm:order-1 sm:gap-2">
+            <div ref={attachMenuRef} className="relative shrink-0">
+              {attachMenuOpen && (
+                <div className="agy-pop-up absolute bottom-full left-0 z-40 mb-2 w-40 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
+                  <button
+                    type="button"
+                    onClick={() => openPicker(imageInputRef)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
+                    <span>图片 / 相册</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPicker(fileInputRef)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>选择文件</span>
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={disabled || sending}
+                onClick={() => {
+                  setQuickMenuOpen(false);
+                  setAttachMenuOpen((v) => !v);
+                }}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8 sm:rounded-xl ${
+                  attachMenuOpen
+                    ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
+                    : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+                title="添加图片或文件附件"
+                aria-label="添加图片或文件附件"
+                aria-expanded={attachMenuOpen}
+              >
+                <Paperclip className="h-4 w-4" />
+              </button>
+            </div>
+
             <button
+              ref={quickTriggerRef}
               type="button"
               disabled={disabled || sending}
-              onClick={() => setAttachMenuOpen((v) => !v)}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                attachMenuOpen
+              onClick={() => {
+                setAttachMenuOpen(false);
+                setQuickMenuOpen((v) => !v);
+              }}
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8 sm:rounded-xl ${
+                quickMenuOpen
                   ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
                   : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
               }`}
-              title="添加图片或文件附件"
-              aria-label="添加图片或文件附件"
-              aria-expanded={attachMenuOpen}
+              title="快捷短语与常用 / 指令"
+              aria-label="快捷短语与常用指令"
+              aria-expanded={quickMenuOpen}
             >
-              <Paperclip className="h-4 w-4" />
+              <Zap className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="grid max-h-32 min-w-0 flex-1 grid-cols-1 sm:max-h-44">
+          <div className="order-1 grid max-h-32 min-w-0 basis-full grid-cols-1 px-0.5 sm:order-2 sm:max-h-44 sm:basis-auto sm:flex-1 sm:px-0">
             <div
               aria-hidden="true"
-              className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-sm leading-5 sm:max-h-44"
+              className="pointer-events-none invisible col-start-1 row-start-1 min-h-11 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-0.5 text-sm leading-5 sm:min-h-0 sm:max-h-44 sm:py-1.5"
             >
               {mirrorText}
             </div>
@@ -1013,16 +1519,16 @@ export function Composer({
                     ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
                     : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
               }
-              className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:max-h-44"
+              className="col-start-1 row-start-1 h-full min-h-11 max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-0.5 text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:min-h-0 sm:max-h-44 sm:py-1.5"
             />
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="order-3 ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
             {isRunning && (
               <button
                 type="button"
                 onClick={onCancel}
-                className="flex h-8 items-center gap-1 rounded-xl bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500"
+                className="flex h-7 items-center gap-1 rounded-lg bg-rose-600 px-2 text-xs font-medium text-white transition hover:bg-rose-500 sm:h-8 sm:rounded-xl sm:px-2.5"
                 title="中断当前任务"
               >
                 <Square className="h-3 w-3 fill-current" />
@@ -1034,13 +1540,43 @@ export function Composer({
               type="button"
               onClick={() => void handleSend()}
               disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
-              className="flex h-8 items-center gap-1 rounded-xl bg-indigo-600 px-3 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
-              title={isRunning ? '插话纠偏 (Steer)' : '发送'}
+              aria-busy={sending}
+              className={`flex h-7 items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 sm:h-8 sm:rounded-xl sm:px-3 ${
+                sending
+                  ? 'cursor-wait opacity-85'
+                  : 'disabled:cursor-not-allowed disabled:opacity-40'
+              }`}
+              title={
+                sending
+                  ? sendStage?.phase === 'uploading'
+                    ? '正在上传附件...'
+                    : sendStage?.phase === 'creating'
+                      ? '正在创建会话...'
+                      : '正在发送消息...'
+                  : isRunning
+                    ? '插话纠偏 (Steer)'
+                    : '发送'
+              }
             >
-              <Send className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">
-                {sending ? '发送中...' : isRunning ? '插话' : '发送'}
-              </span>
+              {sending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <span className="whitespace-nowrap">
+                    {sendStage?.phase === 'uploading'
+                      ? sendStage.total > 1
+                        ? `上传 ${sendStage.uploaded}/${sendStage.total}`
+                        : '上传中...'
+                      : sendStage?.phase === 'creating'
+                        ? '建会话...'
+                        : '发送中...'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Send className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{isRunning ? '插话' : '发送'}</span>
+                </>
+              )}
             </button>
           </div>
         </div>

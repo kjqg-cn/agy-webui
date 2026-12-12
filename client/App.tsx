@@ -10,6 +10,7 @@ import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightb
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
+import { PromptSnippetsModal } from './components/PromptSnippetsModal';
 import { SessionOutlineDrawer } from './components/SessionOutlineDrawer';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -85,6 +86,7 @@ export default function App() {
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
+  const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
   const activeCwdRef = useRef<string>('');
   const activeSessionIdRef = useRef<string | null>(null);
   const activeLoadedMsgIdsRef = useRef<Set<string>>(new Set());
@@ -276,6 +278,12 @@ export default function App() {
     }, delay);
     return () => window.clearTimeout(timer);
   }, [displayUsageState.nextResetAtMs, effectiveQuotaNowMs]);
+
+  useEffect(() => {
+    if (!ui.authenticated) {
+      setSnippetsModalOpen(false);
+    }
+  }, [ui.authenticated]);
 
   const activeSessionId = ui.activeSession?.sessionId || null;
   const activeSessionMessages = ui.activeSession?.messages;
@@ -498,8 +506,8 @@ export default function App() {
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex min-h-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <ChatArea
                 session={ui.activeSession}
@@ -546,6 +554,12 @@ export default function App() {
               modes={effectiveModes}
               availableCommands={effectiveCommands}
               userHistory={activeUserHistory}
+              promptSnippets={ui.promptSnippets}
+              promptSnippetsSynced={ui.promptSnippetsSynced}
+              onOpenSnippetsManager={() => {
+                setSnippetsModalOpen(true);
+                void ui.refreshPromptSnippets();
+              }}
               onSend={ui.sendPrompt}
               onCancel={ui.cancelTurn}
               onSetConfig={ui.setConfigOption}
@@ -607,6 +621,15 @@ export default function App() {
           onRefreshStatus={ui.refreshStatus}
         />
       )}
+      <PromptSnippetsModal
+        open={snippetsModalOpen}
+        snippets={ui.promptSnippets}
+        synced={ui.promptSnippetsSynced}
+        syncing={ui.promptSnippetsSyncing}
+        syncError={ui.promptSnippetsSyncError}
+        onSaveSnippets={ui.savePromptSnippets}
+        onClose={() => setSnippetsModalOpen(false)}
+      />
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />
     </div>
   );

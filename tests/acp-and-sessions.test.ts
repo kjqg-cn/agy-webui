@@ -2495,9 +2495,14 @@ test('R01-06, R01-08 & R01-10: Prompt idempotency deduplicates retries, stateVer
     const ack1 = await mgr.acceptAndStartPrompt('sess-idem', 'run deploy', [], [validAtt.attachmentId], tmpDir, undefined, 'cm_retry_key_001');
     const ack2 = await mgr.acceptAndStartPrompt('sess-idem', 'run deploy', [], [validAtt.attachmentId], tmpDir, undefined, 'cm_retry_key_001');
     assert.equal(promptCalls, 1);
+    assert.equal(ack1.message.clientMessageId, 'cm_retry_key_001');
     assert.equal(ack2.message.id, ack1.message.id);
     assert.equal(ack2.stateVersion, ack1.stateVersion);
     assert.equal(ack1.stateVersion, 1);
+    assert.equal(
+      mgr.getCachedSnapshot('sess-idem')?.messages.find((m) => m.id === ack1.message.id)?.clientMessageId,
+      'cm_retry_key_001'
+    );
 
     // Finish first turn -> stateVersion advances to 2; new clientMessageId launches second prompt at stateVersion 3
     (releasePrompt as unknown as () => void)();

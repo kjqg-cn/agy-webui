@@ -5,6 +5,7 @@ dist/
 .agy-webui.token
 .agy-webui.epoch
 .agy-webui.turn-metrics.*
+.agy-webui.snippets.*
 .agy-update-*
 .agy-build-stage-*
 .agy-build-backup-*

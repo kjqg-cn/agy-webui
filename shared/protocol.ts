@@ -238,6 +238,8 @@ export type ChatBlock =
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
+  /** Client-generated idempotency key echoed on live user messages so WS delivery can confirm stalled HTTP 202s. */
+  clientMessageId?: string;
   timestamp?: string;
   completedAt?: string;
   durationMs?: number;
@@ -766,4 +768,60 @@ export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'changelog', description: '查看 CLI 更新日志', source: 'webui' },
   { name: 'update', description: '检查并更新 AGY WebUI 与 AGY CLI', source: 'webui', aliases: ['updates'] },
   { name: 'help', description: '查看 CLI 命令帮助', source: 'webui' },
+];
+
+export type PromptSnippetActionMode = 'insert' | 'send';
+
+export interface PromptSnippet {
+  id: string;
+  title: string;
+  content: string;
+  mode: PromptSnippetActionMode;
+}
+
+export interface PromptSnippetsResponse {
+  snippets: PromptSnippet[];
+  updatedAt: string | null;
+  isDefault: boolean;
+}
+
+export const PROMPT_SNIPPETS_SCHEMA_VERSION = 1;
+export const MAX_PROMPT_SNIPPETS = 50;
+export const MAX_PROMPT_SNIPPET_TITLE_CHARS = 40;
+export const MAX_PROMPT_SNIPPET_CONTENT_CHARS = 2000;
+export const MAX_PROMPT_SNIPPETS_IMPORT_BYTES = 64 * 1024;
+/** Generous raw-text parsing cap (2x compact payload limit) so pretty-printed 64 KiB exports always re-import cleanly. */
+export const MAX_PROMPT_SNIPPETS_IMPORT_RAW_BYTES = MAX_PROMPT_SNIPPETS_IMPORT_BYTES * 2;
+
+export const DEFAULT_PROMPT_SNIPPETS: readonly PromptSnippet[] = [
+  {
+    id: 'builtin_plan_only',
+    title: '先给方案不改代码',
+    content: '请先调研相关代码并给出简洁开发方案，先不要修改代码。',
+    mode: 'insert',
+  },
+  {
+    id: 'builtin_review_fix',
+    title: '按规则审查修复',
+    content: '请严格按 AGENTS.md 核实以下审查报告中的每一项问题，真问题按根因修复并补最小必要回归测试：',
+    mode: 'insert',
+  },
+  {
+    id: 'builtin_continue',
+    title: '继续推进',
+    content: '继续',
+    mode: 'send',
+  },
+  {
+    id: 'builtin_commit_msg',
+    title: '整理提交信息',
+    content: '请整理目前工作区的所有变更，输出一版精炼的提交信息（先不要提交）。',
+    mode: 'send',
+  },
+  {
+    id: 'builtin_min_verify',
+    title: '最小验证检查',
+    content: '请运行最小必要验证（lint、类型检查、相关单测与构建），并汇报实际通过与未运行的检查范围。',
+    mode: 'send',
+  },
 ];

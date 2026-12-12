@@ -104,3 +104,37 @@ export function computeMessageJumpScrollTop(input: ComputeJumpScrollTopInput): n
   const marginPx = Math.min(120, Math.max(16, Math.round(containerClientHeight * topMarginRatio)));
   return Math.max(0, Math.min(maxTop, Math.round(targetOffsetTop - marginPx)));
 }
+
+export interface ComputeCenteredScrollLeftInput {
+  itemOffsetLeft: number;
+  itemOffsetWidth: number;
+  containerClientWidth: number;
+  containerScrollWidth: number;
+}
+
+/**
+ * Computes the horizontal `scrollLeft` needed to center an active tab button
+ * inside a horizontally scrollable tab bar (e.g. `InfoModal` on mobile), using
+ * layout metrics immune to CSS transform animations and clamped to valid bounds.
+ */
+export function computeCenteredScrollLeft(input: ComputeCenteredScrollLeftInput): number {
+  const { itemOffsetLeft, itemOffsetWidth, containerClientWidth, containerScrollWidth } = input;
+  const maxLeft = Math.max(0, containerScrollWidth - containerClientWidth);
+  if (maxLeft === 0) return 0;
+  const rawLeft = itemOffsetLeft - (containerClientWidth - itemOffsetWidth) / 2;
+  return Math.max(0, Math.min(maxLeft, Math.round(rawLeft)));
+}
+
+/**
+ * Computes a safe `maxHeight` for upward-opening Composer popovers (`@`, `/`, `⚡`)
+ * so mobile soft keyboards or tall multi-line drafts never push the popover behind TopBar.
+ */
+export function computeComposerPopoverMaxHeight(
+  availableAbovePx: number,
+  preferredMaxPx: number,
+  minHeightPx = 64
+): number {
+  if (!Number.isFinite(availableAbovePx)) return preferredMaxPx;
+  const clampedAvailable = Math.max(minHeightPx, Math.floor(availableAbovePx));
+  return Math.min(preferredMaxPx, clampedAvailable);
+}

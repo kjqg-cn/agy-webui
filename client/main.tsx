@@ -48,37 +48,47 @@ if (typeof window !== 'undefined' && window.visualViewport) {
     const isCoarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
     if (!isCoarsePointer) {
-      // Desktop (pointer: fine): sync --app-height only; never treat DevTools/window resizes
+      // Desktop (pointer: fine): rely on native CSS 100dvh; never treat DevTools/window resizes
       // as a mobile virtual keyboard or force-blur active inputs.
       lastWidth = w;
       maxHeight = h;
       wasKeyboardOpen = false;
       document.documentElement.dataset.keyboardOpen = '0';
-    } else {
-      const active = document.activeElement;
-      const editableFocused = isEditableElement(active);
-
-      // Reset baseline height on orientation/width change, growth, or idle non-keyboard resizes (e.g. split-screen)
-      if (Math.abs(w - lastWidth) > 20) {
-        lastWidth = w;
-        maxHeight = h;
-      } else if (h > maxHeight || (!wasKeyboardOpen && !editableFocused)) {
-        maxHeight = h;
-      }
-
-      const heightShrank = maxHeight - h >= 120;
-      const keyboardOpen = heightShrank && (wasKeyboardOpen || editableFocused);
-      document.documentElement.dataset.keyboardOpen = keyboardOpen ? '1' : '0';
-
-      // On Android, pressing the system "hide keyboard" button often leaves stale focus on <textarea>.
-      // Blur it once the keyboard actually closes so subsequent taps never resurrect the soft keyboard.
-      if (wasKeyboardOpen && !keyboardOpen && editableFocused) {
-        active.blur();
-      }
-      wasKeyboardOpen = keyboardOpen;
+      document.documentElement.style.removeProperty('--app-height');
+      return;
     }
 
-    document.documentElement.style.setProperty('--app-height', `${h}px`);
+    const active = document.activeElement;
+    const editableFocused = isEditableElement(active);
+    const innerH = Math.round(window.innerHeight || h);
+
+    // Reset baseline height on orientation/width change, growth, or idle non-keyboard resizes (e.g. split-screen)
+    if (Math.abs(w - lastWidth) > 20) {
+      lastWidth = w;
+      maxHeight = Math.max(h, innerH);
+    } else if (Math.max(h, innerH) > maxHeight || (!wasKeyboardOpen && !editableFocused)) {
+      maxHeight = Math.max(h, innerH);
+    }
+
+    const heightShrank = maxHeight - h >= 120;
+    const keyboardOpen = editableFocused && heightShrank;
+    document.documentElement.dataset.keyboardOpen = keyboardOpen ? '1' : '0';
+
+    // On Android, pressing the system "hide keyboard" button often leaves stale focus on <textarea>.
+    // Blur it once the keyboard actually closes so subsequent taps never resurrect the soft keyboard.
+    if (wasKeyboardOpen && !heightShrank && editableFocused) {
+      active.blur();
+    }
+    wasKeyboardOpen = keyboardOpen;
+
+    // Only pin explicit pixel --app-height while a mobile virtual keyboard is actively open;
+    // when unfocused/closed (e.g. after launching a native file picker or modal), remove --app-height
+    // so CSS falls back immediately to native 100dvh and never strands Composer above a blank gap.
+    if (keyboardOpen) {
+      document.documentElement.style.setProperty('--app-height', `${h}px`);
+    } else {
+      document.documentElement.style.removeProperty('--app-height');
+    }
     if (vv.offsetTop > 0) {
       window.scrollTo(0, 0);
     }
@@ -122,6 +132,8 @@ if (typeof window !== 'undefined' && window.visualViewport) {
   window.addEventListener('focus', scheduleViewportResync);
   window.addEventListener('pageshow', scheduleViewportResync);
   window.addEventListener('agy:resync-viewport', scheduleViewportResync);
+  document.addEventListener('focusin', scheduleViewportResync);
+  document.addEventListener('focusout', scheduleViewportResync);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       scheduleViewportResync();

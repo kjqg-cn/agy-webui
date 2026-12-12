@@ -14,6 +14,7 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion, resolveProjectRoot } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
+import { SNIPPETS_FILE_NAME, SnippetStore } from './snippet-store.js';
 import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from './turn-metrics-store.js';
 import {
   reportSelfUpdateListening,
@@ -65,6 +66,9 @@ const workspaces = new WorkspaceService(config);
 const attachments = new AttachmentStore();
 const turnMetrics = new TurnMetricsStore({
   filePath: path.join(config.projectRoot, TURN_METRICS_FILE_NAME),
+});
+const snippets = new SnippetStore({
+  filePath: path.join(config.projectRoot, SNIPPETS_FILE_NAME),
 });
 const cli = new CliBridge(config);
 const acp = new AcpClient({
@@ -164,6 +168,7 @@ app.use(
     workspaces,
     sessions,
     attachments,
+    snippets,
     updates,
     bootId,
     webuiVersion,

@@ -118,6 +118,7 @@ export function TopBar({
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
   const [soundPopoverOpen, setSoundPopoverOpen] = useState(false);
+  const [ctxPopoverOpen, setCtxPopoverOpen] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     readNotificationPermission()
   );
@@ -127,8 +128,10 @@ export function TopBar({
   const logoutAbortRef = useRef<AbortController | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const [soundPopoverPos, setSoundPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const [ctxPopoverPos, setCtxPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const soundButtonRef = useRef<HTMLButtonElement | null>(null);
+  const ctxButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
@@ -158,6 +161,18 @@ export function TopBar({
     };
   }, []);
 
+  const computeCtxPopoverPos = useCallback((): { top: number; left: number } | null => {
+    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+    const rect = ctxButtonRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const popoverWidth = 288; // matches sm:w-72
+    const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
+    return {
+      top: Math.round(rect.bottom + 8),
+      left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
+    };
+  }, []);
+
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
     setPopoverPos(null);
@@ -168,22 +183,41 @@ export function TopBar({
     setSoundPopoverPos(null);
   }, []);
 
+  const closeCtxPopover = useCallback(() => {
+    setCtxPopoverOpen(false);
+    setCtxPopoverPos(null);
+  }, []);
+
   const toggleInfoPopover = useCallback(() => {
     const next = !infoPopoverOpen;
-    if (next) closeSoundPopover();
+    if (next) {
+      closeSoundPopover();
+      closeCtxPopover();
+    }
     setPopoverPos(next ? computePopoverPos() : null);
     setInfoPopoverOpen(next);
-  }, [infoPopoverOpen, computePopoverPos, closeSoundPopover]);
+  }, [infoPopoverOpen, computePopoverPos, closeSoundPopover, closeCtxPopover]);
 
   const toggleSoundPopover = useCallback(() => {
     const next = !soundPopoverOpen;
     if (next) {
       closeInfoPopover();
+      closeCtxPopover();
       setNotificationPermission(readNotificationPermission());
     }
     setSoundPopoverPos(next ? computeSoundPopoverPos() : null);
     setSoundPopoverOpen(next);
-  }, [soundPopoverOpen, computeSoundPopoverPos, closeInfoPopover]);
+  }, [soundPopoverOpen, computeSoundPopoverPos, closeInfoPopover, closeCtxPopover]);
+
+  const toggleCtxPopover = useCallback(() => {
+    const next = !ctxPopoverOpen;
+    if (next) {
+      closeInfoPopover();
+      closeSoundPopover();
+    }
+    setCtxPopoverPos(next ? computeCtxPopoverPos() : null);
+    setCtxPopoverOpen(next);
+  }, [ctxPopoverOpen, computeCtxPopoverPos, closeInfoPopover, closeSoundPopover]);
 
   useEffect(() => {
     if (!infoPopoverOpen) return;
@@ -216,6 +250,22 @@ export function TopBar({
       window.removeEventListener('resize', onResize);
     };
   }, [soundPopoverOpen, computeSoundPopoverPos, closeSoundPopover]);
+
+  useEffect(() => {
+    if (!ctxPopoverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeCtxPopover();
+    };
+    const onResize = () => {
+      setCtxPopoverPos(computeCtxPopoverPos());
+    };
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [ctxPopoverOpen, computeCtxPopoverPos, closeCtxPopover]);
 
   const closeLogoutModal = useCallback(() => {
     logoutAbortRef.current?.abort();
@@ -367,9 +417,13 @@ export function TopBar({
         <div className="flex shrink-0 items-center gap-1.5">
           {/* Context Window Indicator */}
           {contextUsage && contextUsage.size > 0 && (
-            <div
-              className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-800 dark:bg-slate-950/70 md:flex"
+            <button
+              ref={ctxButtonRef}
+              type="button"
+              onClick={toggleCtxPopover}
+              className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] transition hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900 md:flex"
               title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`}
+              aria-expanded={ctxPopoverOpen}
             >
               <span className="text-slate-500 dark:text-slate-400">CTX</span>
               <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -381,7 +435,7 @@ export function TopBar({
               <span className="font-mono text-slate-700 dark:text-slate-200">
                 {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)}
               </span>
-            </div>
+            </button>
           )}
 
           {/* 5H & 7D Quota Pills */}
@@ -512,9 +566,15 @@ export function TopBar({
         </button>
         <div className="flex shrink-0 items-center gap-2">
           {contextUsage && contextUsage.size > 0 && (
-            <span className="font-mono text-sky-500 dark:text-sky-400">
+            <button
+              type="button"
+              onClick={toggleCtxPopover}
+              className="rounded px-1 py-0.5 font-mono text-sky-500 transition hover:bg-slate-100 active:scale-[0.98] dark:text-sky-400 dark:hover:bg-slate-800"
+              aria-label="查看上下文精确用量"
+              aria-expanded={ctxPopoverOpen}
+            >
               CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
-            </span>
+            </button>
           )}
           <button
             type="button"
@@ -634,6 +694,82 @@ export function TopBar({
                   </div>
                 </>
               )}
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Portal-rendered Context Window Detail Popover (mobile tap + desktop click) */}
+      {ctxPopoverOpen &&
+        contextUsage &&
+        contextUsage.size > 0 &&
+        createPortal(
+          <div className="agy-fade-in fixed inset-0 z-50" onClick={closeCtxPopover}>
+            <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
+            <div
+              role="dialog"
+              aria-label="当前会话上下文用量"
+              onClick={(e) => e.stopPropagation()}
+              style={
+                ctxPopoverPos
+                  ? { top: `${ctxPopoverPos.top}px`, left: `${ctxPopoverPos.left}px`, right: 'auto' }
+                  : undefined
+              }
+              className="agy-pop-down fixed top-20 right-3 left-3 z-10 space-y-2.5 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-14 sm:w-72"
+            >
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  当前会话上下文用量
+                </span>
+                <button
+                  type="button"
+                  onClick={closeCtxPopover}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  aria-label="关闭上下文详情"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400">已使用比例</span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                    {contextUsage.percentage}%
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                  <div
+                    className={`h-full rounded-full transition-all ${contextBarClass(contextUsage.percentage)}`}
+                    style={{ width: `${Math.min(100, Math.max(2, contextUsage.percentage))}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1 rounded-xl bg-slate-100/90 px-3 py-2 font-mono text-[11px] tabular-nums dark:bg-slate-900/80">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-sans text-slate-500 dark:text-slate-400">已使用</span>
+                  <span className="font-medium text-slate-900 dark:text-slate-100">
+                    {contextUsage.used.toLocaleString()} tokens
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-sans text-slate-500 dark:text-slate-400">窗口上限</span>
+                  <span className="text-slate-700 dark:text-slate-200">
+                    {contextUsage.size.toLocaleString()} tokens
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-sans text-slate-500 dark:text-slate-400">剩余可用</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    {Math.max(0, contextUsage.size - contextUsage.used).toLocaleString()} tokens
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+                注：此处为模型标称上下文上限；实际自动压缩由 CLI 按各模型策略提前触发（通常低于上限）。
+              </p>
             </div>
           </div>,
           document.body

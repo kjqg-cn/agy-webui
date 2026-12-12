@@ -1078,7 +1078,7 @@ export function ChatArea({
               引用文件。
             </div>
           ) : (
-            session.messages.map((msg) => (
+            session.messages.map((msg, msgIdx) => (
               <MessageBubble
                 key={msg.id}
                 sessionId={session.sessionId}
@@ -1086,6 +1086,11 @@ export function ChatArea({
                 cwd={session.cwd}
                 clockOffsetMs={clockOffsetMs}
                 isGitRepo={isGitRepo}
+                canRunLiveThoughts={Boolean(
+                  session.isRunning &&
+                    !session.hasNewerMessages &&
+                    msgIdx === session.messages.length - 1
+                )}
                 onOpenFile={onOpenFile}
                 onOpenGitDiff={onOpenGitDiff}
                 onPreviewImage={onPreviewImage}
@@ -1211,6 +1216,7 @@ const MessageBubble = React.memo(function MessageBubble({
   cwd,
   clockOffsetMs,
   isGitRepo,
+  canRunLiveThoughts,
   onOpenFile,
   onOpenGitDiff,
   onPreviewImage,
@@ -1220,6 +1226,7 @@ const MessageBubble = React.memo(function MessageBubble({
   cwd: string;
   clockOffsetMs: number;
   isGitRepo: boolean;
+  canRunLiveThoughts: boolean;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onOpenGitDiff?: (filePath: string) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
@@ -1370,7 +1377,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
   return (
     <div data-message-id={message.id} className="space-y-2.5 rounded-2xl">
-      {message.blocks.map((block) => {
+      {message.blocks.map((block, blockIdx) => {
         if (block.kind === 'thought') {
           return (
             <ThoughtCard
@@ -1379,6 +1386,7 @@ const MessageBubble = React.memo(function MessageBubble({
               startedAt={block.startedAt}
               completedAt={block.completedAt}
               durationMs={block.durationMs}
+              canBeLive={canRunLiveThoughts && blockIdx === message.blocks.length - 1}
               clockOffsetMs={clockOffsetMs}
             />
           );
@@ -1520,16 +1528,18 @@ const ThoughtCard = React.memo(function ThoughtCard({
   startedAt,
   completedAt,
   durationMs,
+  canBeLive,
   clockOffsetMs,
 }: {
   text: string;
   startedAt?: string;
   completedAt?: string;
   durationMs?: number;
+  canBeLive: boolean;
   clockOffsetMs: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const isThoughtRunning = Boolean(startedAt && !completedAt && durationMs === undefined);
+  const isThoughtRunning = Boolean(canBeLive && startedAt && !completedAt && durationMs === undefined);
   const thoughtDurationLabel = !isThoughtRunning ? formatDuration(durationMs) : '';
   const thoughtTimingTitle =
     startedAt && completedAt

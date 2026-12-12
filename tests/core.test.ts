@@ -12,6 +12,8 @@ import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { api, ApiError } from '../client/lib/api.js';
 import {
+  computeCenteredScrollLeft,
+  computeComposerPopoverMaxHeight,
   computeMessageJumpScrollTop,
   resolveNextChatPinnedState,
   resolvePrependScrollAction,
@@ -56,6 +58,7 @@ import {
   formatLiveDuration,
   formatMessageTime,
   formatResetCountdown,
+  formatTokens,
   LEGACY_SOUND_STORAGE_KEY,
   NOTIFICATION_VOLUME_STORAGE_KEY,
   notificationVolumeToGain,
@@ -67,6 +70,25 @@ import {
   writeStoredDesktopNotificationEnabled,
   writeStoredNotificationVolume,
 } from '../client/lib/format.js';
+import {
+  cloneDefaultPromptSnippets,
+  executeSnippetsRefresh,
+  executeSnippetsSave,
+  insertSnippetAtCursor,
+  measureCanonicalSnippetsBytes,
+  mergeImportedSnippets,
+  parseSnippetsImportJson,
+  PROMPT_SNIPPETS_STORAGE_KEY,
+  readCachedPromptSnippets,
+  readCachedPromptSnippetsState,
+  resolveSnippetClickBehavior,
+  resolveSnippetsServerReconcile,
+  selectQuickSlashCommands,
+  serializeSnippetsExport,
+  SnippetsSyncCoordinator,
+  writeCachedPromptSnippets,
+  type SnippetsSyncHost,
+} from '../client/lib/promptSnippets.js';
 import {
   applySessionListRefresh,
   applySessionRead,
@@ -89,10 +111,21 @@ import {
   mergeNewerMessagesPage,
   mergeOlderMessagesPage,
   mergeReturnToLatestSnapshot,
+  shouldApplyRunningFromPromptAck,
   type ClientSessionSnapshot,
 } from '../client/lib/sessionWindow.js';
 import { extractTurnChangedFiles, isCompletedMutatingTool } from '../client/lib/turnChanges.js';
-import type { ChatBlock, ChatMessage, SessionMessagesPage, ToolCallItem } from '../shared/protocol.js';
+import {
+  DEFAULT_PROMPT_SNIPPETS,
+  MAX_PROMPT_SNIPPETS,
+  MAX_PROMPT_SNIPPETS_IMPORT_BYTES,
+  SessionStateVersionTracker,
+  type ChatBlock,
+  type ChatMessage,
+  type PromptSnippet,
+  type SessionMessagesPage,
+  type ToolCallItem,
+} from '../shared/protocol.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
   AuthService,
@@ -117,6 +150,7 @@ import {
   compileGoStyleRegex,
   evaluateCliPermission,
   extractCliPermissionRules,
+  mapApprovalModeToAcpModeId,
   type CliPermissionRules,
 } from '../server/permission-policy.js';
 import {
@@ -133,7 +167,13 @@ import {
   splitInlineCodeSegments,
 } from '../client/lib/infoParsers.js';
 import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js';
-import { SessionManager } from '../server/session-manager.js';
+import { applyAcpSessionUpdate, SessionManager } from '../server/session-manager.js';
+import {
+  SNIPPETS_FILE_NAME,
+  SnippetStore,
+  SnippetStoreError,
+  validatePromptSnippetsInput,
+} from '../server/snippet-store.js';
 import {
   hashPromptText,
   TURN_METRICS_FILE_NAME,
@@ -1856,6 +1896,11 @@ test('Message timing formatters and TurnMetricsStore (zero-plaintext, LRU evicti
   assert.equal(formatLiveDuration(0), '0s');
   assert.equal(formatLiveDuration(999), '0s');
   assert.equal(formatLiveDuration(12_300), '12s');
+  assert.equal(formatTokens(1_048_576), '1M');
+  assert.equal(formatTokens(2_097_152), '2M');
+  assert.equal(formatTokens(1_000_000), '1M');
+  assert.equal(formatTokens(1_500_000), '1.5M');
+  assert.equal(formatTokens(432_700), '432.7K');
 
   // 2. Message timestamp formatting (same day, cross-day same year, cross-year)
   const refNow = new Date(2026, 11, 3, 19, 30, 0).getTime();
@@ -4786,5 +4831,1093 @@ test('R38-04: mergeSessionUserHistory preserves chronological order in detached 
       { hasNewerMessages: false }
     ),
     ['prompt 61', 'prompt 63', 'prompt 65', 'prompt 90', 'prompt 91']
+  );
+});
+
+test('P2-6: mapApprovalModeToAcpModeId maps native auto mode alongside existing modes', () => {
+  assert.equal(mapApprovalModeToAcpModeId('auto'), 'auto');
+  assert.equal(mapApprovalModeToAcpModeId('AUTO'), 'auto');
+  assert.equal(mapApprovalModeToAcpModeId('auto-edit'), 'accept-edits');
+  assert.equal(mapApprovalModeToAcpModeId('accept-edits'), 'accept-edits');
+  assert.equal(mapApprovalModeToAcpModeId('plan'), 'plan');
+  assert.equal(mapApprovalModeToAcpModeId('default'), null);
+  assert.equal(mapApprovalModeToAcpModeId('unknown'), null);
+  assert.equal(mapApprovalModeToAcpModeId(undefined), null);
+});
+
+test('P2-6: promptSnippets helpers cover cache, JSON import/export, merge/replace, cursor insert, safe send, and quick slash selection', () => {
+  // 1. Storage cache round-trip, corrupt fallback, and explicit empty array preservation
+  const backing = new Map<string, string>();
+  const mockStorage: Pick<Storage, 'getItem' | 'setItem'> = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+  };
+  assert.deepEqual(readCachedPromptSnippets(mockStorage), cloneDefaultPromptSnippets());
+
+  backing.set(PROMPT_SNIPPETS_STORAGE_KEY, '{corrupt json');
+  assert.deepEqual(readCachedPromptSnippets(mockStorage), cloneDefaultPromptSnippets());
+
+  writeCachedPromptSnippets([], mockStorage);
+  assert.deepEqual(readCachedPromptSnippets(mockStorage), []);
+
+  const custom: PromptSnippet[] = [
+    { id: 'custom_1', title: '跑单测', content: '请运行最小单测并汇报结果。', mode: 'send' },
+    { id: 'custom_2', title: '查根因', content: '先定位根因再修代码：\n', mode: 'insert' },
+  ];
+  writeCachedPromptSnippets(custom, mockStorage);
+  assert.deepEqual(readCachedPromptSnippets(mockStorage), custom);
+
+  // 2. JSON export & import (both envelope and bare array, validation, skipping, truncation, >64KB rejection)
+  const exported = serializeSnippetsExport(custom);
+  const parsedEnvelope = parseSnippetsImportJson(exported);
+  assert.equal(parsedEnvelope.ok, true);
+  if (parsedEnvelope.ok) {
+    assert.deepEqual(parsedEnvelope.snippets, custom);
+    assert.equal(parsedEnvelope.skippedCount, 0);
+    assert.equal(parsedEnvelope.truncatedCount, 0);
+  }
+
+  const parsedMixed = parseSnippetsImportJson(
+    JSON.stringify([
+      { title: '无 mode 默认 insert', content: 'hello' },
+      { title: '', content: 'invalid empty title', mode: 'insert' },
+      { title: 'bad\0nul', content: 'nope', mode: 'send' },
+      { title: '坏 mode', content: 'hello', mode: 'exec' },
+      { id: 's_ok', title: '正常直发', content: '继续', mode: 'send' },
+    ])
+  );
+  assert.equal(parsedMixed.ok, true);
+  if (parsedMixed.ok) {
+    assert.equal(parsedMixed.snippets.length, 2);
+    assert.equal(parsedMixed.snippets[0].mode, 'insert');
+    assert.equal(parsedMixed.snippets[1].id, 's_ok');
+    assert.equal(parsedMixed.skippedCount, 3);
+  }
+
+  assert.equal(parseSnippetsImportJson('   ').ok, false);
+  assert.equal(parseSnippetsImportJson('{not json').ok, false);
+  assert.equal(parseSnippetsImportJson(JSON.stringify([{ title: '', content: '' }])).ok, false);
+  assert.equal(
+    parseSnippetsImportJson(JSON.stringify([{ title: 'big', content: 'x'.repeat(MAX_PROMPT_SNIPPETS_IMPORT_BYTES + 10) }])).ok,
+    false
+  );
+
+  const overCap = Array.from({ length: MAX_PROMPT_SNIPPETS + 5 }, (_, i) => ({
+    id: `imp_${i}`,
+    title: `T${i}`,
+    content: `C${i}`,
+    mode: 'insert' as const,
+  }));
+  const parsedOverCap = parseSnippetsImportJson(JSON.stringify(overCap));
+  assert.equal(parsedOverCap.ok, true);
+  if (parsedOverCap.ok) {
+    assert.equal(parsedOverCap.snippets.length, MAX_PROMPT_SNIPPETS);
+    assert.equal(parsedOverCap.truncatedCount, 5);
+  }
+
+  // 3. Merge vs replace strategies
+  const merged = mergeImportedSnippets(
+    custom,
+    [
+      { id: 'dup_new_id', title: '跑单测', content: '请运行最小单测并汇报结果。', mode: 'send' },
+      { id: 'custom_1', title: '不同内容同 ID', content: '重新分配 ID', mode: 'insert' },
+    ],
+    'merge'
+  );
+  assert.equal(merged.addedCount, 1);
+  assert.equal(merged.skippedDuplicates, 1);
+  assert.equal(merged.snippets.length, 3);
+  assert.notEqual(merged.snippets[2].id, 'custom_1');
+
+  const replaced = mergeImportedSnippets(custom, overCap, 'replace');
+  assert.equal(replaced.snippets.length, MAX_PROMPT_SNIPPETS);
+  assert.equal(replaced.truncatedCount, 5);
+
+  // 4. Cursor insertion & selection replacement
+  assert.deepEqual(insertSnippetAtCursor('hello world', 5, 5, ' AGY'), {
+    nextText: 'hello AGY world',
+    caretPos: 9,
+  });
+  assert.deepEqual(insertSnippetAtCursor('hello world', 6, 11, 'WebUI'), {
+    nextText: 'hello WebUI',
+    caretPos: 11,
+  });
+  assert.deepEqual(insertSnippetAtCursor('abc', -5, 99, 'XYZ'), {
+    nextText: 'XYZ',
+    caretPos: 3,
+  });
+
+  // 5. Safe send downgrade when draft text, attachments, or forceInsert are present
+  assert.equal(resolveSnippetClickBehavior({ mode: 'insert' }, '', 0, false), 'insert');
+  assert.equal(resolveSnippetClickBehavior({ mode: 'send' }, '', 0, false), 'send');
+  assert.equal(resolveSnippetClickBehavior({ mode: 'send' }, '   ', 0, false), 'send');
+  assert.equal(resolveSnippetClickBehavior({ mode: 'send' }, '草稿', 0, false), 'insert');
+  assert.equal(resolveSnippetClickBehavior({ mode: 'send' }, '', 1, false), 'insert');
+  assert.equal(resolveSnippetClickBehavior({ mode: 'send' }, '', 0, true), 'insert');
+
+  // 6. Quick slash command priority selection
+  const quick = selectQuickSlashCommands(
+    [
+      { name: 'help', description: 'Help', source: 'webui' },
+      { name: 'unknown_extra', description: 'Other', source: 'acp' },
+      { name: 'plan', description: 'Plan', source: 'acp' },
+      { name: 'compact', description: 'Compact', source: 'acp' },
+      { name: 'usage', description: 'Usage', source: 'webui' },
+    ],
+    3
+  );
+  assert.deepEqual(
+    quick.map((c) => c.name),
+    ['compact', 'plan', 'usage']
+  );
+});
+
+test('P2-6: SnippetStore atomic persistence & GET/PUT /api/snippets validation + Cookie CSRF enforcement', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-snippets-'));
+  try {
+    const filePath = path.join(tmpDir, SNIPPETS_FILE_NAME);
+    const store = new SnippetStore({ filePath });
+
+    // 1. Default state before first save
+    const initial = store.getSnippets();
+    assert.equal(initial.isDefault, true);
+    assert.equal(initial.updatedAt, null);
+    assert.equal(initial.snippets.length, DEFAULT_PROMPT_SNIPPETS.length);
+
+    // 2. Atomic save & reload across new SnippetStore instance
+    const saved = store.saveSnippets([
+      { id: 'team_review', title: '代码审查', content: '请检查安全与边界条件。', mode: 'insert' },
+    ]);
+    assert.equal(saved.isDefault, false);
+    assert.ok(saved.updatedAt);
+    const reloaded = new SnippetStore({ filePath });
+    assert.equal(reloaded.getSnippets().isDefault, false);
+    assert.deepEqual(reloaded.getSnippets().snippets, saved.snippets);
+
+    // 3. Explicit empty list persists distinctly from defaults
+    reloaded.saveSnippets([]);
+    const reloadedEmpty = new SnippetStore({ filePath });
+    assert.equal(reloadedEmpty.getSnippets().isDefault, false);
+    assert.deepEqual(reloadedEmpty.getSnippets().snippets, []);
+
+    // 4. Corrupt file degrades gracefully to defaults
+    const corruptPath = path.join(tmpDir, 'corrupt.json');
+    await fs.writeFile(corruptPath, '{bad json', 'utf8');
+    const corruptStore = new SnippetStore({ filePath: corruptPath });
+    assert.equal(corruptStore.getSnippets().isDefault, true);
+
+    // 5. Disk write failure throws 500 SnippetStoreError without mutating in-memory state
+    const dirTarget = path.join(tmpDir, 'dir-as-file');
+    await fs.mkdir(dirTarget, { recursive: true });
+    const failingStore = new SnippetStore({ filePath: dirTarget });
+    assert.throws(
+      () => failingStore.saveSnippets([{ id: 's1', title: 'T', content: 'C', mode: 'insert' }]),
+      (err: unknown) => err instanceof SnippetStoreError && err.statusCode === 500
+    );
+    assert.equal(failingStore.getSnippets().isDefault, true);
+
+    // 6. Strict input validation errors (400 & 413)
+    assert.throws(
+      () => validatePromptSnippetsInput('not-an-array'),
+      (err: unknown) => err instanceof SnippetStoreError && err.statusCode === 400
+    );
+    assert.throws(
+      () => validatePromptSnippetsInput([{ title: 'ok', content: 'ok', mode: 'bad' }]),
+      (err: unknown) => err instanceof SnippetStoreError && err.statusCode === 400
+    );
+    const oversizedPayload = Array.from({ length: 40 }, (_, i) => ({
+      id: `big_${i}`,
+      title: `Big ${i}`,
+      content: 'a'.repeat(1900),
+      mode: 'insert' as const,
+    }));
+    assert.throws(
+      () => validatePromptSnippetsInput(oversizedPayload),
+      (err: unknown) => err instanceof SnippetStoreError && err.statusCode === 413
+    );
+
+    // 7. End-to-end HTTP routes: Auth + GET + PUT + Cookie CSRF enforcement
+    const routeFilePath = path.join(tmpDir, 'route-snippets.json');
+    const routeStore = new SnippetStore({ filePath: routeFilePath });
+    const token = 'p26-strong-secret-token-123456';
+    const auth = new AuthService(token);
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: {
+          agySettingsPath: '',
+          processPerSession: false,
+          allowedOrigins: [],
+          trustProxy: 'loopback',
+        } as unknown as ServerConfig,
+        auth,
+        acp: { getStatus: () => ({ connected: true, serverName: 'Test', version: '1.0', stderrTail: [] }) } as never,
+        cli: {
+          getVersion: async () => '1.0',
+          getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+        } as never,
+        workspaces: { listTrusted: () => [] } as never,
+        sessions: { getLearnedDefaults: () => ({ configOptions: null, modes: null }) } as never,
+        snippets: routeStore,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+      const cookieHeader = `agy_webui_session=${auth.createSessionCookieValue()}`;
+
+      // Unauthenticated -> 401
+      const unauth = await fetch(`${base}/api/snippets`);
+      assert.equal(unauth.status, 401);
+
+      // Authenticated GET -> defaults
+      const getInit = await fetch(`${base}/api/snippets`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(getInit.status, 200);
+      const initBody = (await getInit.json()) as { isDefault: boolean; snippets: PromptSnippet[] };
+      assert.equal(initBody.isDefault, true);
+      assert.equal(initBody.snippets.length, DEFAULT_PROMPT_SNIPPETS.length);
+
+      // Cross-origin Cookie PUT -> 403 CSRF rejection
+      const csrfRes = await fetch(`${base}/api/snippets`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookieHeader,
+          Origin: 'https://evil.example.com',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          snippets: [{ id: 'evil', title: 'Evil', content: 'bad', mode: 'send' }],
+        }),
+      });
+      assert.equal(csrfRes.status, 403);
+      assert.equal(routeStore.getSnippets().isDefault, true);
+
+      // Same-origin Cookie PUT -> 200 persisted
+      const okPut = await fetch(`${base}/api/snippets`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookieHeader,
+          Origin: base,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          snippets: [{ id: 's_mobile', title: '手机确认', content: '继续执行并跑完验证。', mode: 'send' }],
+        }),
+      });
+      assert.equal(okPut.status, 200);
+      const putBody = (await okPut.json()) as { isDefault: boolean; snippets: PromptSnippet[] };
+      assert.equal(putBody.isDefault, false);
+      assert.equal(putBody.snippets[0].id, 's_mobile');
+
+      // Invalid PUT payload -> 400
+      const badPut = await fetch(`${base}/api/snippets`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snippets: [{ title: '', content: 'x', mode: 'insert' }] }),
+      });
+      assert.equal(badPut.status, 400);
+
+      // Oversized PUT payload -> 413
+      const bigPut = await fetch(`${base}/api/snippets`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snippets: oversizedPayload }),
+      });
+      assert.equal(bigPut.status, 413);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Mobile thought-timer fixes & InfoModal active-tab horizontal centering', () => {
+  // 1. mergeIncomingSessionSnapshot discards stale preservedOlder prefix when pre-disconnect unclosed thought/tool exists
+  const mkSnap = (messages: ChatMessage[], hasMoreMessages = true): ClientSessionSnapshot => ({
+    sessionId: 'sess-mobile',
+    cwd: 'D:/repo',
+    title: 'Mobile',
+    isRunning: false,
+    usage: null,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    messages,
+    totalMessages: 20,
+    hasMoreMessages,
+    hasNewerMessages: false,
+    pendingPermissions: [],
+    pendingElicitations: [],
+    lastError: null,
+    bootId: 'boot-1',
+  });
+  const staleThoughtAssistant: ChatMessage = {
+    id: 'm17',
+    role: 'assistant',
+    blocks: [
+      { id: 't1', kind: 'thought', text: 'thinking...', startedAt: '2026-12-12T03:00:00.000Z' },
+    ],
+  };
+  const cleanOlderAssistant: ChatMessage = {
+    id: 'm17',
+    role: 'assistant',
+    blocks: [
+      {
+        id: 't1',
+        kind: 'thought',
+        text: 'done thinking',
+        startedAt: '2026-12-12T03:00:00.000Z',
+        completedAt: '2026-12-12T03:00:05.000Z',
+        durationMs: 5000,
+      },
+    ],
+  };
+  const m18: ChatMessage = { id: 'm18', role: 'user', blocks: [{ id: 'u18', kind: 'text', text: 'next' }] };
+  const m19: ChatMessage = { id: 'm19', role: 'assistant', blocks: [{ id: 'a19', kind: 'text', text: 'reply' }] };
+
+  const staleMerged = mergeIncomingSessionSnapshot(
+    mkSnap([staleThoughtAssistant, m18, m19]),
+    mkSnap([m18, m19], true)
+  );
+  assert.deepEqual(
+    staleMerged.messages.map((m) => m.id),
+    ['m18', 'm19'],
+    'Pre-disconnect prefix with unclosed thought timer must not be preserved across reconnect'
+  );
+
+  const cleanMerged = mergeIncomingSessionSnapshot(
+    mkSnap([cleanOlderAssistant, m18, m19]),
+    mkSnap([m18, m19], true)
+  );
+  assert.deepEqual(
+    cleanMerged.messages.map((m) => m.id),
+    ['m17', 'm18', 'm19'],
+    'Finalized older history prefix should still be preserved seamlessly'
+  );
+
+  // 2. applyAcpSessionUpdate never attaches orphan thought startedAt when activeTurn is null
+  const idleState = {
+    sessionId: 'sess-orphan',
+    cwd: 'D:/repo',
+    title: 'Test',
+    isRunning: false,
+    isReplaying: false,
+    silentRehydrate: false,
+    stateVersion: 1,
+    lastActiveAt: Date.now(),
+    activePromptCount: 0,
+    activeTurn: null,
+    turnStartedAt: null,
+    usage: null,
+    configOptions: [],
+    modes: null,
+    acpCommands: [],
+    messages: [] as ChatMessage[],
+    pendingLocalPromptTexts: [],
+    pendingPermissions: new Map(),
+    pendingElicitations: new Map(),
+    subscribers: new Set(),
+    lastError: null,
+  };
+  applyAcpSessionUpdate(idleState as never, {
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'late chunk without activeTurn' },
+  });
+  const orphanBlk = idleState.messages[0]?.blocks[0];
+  assert.ok(orphanBlk && orphanBlk.kind === 'thought');
+  assert.equal(orphanBlk.startedAt, undefined);
+
+  // 3. computeCenteredScrollLeft centers active InfoModal tab and clamps to valid scroll bounds
+  assert.equal(
+    computeCenteredScrollLeft({
+      itemOffsetLeft: 0,
+      itemOffsetWidth: 96,
+      containerClientWidth: 320,
+      containerScrollWidth: 900,
+    }),
+    0
+  );
+  assert.equal(
+    computeCenteredScrollLeft({
+      itemOffsetLeft: 500,
+      itemOffsetWidth: 80,
+      containerClientWidth: 320,
+      containerScrollWidth: 900,
+    }),
+    380
+  );
+  assert.equal(
+    computeCenteredScrollLeft({
+      itemOffsetLeft: 840,
+      itemOffsetWidth: 60,
+      containerClientWidth: 320,
+      containerScrollWidth: 900,
+    }),
+    580
+  );
+  assert.equal(
+    computeCenteredScrollLeft({
+      itemOffsetLeft: 200,
+      itemOffsetWidth: 60,
+      containerClientWidth: 1000,
+      containerScrollWidth: 900,
+    }),
+    0
+  );
+
+  // 4. computeComposerPopoverMaxHeight clamps upward popovers to visible height above Composer
+  assert.equal(computeComposerPopoverMaxHeight(600, 240), 240);
+  assert.equal(computeComposerPopoverMaxHeight(165.8, 240), 165);
+  assert.equal(computeComposerPopoverMaxHeight(40, 240), 64);
+  assert.equal(computeComposerPopoverMaxHeight(Number.NaN, 256), 256);
+});
+
+test('api.sendPrompt distinguishes external WS-confirmation abort from internal timeout', async () => {
+  const g = globalThis as unknown as {
+    window?: unknown;
+    fetch?: typeof fetch;
+  };
+  const origWindow = g.window;
+  const origFetch = g.fetch;
+  g.window = globalThis;
+
+  try {
+    g.fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        sig?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })) as typeof fetch;
+
+    // 1. Internal timeout -> surfaces user-facing timeout message
+    await assert.rejects(
+      () => api.sendPrompt('sess-1', { text: 'hello', clientMessageId: 'cm_timeout_test' }, 30),
+      /发送超时，服务器未响应/
+    );
+
+    // 2. External AbortSignal (e.g. WS already confirmed clientMessageId) -> aborts immediately as AbortError
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 15);
+    await assert.rejects(
+      () => api.sendPrompt('sess-1', { text: 'hello', clientMessageId: 'cm_ws_confirmed' }, 5_000, ac.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+    );
+  } finally {
+    if (origWindow === undefined) {
+      delete g.window;
+    } else {
+      g.window = origWindow;
+    }
+    if (origFetch === undefined) {
+      delete g.fetch;
+    } else {
+      g.fetch = origFetch;
+    }
+  }
+});
+
+test('R41-01, R41-02, R41-03 & R41-04: pendingSync migration, snippet read/write coordination, completed-snapshot WS ACK guard, and 64 KiB / empty round-trip import', () => {
+  // R41-01: local fallback edits saved during backend 404 preserve pendingSync and migrate instead of getting wiped
+  const backing = new Map<string, string>();
+  const storage: Pick<Storage, 'getItem' | 'setItem'> = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => {
+      backing.set(k, v);
+    },
+  };
+  const localEdited: PromptSnippet[] = [
+    { id: 'loc_1', title: '离线新增', content: '升级前本地保存的短语', mode: 'insert' },
+  ];
+  writeCachedPromptSnippets(localEdited, storage, { pendingSync: true });
+  const loadedState = readCachedPromptSnippetsState(storage);
+  assert.equal(loadedState.pendingSync, true);
+  assert.deepEqual(loadedState.snippets, localEdited);
+
+  // Server recovers with default list -> must push local edits (and also supports explicit empty [])
+  const migrateDefault = resolveSnippetsServerReconcile(
+    { snippets: cloneDefaultPromptSnippets(), isDefault: true },
+    loadedState
+  );
+  assert.equal(migrateDefault.action, 'push_local');
+  assert.deepEqual(migrateDefault.snippets, localEdited);
+
+  const migrateEmpty = resolveSnippetsServerReconcile(
+    { snippets: cloneDefaultPromptSnippets(), isDefault: true },
+    { snippets: [], pendingSync: true }
+  );
+  assert.equal(migrateEmpty.action, 'push_local');
+  assert.deepEqual(migrateEmpty.snippets, []);
+
+  // Server already has custom snippets from another device -> merges both without dropping either side
+  const serverCustom: PromptSnippet[] = [
+    { id: 'srv_1', title: '桌面新增', content: '另一台设备保存的短语', mode: 'send' },
+  ];
+  const migrateMerge = resolveSnippetsServerReconcile(
+    { snippets: serverCustom, isDefault: false },
+    loadedState
+  );
+  assert.equal(migrateMerge.action, 'push_local');
+  assert.deepEqual(
+    migrateMerge.snippets.map((s) => s.title),
+    ['桌面新增', '离线新增']
+  );
+
+  // Non-pending local cache accepts authoritative server state
+  writeCachedPromptSnippets(localEdited, storage, { pendingSync: false });
+  assert.equal(readCachedPromptSnippetsState(storage).pendingSync, false);
+  const useServer = resolveSnippetsServerReconcile(
+    { snippets: serverCustom, isDefault: false },
+    readCachedPromptSnippetsState(storage)
+  );
+  assert.equal(useServer.action, 'use_server');
+  assert.deepEqual(useServer.snippets, serverCustom);
+
+  // R41-02: visibilitychange GET cannot overlap or invalidate an in-flight PUT, and stale GET cannot overwrite newer PUT
+  const coord = new SnippetsSyncCoordinator();
+  const readBeforeSave = coord.beginRefresh();
+  assert.ok(readBeforeSave);
+  const save1 = coord.beginSave();
+  assert.ok(save1);
+  // Overlapping visibilitychange refresh during in-flight PUT is skipped
+  assert.equal(coord.beginRefresh(), null);
+  // Overlapping second PUT during in-flight PUT is also rejected (single-writer lock, R42-02)
+  assert.equal(coord.beginSave('save'), null);
+  // Earlier GET is invalidated even after save finishes
+  assert.equal(coord.canCommitRefresh(readBeforeSave), false);
+  assert.equal(coord.canCommitSave(save1), true);
+  coord.finishSave(save1);
+  assert.equal(coord.canCommitRefresh(readBeforeSave), false);
+  // Fresh GET after save completes is allowed
+  const readAfterSave = coord.beginRefresh();
+  assert.ok(readAfterSave);
+  assert.equal(coord.canCommitRefresh(readAfterSave), true);
+
+  // R41-03: WS-confirmed prompt (completed snapshot or live delta) never re-marks session as running
+  const tracker = new SessionStateVersionTracker();
+  assert.equal(tracker.shouldApplySnapshot('sess-done', 3, 'boot-1'), true);
+  assert.equal(
+    shouldApplyRunningFromPromptAck(tracker, 'sess-done', {
+      fromWs: true,
+      stateVersion: 3,
+      bootId: 'boot-1',
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplyRunningFromPromptAck(tracker, 'sess-done', {
+      fromWs: true,
+      stateVersion: undefined,
+      bootId: 'boot-1',
+    }),
+    false
+  );
+  // Stale HTTP ACK is rejected while strictly newer HTTP ACK still succeeds
+  assert.equal(
+    shouldApplyRunningFromPromptAck(tracker, 'sess-done', {
+      fromWs: false,
+      stateVersion: 2,
+      bootId: 'boot-1',
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplyRunningFromPromptAck(tracker, 'sess-done', {
+      fromWs: false,
+      stateVersion: 4,
+      bootId: 'boot-1',
+    }),
+    true
+  );
+
+  // R41-04: near-64 KiB server-valid exported JSON (pretty-printed > 64 KiB) and explicit empty [] both re-import cleanly
+  const nearCapList: PromptSnippet[] = Array.from({ length: 34 }, (_, i) => ({
+    id: `near_${i}`,
+    title: `T${i}`,
+    content: 'a'.repeat(1865),
+    mode: 'insert',
+  }));
+  const compactBytes = measureCanonicalSnippetsBytes(nearCapList);
+  assert.ok(compactBytes <= MAX_PROMPT_SNIPPETS_IMPORT_BYTES, `expected compact ${compactBytes} <= 65536`);
+  assert.doesNotThrow(() => validatePromptSnippetsInput(nearCapList));
+  const prettyExport = serializeSnippetsExport(nearCapList);
+  assert.ok(
+    new TextEncoder().encode(prettyExport).length > MAX_PROMPT_SNIPPETS_IMPORT_BYTES,
+    'pretty export with metadata/indentation should exceed 64 KiB raw bytes'
+  );
+  const reimportedNearCap = parseSnippetsImportJson(prettyExport);
+  assert.equal(reimportedNearCap.ok, true);
+  if (reimportedNearCap.ok) {
+    assert.deepEqual(reimportedNearCap.snippets, nearCapList);
+  }
+
+  // Canonical payload genuinely exceeding 64 KiB is still rejected
+  const overCanonicalBytesList: PromptSnippet[] = Array.from({ length: 36 }, (_, i) => ({
+    id: `over_${i}`,
+    title: `O${i}`,
+    content: 'b'.repeat(1900),
+    mode: 'insert',
+  }));
+  assert.ok(measureCanonicalSnippetsBytes(overCanonicalBytesList) > MAX_PROMPT_SNIPPETS_IMPORT_BYTES);
+  assert.equal(parseSnippetsImportJson(serializeSnippetsExport(overCanonicalBytesList)).ok, false);
+
+  // Explicit empty list export & bare [] are accepted for replace-mode restore
+  const emptyExportParsed = parseSnippetsImportJson(serializeSnippetsExport([]));
+  assert.equal(emptyExportParsed.ok, true);
+  if (emptyExportParsed.ok) {
+    assert.deepEqual(emptyExportParsed.snippets, []);
+    assert.deepEqual(mergeImportedSnippets(localEdited, emptyExportParsed.snippets, 'replace').snippets, []);
+  }
+  const bareEmptyParsed = parseSnippetsImportJson('[]');
+  assert.equal(bareEmptyParsed.ok, true);
+});
+
+test('R42-01, R42-02 & R43-01: auto-migration preserves pending local snippets on overflow, serializes writes, and reconciles incremental edits during pendingSync/conflict', async () => {
+  const mkItem = (id: string, title: string, content = `content-${id}`): PromptSnippet => ({
+    id,
+    title,
+    content,
+    mode: 'insert',
+  });
+
+  const makeHarness = (
+    initialLocal: PromptSnippet[],
+    initialPending: boolean,
+    initialServer: PromptSnippet[],
+    serverIsDefault = false
+  ) => {
+    const backing = new Map<string, string>();
+    const storage: Pick<Storage, 'getItem' | 'setItem'> = {
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => {
+        backing.set(k, v);
+      },
+    };
+    writeCachedPromptSnippets(initialLocal, storage, { pendingSync: initialPending });
+
+    const coordinator = new SnippetsSyncCoordinator();
+    const state = {
+      snippets: initialLocal.map((s) => ({ ...s })),
+      pendingSync: initialPending,
+      synced: !initialPending,
+      syncing: false,
+      syncError: null as string | null,
+      unauthorized: false,
+    };
+    let serverSnippets = initialServer.map((s) => ({ ...s }));
+    let isDefault = serverIsDefault;
+    const putCalls: PromptSnippet[][] = [];
+
+    let getImpl: () => Promise<{ snippets: PromptSnippet[]; updatedAt: string | null; isDefault: boolean }> =
+      async () => ({
+        snippets: serverSnippets.map((s) => ({ ...s })),
+        updatedAt: isDefault ? null : '2026-12-12T12:00:00.000Z',
+        isDefault,
+      });
+
+    let putImpl: (
+      next: PromptSnippet[]
+    ) => Promise<{ snippets: PromptSnippet[]; updatedAt: string | null; isDefault: boolean }> = async (
+      next
+    ) => {
+      putCalls.push(next.map((s) => ({ ...s })));
+      serverSnippets = next.map((s) => ({ ...s }));
+      isDefault = false;
+      return {
+        snippets: serverSnippets.map((s) => ({ ...s })),
+        updatedAt: '2026-12-12T12:00:01.000Z',
+        isDefault: false,
+      };
+    };
+
+    const host: SnippetsSyncHost = {
+      coordinator,
+      getSnippets: () => getImpl(),
+      saveSnippets: (next) => putImpl(next),
+      readLocalState: () => readCachedPromptSnippetsState(storage),
+      getCurrentState: () => ({ snippets: state.snippets, pendingSync: state.pendingSync }),
+      commitSynced: (next) => {
+        state.snippets = next.map((s) => ({ ...s }));
+        state.pendingSync = false;
+        state.synced = true;
+        state.syncError = null;
+        writeCachedPromptSnippets(next, storage, { pendingSync: false });
+      },
+      commitLocalFallback: (next) => {
+        state.snippets = next.map((s) => ({ ...s }));
+        state.pendingSync = true;
+        state.synced = false;
+        state.syncError = null;
+        writeCachedPromptSnippets(next, storage, { pendingSync: true });
+      },
+      commitConflict: (localSnippets, errorMessage) => {
+        state.snippets = localSnippets.map((s) => ({ ...s }));
+        state.pendingSync = true;
+        state.synced = false;
+        state.syncError = errorMessage;
+        writeCachedPromptSnippets(localSnippets, storage, { pendingSync: true });
+      },
+      markUnsynced: (preservePending = false) => {
+        if (preservePending) state.pendingSync = true;
+        state.synced = false;
+      },
+      setSyncing: (syncing) => {
+        state.syncing = syncing;
+      },
+      onUnauthorized: () => {
+        state.unauthorized = true;
+      },
+      getErrorStatus: (err) => (err instanceof ApiError ? err.status : null),
+    };
+
+    return {
+      host,
+      state,
+      storage,
+      putCalls,
+      getServerSnippets: () => serverSnippets,
+      setServerSnippets: (next: PromptSnippet[], def = false) => {
+        serverSnippets = next.map((s) => ({ ...s }));
+        isDefault = def;
+      },
+      setGetImpl: (fn: typeof getImpl) => {
+        getImpl = fn;
+      },
+      setPutImpl: (fn: typeof putImpl) => {
+        putImpl = fn;
+      },
+    };
+  };
+
+  // --- R42-01 (1): 50 custom server + 1 distinct pending local -> conflict, no PUT, local & pendingSync preserved ---
+  const srv50 = Array.from({ length: MAX_PROMPT_SNIPPETS }, (_, i) => mkItem(`srv_${i}`, `Srv ${i}`));
+  const loc1 = [mkItem('loc_only', 'Local Only')];
+  const h50 = makeHarness(loc1, true, srv50, false);
+  await executeSnippetsRefresh(h50.host);
+  assert.equal(h50.putCalls.length, 0, '50+1 overflow must not send a PUT');
+  assert.deepEqual(h50.state.snippets, loc1);
+  assert.equal(h50.state.pendingSync, true);
+  assert.equal(h50.state.synced, false);
+  assert.equal(h50.state.syncing, false);
+  assert.ok(h50.state.syncError && h50.state.syncError.includes('50'));
+  const cached50 = readCachedPromptSnippetsState(h50.storage);
+  assert.equal(cached50.pendingSync, true);
+  assert.deepEqual(cached50.snippets, loc1);
+
+  // --- R42-01 (2): 49 custom server + 2 distinct pending local -> conflict, no partial PUT, BOTH local items preserved ---
+  const srv49 = Array.from({ length: MAX_PROMPT_SNIPPETS - 1 }, (_, i) => mkItem(`srv49_${i}`, `Srv49 ${i}`));
+  const loc2 = [mkItem('loc_a', 'Local A'), mkItem('loc_b', 'Local B')];
+  const h49 = makeHarness(loc2, true, srv49, false);
+  await executeSnippetsRefresh(h49.host);
+  assert.equal(h49.putCalls.length, 0, '49+2 overflow must not push a truncated 1-of-2 merge');
+  assert.deepEqual(h49.state.snippets, loc2);
+  assert.equal(h49.state.pendingSync, true);
+  assert.equal(h49.state.synced, false);
+  assert.ok(h49.state.syncError && h49.state.syncError.includes('多出 1 条'));
+  const cached49 = readCachedPromptSnippetsState(h49.storage);
+  assert.equal(cached49.pendingSync, true);
+  assert.deepEqual(cached49.snippets, loc2);
+
+  // --- R42-01 (3): Byte-size overflow (>64 KiB compact JSON with <=50 items) -> conflict, no PUT ---
+  const bigSrv = Array.from({ length: 20 }, (_, i) => mkItem(`bs_${i}`, `BigS ${i}`, 's'.repeat(1900)));
+  const bigLoc = Array.from({ length: 20 }, (_, i) => mkItem(`bl_${i}`, `BigL ${i}`, 'l'.repeat(1900)));
+  const hBytes = makeHarness(bigLoc, true, bigSrv, false);
+  await executeSnippetsRefresh(hBytes.host);
+  assert.equal(hBytes.putCalls.length, 0);
+  assert.deepEqual(hBytes.state.snippets, bigLoc);
+  assert.equal(hBytes.state.pendingSync, true);
+  assert.equal(hBytes.state.synced, false);
+  assert.ok(hBytes.state.syncError && hBytes.state.syncError.includes('64 KB'));
+
+  // --- R42-01 (4): Control — 50 custom server + 1 exact duplicate local -> zero loss, converges to synced ---
+  const dupLoc = [mkItem('loc_dup', 'Srv 0', 'content-srv_0')];
+  const hDup = makeHarness(dupLoc, true, srv50, false);
+  await executeSnippetsRefresh(hDup.host);
+  assert.equal(hDup.putCalls.length, 0);
+  assert.equal(hDup.state.pendingSync, false);
+  assert.equal(hDup.state.synced, true);
+  assert.equal(hDup.state.syncError, null);
+  assert.equal(hDup.state.snippets.length, MAX_PROMPT_SNIPPETS);
+
+  // --- R42-02 Scenario 1: Migration PUT executes on server first with delayed response; concurrent user save [A,B] is blocked so S is never deleted ---
+  const itemS = mkItem('srv_s', 'Server S');
+  const itemA = mkItem('loc_a', 'Local A');
+  const itemB = mkItem('loc_b', 'Local B');
+  const hRace1 = makeHarness([itemA], true, [itemS], false);
+  let releaseMigrateResponse1: (() => void) | null = null;
+  let migrateEntered1: (() => void) | null = null;
+  const migrateStarted1 = new Promise<void>((resolve) => {
+    migrateEntered1 = resolve;
+  });
+  let serverExecCount1 = 0;
+  hRace1.setPutImpl(async (next) => {
+    serverExecCount1 += 1;
+    hRace1.putCalls.push(next.map((s) => ({ ...s })));
+    hRace1.setServerSnippets(next, false);
+    if (serverExecCount1 === 1) {
+      migrateEntered1?.();
+      await new Promise<void>((resolve) => {
+        releaseMigrateResponse1 = resolve;
+      });
+    }
+    return {
+      snippets: next.map((s) => ({ ...s })),
+      updatedAt: '2026-12-12T12:00:02.000Z',
+      isDefault: false,
+    };
+  });
+
+  const migratePromise1 = executeSnippetsRefresh(hRace1.host);
+  await migrateStarted1;
+  assert.equal(hRace1.state.syncing, true);
+  // Server already applied migration [S, A], response still delayed
+  assert.deepEqual(
+    hRace1.getServerSnippets().map((s) => s.title),
+    ['Server S', 'Local A']
+  );
+
+  // User attempts to save [A, B] built from stale pre-migration UI list -> blocked immediately, no second PUT
+  const blockedSave1 = await executeSnippetsSave(hRace1.host, [itemA, itemB]);
+  assert.equal(blockedSave1.ok, false);
+  assert.ok(blockedSave1.error && blockedSave1.error.includes('同步'));
+  assert.equal(hRace1.putCalls.length, 1, 'No concurrent PUT may execute during in-flight migration');
+  assert.deepEqual(
+    hRace1.getServerSnippets().map((s) => s.title),
+    ['Server S', 'Local A'],
+    'Server S must never be deleted by stale user save'
+  );
+
+  // Finish migration -> UI updates to [S, A], then user saves B on top of updated baseline [S, A]
+  releaseMigrateResponse1!();
+  await migratePromise1;
+  assert.equal(hRace1.state.syncing, false);
+  assert.equal(hRace1.state.pendingSync, false);
+  assert.equal(hRace1.state.synced, true);
+  assert.deepEqual(
+    hRace1.state.snippets.map((s) => s.title),
+    ['Server S', 'Local A']
+  );
+
+  const followUpSave1 = await executeSnippetsSave(hRace1.host, [...hRace1.state.snippets, itemB]);
+  assert.equal(followUpSave1.ok, true);
+  assert.deepEqual(
+    hRace1.getServerSnippets().map((s) => s.title),
+    ['Server S', 'Local A', 'Local B']
+  );
+  assert.deepEqual(
+    hRace1.state.snippets.map((s) => s.title),
+    ['Server S', 'Local A', 'Local B']
+  );
+
+  // --- R42-02 Scenario 2: Migration PUT suspended BEFORE server execution; user save cannot overtake & cause reverse-order server overwrite ---
+  const hRace2 = makeHarness([itemA], true, [itemS], false);
+  let releaseMigrateExec2: (() => void) | null = null;
+  let migrateWaiting2: (() => void) | null = null;
+  const migrateHeld2 = new Promise<void>((resolve) => {
+    migrateWaiting2 = resolve;
+  });
+  let putAttempt2 = 0;
+  hRace2.setPutImpl(async (next) => {
+    putAttempt2 += 1;
+    if (putAttempt2 === 1) {
+      migrateWaiting2?.();
+      await new Promise<void>((resolve) => {
+        releaseMigrateExec2 = resolve;
+      });
+    }
+    hRace2.putCalls.push(next.map((s) => ({ ...s })));
+    hRace2.setServerSnippets(next, false);
+    return {
+      snippets: next.map((s) => ({ ...s })),
+      updatedAt: '2026-12-12T12:00:03.000Z',
+      isDefault: false,
+    };
+  });
+
+  const migratePromise2 = executeSnippetsRefresh(hRace2.host);
+  await migrateHeld2;
+  assert.equal(hRace2.state.syncing, true);
+  // Server still holds [S] because migration PUT has not executed yet
+  assert.deepEqual(
+    hRace2.getServerSnippets().map((s) => s.title),
+    ['Server S']
+  );
+
+  // Concurrent user save [A, B] is rejected so it can never overtake migration PUT
+  const blockedSave2 = await executeSnippetsSave(hRace2.host, [itemA, itemB]);
+  assert.equal(blockedSave2.ok, false);
+  assert.equal(putAttempt2, 1, 'User PUT must not be dispatched while migration PUT is pending');
+
+  // Let migration PUT execute & commit, then save [S, A, B], then refresh to prove B is permanently kept
+  releaseMigrateExec2!();
+  await migratePromise2;
+  assert.equal(hRace2.state.pendingSync, false);
+  const saveAfterMigrate2 = await executeSnippetsSave(hRace2.host, [...hRace2.state.snippets, itemB]);
+  assert.equal(saveAfterMigrate2.ok, true);
+  await executeSnippetsRefresh(hRace2.host);
+  assert.deepEqual(
+    hRace2.state.snippets.map((s) => s.title),
+    ['Server S', 'Local A', 'Local B']
+  );
+  assert.deepEqual(
+    hRace2.getServerSnippets().map((s) => s.title),
+    ['Server S', 'Local A', 'Local B']
+  );
+
+  // --- R42-02 bonus: pendingSync reconcile GET in flight also blocks blind overwrite, whereas non-pending GET still yields to user save ---
+  const hGetPending = makeHarness([itemA], true, [itemS], false);
+  let releasePendingGet: (() => void) | null = null;
+  let pendingGetEntered: (() => void) | null = null;
+  const pendingGetStarted = new Promise<void>((resolve) => {
+    pendingGetEntered = resolve;
+  });
+  hGetPending.setGetImpl(async () => {
+    pendingGetEntered?.();
+    await new Promise<void>((resolve) => {
+      releasePendingGet = resolve;
+    });
+    return { snippets: [itemS], updatedAt: '2026-12-12T12:00:04.000Z', isDefault: false };
+  });
+  const pendingRefresh = executeSnippetsRefresh(hGetPending.host);
+  await pendingGetStarted;
+  assert.equal(hGetPending.state.syncing, true);
+  const blockedDuringReconcileGet = await executeSnippetsSave(hGetPending.host, [itemA, itemB]);
+  assert.equal(blockedDuringReconcileGet.ok, false);
+  releasePendingGet!();
+  await pendingRefresh;
+  assert.deepEqual(
+    hGetPending.getServerSnippets().map((s) => s.title),
+    ['Server S', 'Local A']
+  );
+
+  const hGetNormal = makeHarness([itemS], false, [itemS], false);
+  let releaseNormalGet: (() => void) | null = null;
+  let normalGetEntered: (() => void) | null = null;
+  const normalGetStarted = new Promise<void>((resolve) => {
+    normalGetEntered = resolve;
+  });
+  hGetNormal.setGetImpl(async () => {
+    normalGetEntered?.();
+    await new Promise<void>((resolve) => {
+      releaseNormalGet = resolve;
+    });
+    return { snippets: [itemS], updatedAt: '2026-12-12T12:00:04.000Z', isDefault: false };
+  });
+  const normalRefresh = executeSnippetsRefresh(hGetNormal.host);
+  await normalGetStarted;
+  // Non-pending background GET must NOT block normal user saves and must be invalidated by the save
+  const normalSave = await executeSnippetsSave(hGetNormal.host, [itemS, itemB]);
+  assert.equal(normalSave.ok, true);
+  releaseNormalGet!();
+  await normalRefresh;
+  assert.deepEqual(
+    hGetNormal.state.snippets.map((s) => s.title),
+    ['Server S', 'Local B']
+  );
+
+  // --- R43-01 (1): 49+2 conflict -> deleting local B reconciles & merges [49 server + A] instead of overwriting server with [A] ---
+  const hConflictDelete = makeHarness(loc2, true, srv49, false);
+  await executeSnippetsRefresh(hConflictDelete.host);
+  assert.equal(hConflictDelete.putCalls.length, 0);
+  assert.equal(hConflictDelete.state.pendingSync, true);
+  assert.ok(hConflictDelete.state.syncError);
+
+  const deleteBRes = await executeSnippetsSave(hConflictDelete.host, [loc2[0]]);
+  assert.equal(deleteBRes.ok, true);
+  assert.equal(deleteBRes.mergedWithServer, true);
+  assert.equal(deleteBRes.conflict, undefined);
+  assert.equal(hConflictDelete.putCalls.length, 1);
+  assert.equal(hConflictDelete.putCalls[0].length, MAX_PROMPT_SNIPPETS);
+  assert.equal(hConflictDelete.getServerSnippets().length, MAX_PROMPT_SNIPPETS);
+  assert.equal(hConflictDelete.getServerSnippets()[0].id, 'srv49_0');
+  assert.equal(hConflictDelete.getServerSnippets()[MAX_PROMPT_SNIPPETS - 1].title, 'Local A');
+  assert.equal(hConflictDelete.state.snippets.length, MAX_PROMPT_SNIPPETS);
+  assert.equal(hConflictDelete.state.pendingSync, false);
+  assert.equal(hConflictDelete.state.synced, true);
+  assert.equal(hConflictDelete.state.syncError, null);
+  const cachedAfterDeleteB = readCachedPromptSnippetsState(hConflictDelete.storage);
+  assert.equal(cachedAfterDeleteB.pendingSync, false);
+  assert.equal(cachedAfterDeleteB.snippets.length, MAX_PROMPT_SNIPPETS);
+
+  // --- R43-01 (2): 50+2 conflict -> reorder & delete B keep pendingSync with 0 PUTs; deleting last conflicting local item restores 50 server items ---
+  const h50Two = makeHarness(loc2, true, srv50, false);
+  await executeSnippetsRefresh(h50Two.host);
+  assert.equal(h50Two.putCalls.length, 0);
+  assert.ok(h50Two.state.syncError && h50Two.state.syncError.includes('多出 2 条'));
+
+  // Reorder [B, A] still conflicts -> updates local list only, never overwrites 50 server items
+  const reorderRes = await executeSnippetsSave(h50Two.host, [loc2[1], loc2[0]]);
+  assert.equal(reorderRes.ok, true);
+  assert.ok(reorderRes.conflict && reorderRes.conflict.includes('多出 2 条'));
+  assert.equal(h50Two.putCalls.length, 0);
+  assert.equal(h50Two.getServerSnippets().length, MAX_PROMPT_SNIPPETS);
+  assert.deepEqual(
+    h50Two.state.snippets.map((s) => s.title),
+    ['Local B', 'Local A']
+  );
+  assert.equal(h50Two.state.pendingSync, true);
+
+  // Delete B -> [A] still conflicts (50+1) -> updates local to [A], 0 PUTs, conflict count drops to 1
+  const delOneRes = await executeSnippetsSave(h50Two.host, [loc2[0]]);
+  assert.equal(delOneRes.ok, true);
+  assert.ok(delOneRes.conflict && delOneRes.conflict.includes('多出 1 条'));
+  assert.equal(h50Two.putCalls.length, 0);
+  assert.equal(h50Two.getServerSnippets().length, MAX_PROMPT_SNIPPETS);
+  assert.deepEqual(
+    h50Two.state.snippets.map((s) => s.title),
+    ['Local A']
+  );
+  assert.equal(h50Two.state.pendingSync, true);
+
+  // Delete A -> [] fits (0 overflow) -> restores all 50 server items cleanly with 0 PUTs
+  const delLastRes = await executeSnippetsSave(h50Two.host, []);
+  assert.equal(delLastRes.ok, true);
+  assert.equal(delLastRes.mergedWithServer, true);
+  assert.equal(h50Two.putCalls.length, 0);
+  assert.equal(h50Two.state.snippets.length, MAX_PROMPT_SNIPPETS);
+  assert.equal(h50Two.state.pendingSync, false);
+  assert.equal(h50Two.state.synced, true);
+  assert.equal(h50Two.state.syncError, null);
+
+  // --- R43-01 (3): Explicit overwriteServer (replace-import / reset-to-default) intentionally replaces server and clears conflict ---
+  const hOverwrite = makeHarness(loc2, true, srv49, false);
+  await executeSnippetsRefresh(hOverwrite.host);
+  assert.ok(hOverwrite.state.syncError);
+  const replaced = [mkItem('rep_1', 'Replaced')];
+  const overwriteRes = await executeSnippetsSave(hOverwrite.host, replaced, { overwriteServer: true });
+  assert.equal(overwriteRes.ok, true);
+  assert.equal(hOverwrite.putCalls.length, 1);
+  assert.deepEqual(hOverwrite.getServerSnippets(), replaced);
+  assert.equal(hOverwrite.state.pendingSync, false);
+  assert.equal(hOverwrite.state.synced, true);
+  assert.equal(hOverwrite.state.syncError, null);
+
+  // --- R43-01 (4): Offline 404 backend with pendingSync=true still falls back locally on subsequent incremental edits ---
+  const hOffline404 = makeHarness([itemA], true, [], true);
+  hOffline404.setGetImpl(async () => {
+    throw new ApiError('Not Found', 404);
+  });
+  const offlineEdit2 = await executeSnippetsSave(hOffline404.host, [itemA, itemB]);
+  assert.equal(offlineEdit2.ok, true);
+  assert.equal(offlineEdit2.localOnly, true);
+  assert.equal(hOffline404.state.pendingSync, true);
+  assert.deepEqual(
+    hOffline404.state.snippets.map((s) => s.title),
+    ['Local A', 'Local B']
   );
 });

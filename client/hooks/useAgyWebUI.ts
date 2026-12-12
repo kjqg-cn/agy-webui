@@ -8,6 +8,7 @@ import {
   type GitStatusSummary,
   type PendingElicitation,
   type PendingPermission,
+  type PromptSnippet,
   type ServerWsMessage,
   type SessionSnapshot,
   type SessionSummary,
@@ -43,12 +44,25 @@ import {
   type UnreadFinishStatus,
 } from '../lib/sessionActivity';
 import {
+  executeSnippetsRefresh,
+  executeSnippetsSave,
+  parseCachedPromptSnippetsState,
+  PROMPT_SNIPPETS_STORAGE_KEY,
+  readCachedPromptSnippetsState,
+  SnippetsSyncCoordinator,
+  writeCachedPromptSnippets,
+  type SavePromptSnippetsOptions,
+  type SavePromptSnippetsResult,
+  type SnippetsSyncHost,
+} from '../lib/promptSnippets';
+import {
   applySessionDelta,
   mergeAroundMessagesPage,
   mergeIncomingSessionSnapshot,
   mergeNewerMessagesPage,
   mergeOlderMessagesPage,
   mergeReturnToLatestSnapshot,
+  shouldApplyRunningFromPromptAck,
   type ClientSessionSnapshot,
 } from '../lib/sessionWindow';
 
@@ -62,6 +76,11 @@ export interface BackgroundSessionNotice {
   cwd?: string;
   status: UnreadFinishStatus;
 }
+
+export type PromptSendStage =
+  | { phase: 'uploading'; uploaded: number; total: number }
+  | { phase: 'creating' }
+  | { phase: 'sending' };
 
 function getAdaptiveMessageLimit(): 'auto' | 'auto-desktop' {
   return typeof window !== 'undefined' && window.innerWidth >= 768 ? 'auto-desktop' : 'auto';
@@ -231,6 +250,16 @@ export function useAgyWebUI() {
   const [desktopNotificationsEnabled, setDesktopNotificationsEnabled] = useState<boolean>(() =>
     readStoredDesktopNotificationEnabled()
   );
+  const [initialSnippetsState] = useState(() => readCachedPromptSnippetsState());
+  const [promptSnippets, setPromptSnippets] = useState<PromptSnippet[]>(() => initialSnippetsState.snippets);
+  const [promptSnippetsSynced, setPromptSnippetsSynced] = useState(false);
+  const [promptSnippetsSyncing, setPromptSnippetsSyncing] = useState(false);
+  const [promptSnippetsSyncError, setPromptSnippetsSyncError] = useState<string | null>(null);
+
+  const snippetsCoordinatorRef = useRef<SnippetsSyncCoordinator>(new SnippetsSyncCoordinator());
+  const promptSnippetsRef = useRef<PromptSnippet[]>(initialSnippetsState.snippets);
+  const snippetsPendingSyncRef = useRef<boolean>(initialSnippetsState.pendingSync);
+  const promptSnippetsSyncErrorRef = useRef<string | null>(null);
 
   const wsRef = useRef<ReconnectingWsClient | null>(null);
   const sessionsRef = useRef<SessionSummary[]>(sessions);
@@ -268,6 +297,20 @@ export function useAgyWebUI() {
     cwd?: string;
     attachmentIds: string[];
   } | null>(null);
+  const inFlightPromptAcksRef = useRef<
+    Map<
+      string,
+      {
+        sessionId: string;
+        expectedText: string;
+        expectedAttachmentCount: number;
+        confirm: (
+          message: ChatMessage,
+          meta?: { bootId?: string; stateVersion?: number; isRunning?: boolean }
+        ) => void;
+      }
+    >
+  >(new Map());
   const statusDefaultsRef = useRef<{ configOptions: AcpConfigOption[]; modes: AcpModesState | null }>({
     configOptions: [],
     modes: null,
@@ -282,6 +325,46 @@ export function useAgyWebUI() {
     loadingNewerRef.current = false;
     setLoadingNewerMessages(false);
   }, []);
+
+  const confirmInFlightPrompt = useCallback(
+    (
+      sessionId: string,
+      message: ChatMessage,
+      meta?: { bootId?: string; stateVersion?: number; isRunning?: boolean },
+      allowLiveContentFallback = false
+    ) => {
+      if (inFlightPromptAcksRef.current.size === 0) return;
+      const cmid = message.clientMessageId;
+      if (cmid) {
+        const waiter = inFlightPromptAcksRef.current.get(cmid);
+        if (waiter && waiter.sessionId === sessionId) {
+          inFlightPromptAcksRef.current.delete(cmid);
+          waiter.confirm(message, meta);
+        }
+        return;
+      }
+      // Backwards-compatible fallback for live WS message_append before a server restart adds clientMessageId
+      if (!allowLiveContentFallback || message.role !== 'user') return;
+      const msgText = message.blocks
+        .filter((b): b is Extract<ChatMessage['blocks'][number], { kind: 'text' }> => b.kind === 'text')
+        .map((b) => b.text)
+        .join('\n')
+        .trim();
+      const msgAttachmentCount = message.blocks.filter((b) => b.kind === 'image' || b.kind === 'file').length;
+      for (const [key, waiter] of inFlightPromptAcksRef.current.entries()) {
+        if (
+          waiter.sessionId === sessionId &&
+          waiter.expectedText === msgText &&
+          waiter.expectedAttachmentCount === msgAttachmentCount
+        ) {
+          inFlightPromptAcksRef.current.delete(key);
+          waiter.confirm(message, meta);
+          return;
+        }
+      }
+    },
+    []
+  );
 
   const updateClockOffset = useCallback((serverNow?: string) => {
     if (!serverNow) return;
@@ -583,7 +666,78 @@ export function useAgyWebUI() {
     }
   }, []);
 
+  const buildSnippetsSyncHost = useCallback(
+    (): SnippetsSyncHost => ({
+      coordinator: snippetsCoordinatorRef.current,
+      getSnippets: () => api.getSnippets(),
+      saveSnippets: (next) => api.saveSnippets(next),
+      readLocalState: () => readCachedPromptSnippetsState(),
+      getCurrentState: () => ({
+        snippets: promptSnippetsRef.current,
+        pendingSync: snippetsPendingSyncRef.current,
+      }),
+      commitSynced: (next) => {
+        promptSnippetsRef.current = next;
+        snippetsPendingSyncRef.current = false;
+        promptSnippetsSyncErrorRef.current = null;
+        setPromptSnippets(next);
+        setPromptSnippetsSynced(true);
+        setPromptSnippetsSyncError(null);
+        writeCachedPromptSnippets(next, undefined, { pendingSync: false });
+      },
+      commitLocalFallback: (next) => {
+        promptSnippetsRef.current = next;
+        snippetsPendingSyncRef.current = true;
+        promptSnippetsSyncErrorRef.current = null;
+        setPromptSnippets(next);
+        setPromptSnippetsSynced(false);
+        setPromptSnippetsSyncError(null);
+        writeCachedPromptSnippets(next, undefined, { pendingSync: true });
+      },
+      commitConflict: (localSnippets, errorMessage) => {
+        promptSnippetsRef.current = localSnippets;
+        snippetsPendingSyncRef.current = true;
+        setPromptSnippets(localSnippets);
+        setPromptSnippetsSynced(false);
+        writeCachedPromptSnippets(localSnippets, undefined, { pendingSync: true });
+        setPromptSnippetsSyncError(errorMessage);
+        if (promptSnippetsSyncErrorRef.current !== errorMessage) {
+          promptSnippetsSyncErrorRef.current = errorMessage;
+          showError(errorMessage);
+        }
+      },
+      markUnsynced: (preservePending = false) => {
+        if (preservePending) {
+          snippetsPendingSyncRef.current = true;
+        }
+        setPromptSnippetsSynced(false);
+      },
+      setSyncing: (syncing) => {
+        setPromptSnippetsSyncing(syncing);
+      },
+      onUnauthorized: () => {
+        setAuthenticated(false);
+      },
+      getErrorStatus: (err) => (err instanceof ApiError ? err.status : null),
+    }),
+    [showError]
+  );
+
+  const refreshPromptSnippets = useCallback(async () => {
+    await executeSnippetsRefresh(buildSnippetsSyncHost());
+  }, [buildSnippetsSyncHost]);
+
+  const savePromptSnippets = useCallback(
+    async (
+      nextSnippets: PromptSnippet[],
+      options?: SavePromptSnippetsOptions
+    ): Promise<SavePromptSnippetsResult> =>
+      executeSnippetsSave(buildSnippetsSyncHost(), nextSnippets, options),
+    [buildSnippetsSyncHost]
+  );
+
   const refreshBootstrap = useCallback(async () => {
+    void refreshPromptSnippets();
     const wsEpochBefore = wsBootEpochRef.current;
     const st = await api.getStatus();
     if (wsBootEpochRef.current === wsEpochBefore) {
@@ -653,7 +807,7 @@ export function useAgyWebUI() {
         }
       }
     }
-  }, [refreshGitStatus, setActiveSessionSync, setSelectedWorkspaceSync, syncPendingFromSnapshot]);
+  }, [refreshGitStatus, refreshPromptSnippets, setActiveSessionSync, setSelectedWorkspaceSync, syncPendingFromSnapshot]);
 
   // Initial auth check
   useEffect(() => {
@@ -791,6 +945,18 @@ export function useAgyWebUI() {
             )
           );
           syncPendingFromSnapshot(msg.snapshot);
+          if (inFlightPromptAcksRef.current.size > 0) {
+            const snapBootId = msg.bootId ?? msg.snapshot.bootId;
+            for (const m of msg.snapshot.messages) {
+              if (m.clientMessageId) {
+                confirmInFlightPrompt(msg.snapshot.sessionId, m, {
+                  bootId: snapBootId,
+                  stateVersion: msg.snapshot.stateVersion,
+                  isRunning: msg.snapshot.isRunning,
+                });
+              }
+            }
+          }
           break;
         case 'session_delta': {
           const isCurrent = msg.sessionId === activeSessionIdRef.current;
@@ -817,6 +983,9 @@ export function useAgyWebUI() {
               if (!prev || prev.sessionId !== msg.sessionId) return prev;
               return applySessionDelta(prev, msg.patch);
             });
+            if (msg.patch.kind === 'message_append') {
+              confirmInFlightPrompt(msg.sessionId, msg.patch.message, { bootId: msg.bootId }, true);
+            }
             if (turnJustFinished) {
               const turnError =
                 msg.patch.kind === 'running_state' && msg.patch.lastError ? msg.patch.lastError : null;
@@ -1068,6 +1237,7 @@ export function useAgyWebUI() {
       if (document.hidden) return;
       client.probeOrReconnect();
       client.send({ type: 'sync_quota' });
+      void refreshPromptSnippets();
       if (activeSessionIdRef.current) {
         updateSessionActivity((prev) => clearSessionUnread(prev, activeSessionIdRef.current));
         removeStoredSessionUnread(activeSessionIdRef.current);
@@ -1088,6 +1258,20 @@ export function useAgyWebUI() {
       }
     };
     const onStorage = (e: StorageEvent) => {
+      if (e.key === PROMPT_SNIPPETS_STORAGE_KEY && e.newValue && !snippetsCoordinatorRef.current.isWriteInFlight()) {
+        const parsed = parseCachedPromptSnippetsState(e.newValue);
+        if (parsed) {
+          promptSnippetsRef.current = parsed.snippets;
+          snippetsPendingSyncRef.current = parsed.pendingSync;
+          setPromptSnippets(parsed.snippets);
+          if (parsed.pendingSync) {
+            setPromptSnippetsSynced(false);
+          } else {
+            promptSnippetsSyncErrorRef.current = null;
+            setPromptSnippetsSyncError(null);
+          }
+        }
+      }
       if (e.key === DESKTOP_NOTIFICATION_STORAGE_KEY || e.key === null) {
         const nextEnabled = parseDesktopNotificationEnabled(e.newValue);
         desktopNotificationsEnabledRef.current = nextEnabled;
@@ -1123,11 +1307,13 @@ export function useAgyWebUI() {
     };
   }, [
     authenticated,
+    confirmInFlightPrompt,
     invalidateOlderMessagesLoad,
     notifySessionRead,
     recordSessionRunEpoch,
     refreshBootstrap,
     refreshGitStatus,
+    refreshPromptSnippets,
     setActiveSessionSync,
     showBackgroundNotice,
     showError,
@@ -1707,7 +1893,12 @@ export function useAgyWebUI() {
   );
 
   const sendPrompt = useCallback(
-    async (text: string, files: File[] = [], clientMessageId?: string): Promise<boolean> => {
+    async (
+      text: string,
+      files: File[] = [],
+      clientMessageId?: string,
+      onStage?: (stage: PromptSendStage) => void
+    ): Promise<boolean> => {
       const trimmed = text.trim();
       // Intercept WebUI bridged slash commands directly
       if (trimmed.startsWith('/') && files.length === 0) {
@@ -1759,8 +1950,17 @@ export function useAgyWebUI() {
 
       let attachmentIds: string[] = cachedAttempt ? cachedAttempt.attachmentIds : [];
       if (!cachedAttempt && files.length > 0) {
+        onStage?.({ phase: 'uploading', uploaded: 0, total: files.length });
         try {
-          const uploaded = await Promise.all(files.map((f) => api.uploadAttachment(f)));
+          let uploadedCount = 0;
+          const uploaded = await Promise.all(
+            files.map(async (f) => {
+              const res = await api.uploadAttachment(f);
+              uploadedCount += 1;
+              onStage?.({ phase: 'uploading', uploaded: uploadedCount, total: files.length });
+              return res;
+            })
+          );
           attachmentIds = uploaded.map((u) => u.attachmentId);
           if (clientMessageId) {
             pendingPromptAttemptRef.current = {
@@ -1788,6 +1988,7 @@ export function useAgyWebUI() {
           showError('请先选择一个工作空间');
           return false;
         }
+        onStage?.({ phase: 'creating' });
         try {
           const snap = await api.createSession(
             initialWorkspace,
@@ -1866,35 +2067,125 @@ export function useAgyWebUI() {
       }
 
       const preferredConfig = readSessionConfigPrefs(sid);
-      let ack: { ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number; bootId?: string };
+      onStage?.({ phase: 'sending' });
+      const httpAbort = new AbortController();
+      let confirmedByWs: {
+        message: ChatMessage;
+        bootId?: string;
+        stateVersion?: number;
+        isRunning?: boolean;
+      } | null = null;
+      const wsConfirmPromise = clientMessageId
+        ? new Promise<{
+            ok: true;
+            message: ChatMessage;
+            bootId?: string;
+            stateVersion?: number;
+            fromWs: true;
+          }>((resolve) => {
+            inFlightPromptAcksRef.current.set(clientMessageId, {
+              sessionId: sid,
+              expectedText: trimmed,
+              expectedAttachmentCount: attachmentIds.length,
+              confirm: (message, meta) => {
+                confirmedByWs = {
+                  message,
+                  bootId: meta?.bootId,
+                  stateVersion: meta?.stateVersion,
+                  isRunning: meta?.isRunning,
+                };
+                httpAbort.abort();
+                resolve({
+                  ok: true,
+                  message,
+                  bootId: meta?.bootId,
+                  stateVersion: meta?.stateVersion,
+                  fromWs: true,
+                });
+              },
+            });
+          })
+        : null;
+
+      let ack: {
+        ok: true;
+        message: ChatMessage;
+        reloaded?: boolean;
+        stateVersion?: number;
+        bootId?: string;
+        fromWs?: boolean;
+      };
       try {
-        ack = await api.sendPrompt(sid, {
-          text,
-          attachmentIds,
-          cwd: targetCwd,
-          preferredConfig:
-            preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
-          clientMessageId,
-        });
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          setAuthenticated(false);
-          showError('登录会话已过期，请重新登录后重发（内容已保留）');
-        } else if (err instanceof ApiError) {
-          // Clear cached upload IDs on deterministic 4xx (e.g., expired attachment) so retry re-uploads cleanly
-          if (err.status >= 400 && err.status < 500 && pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
-            pendingPromptAttemptRef.current = null;
-          }
-          showError(err.message);
+        const httpPromise = api.sendPrompt(
+          sid,
+          {
+            text,
+            attachmentIds,
+            cwd: targetCwd,
+            preferredConfig:
+              preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
+            clientMessageId,
+          },
+          45_000,
+          httpAbort.signal
+        );
+        if (wsConfirmPromise) {
+          const guardedHttp = httpPromise.catch((err: unknown) => {
+            if (confirmedByWs) {
+              return {
+                ok: true as const,
+                message: confirmedByWs.message,
+                bootId: confirmedByWs.bootId,
+                stateVersion: confirmedByWs.stateVersion,
+                fromWs: true as const,
+              };
+            }
+            throw err;
+          });
+          ack = await Promise.race([guardedHttp, wsConfirmPromise]);
         } else {
-          const msg = err instanceof Error ? err.message : '';
-          showError(
-            msg.includes('发送超时')
-              ? msg
-              : '网络连接异常，消息未送达（内容已保留，请检查网络后重试）'
-          );
+          ack = await httpPromise;
         }
-        return false;
+      } catch (err) {
+        // Recover cleanly if a mobile HTTP connection reset raced with a WS message_append already received
+        const existingFromWs =
+          clientMessageId &&
+          !(err instanceof ApiError) &&
+          activeSessionRef.current?.sessionId === sid
+            ? activeSessionRef.current.messages.find((m) => m.clientMessageId === clientMessageId)
+            : undefined;
+        if (existingFromWs) {
+          ack = {
+            ok: true,
+            message: existingFromWs,
+            stateVersion: activeSessionRef.current?.stateVersion,
+            bootId: activeSessionRef.current?.bootId,
+            fromWs: true,
+          };
+        } else {
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthenticated(false);
+            showError('登录会话已过期，请重新登录后重发（内容已保留）');
+          } else if (err instanceof ApiError) {
+            // Clear cached upload IDs on deterministic 4xx (e.g., expired attachment) so retry re-uploads cleanly
+            if (err.status >= 400 && err.status < 500 && pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
+              pendingPromptAttemptRef.current = null;
+            }
+            showError(err.message);
+          } else {
+            const msg = err instanceof Error ? err.message : '';
+            showError(
+              msg.includes('发送超时')
+                ? msg
+                : '网络连接异常，消息未送达（内容已保留，请检查网络后重试）'
+            );
+          }
+          return false;
+        }
+      } finally {
+        if (clientMessageId) {
+          inFlightPromptAcksRef.current.delete(clientMessageId);
+        }
       }
 
       if (pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
@@ -1905,11 +2196,13 @@ export function useAgyWebUI() {
       const ackVer = typeof ack.stateVersion === 'number' ? ack.stateVersion : -1;
       const activeBootId = versionTrackerRef.current.getBootId();
       const ackBootMismatch = Boolean(ack.bootId && activeBootId && ack.bootId !== activeBootId);
-      // Validate strictly against the active bootId generation (never let a stale ACK switch bootId, R11-05)
-      const shouldApplyRunningFromAck = versionTrackerRef.current.shouldApplyPromptAck(
+      // Validate strictly against the active bootId generation (never let a stale ACK switch bootId, R11-05).
+      // WS-confirmed prompts (snapshot or live delta) already receive authoritative running_state from WS;
+      // never re-mark an already-completed snapshot as running (R41-03).
+      const shouldApplyRunningFromAck = shouldApplyRunningFromPromptAck(
+        versionTrackerRef.current,
         sid,
-        ack.stateVersion,
-        ack.bootId
+        ack
       );
 
       // Immediately reflect server-accepted message (deduped by message.id against WS message_append);
@@ -2221,5 +2514,11 @@ export function useAgyWebUI() {
     setSoundVolume,
     desktopNotificationsEnabled,
     setDesktopNotificationsEnabled,
+    promptSnippets,
+    promptSnippetsSynced,
+    promptSnippetsSyncing,
+    promptSnippetsSyncError,
+    refreshPromptSnippets,
+    savePromptSnippets,
   };
 }

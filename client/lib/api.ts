@@ -8,6 +8,8 @@ import type {
   McpListResponse,
   McpToggleResponse,
   PluginToggleResponse,
+  PromptSnippet,
+  PromptSnippetsResponse,
   ServerWsMessage,
   SessionMessagesPage,
   SessionOutlineResponse,
@@ -134,6 +136,12 @@ export const api = {
     fetchJson<UsageSummary>(`/api/usage${refresh ? '?refresh=1' : ''}`),
   getConfig: () =>
     fetchJson<{ settingsPath: string; settings: Record<string, unknown> }>('/api/config'),
+  getSnippets: () => fetchJson<PromptSnippetsResponse>('/api/snippets'),
+  saveSnippets: (snippets: PromptSnippet[]) =>
+    fetchJson<PromptSnippetsResponse>('/api/snippets', {
+      method: 'PUT',
+      body: JSON.stringify({ snippets }),
+    }),
   runCliCommand: (cmd: string, refresh = false, source?: 'cli') => {
     const params = new URLSearchParams();
     if (refresh) params.set('refresh', '1');
@@ -318,10 +326,23 @@ export const api = {
       preferredConfig?: { model?: string; thoughtLevel?: string };
       clientMessageId?: string;
     },
-    timeoutMs = 45_000
+    timeoutMs = 45_000,
+    externalSignal?: AbortSignal
   ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number; bootId?: string }> => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
       return await fetchJson<{
         ok: true;
@@ -339,11 +360,15 @@ export const api = {
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('发送超时，服务器未响应（内容已保留，请检查网络后重试）', { cause: err });
+        if (timedOut) {
+          throw new Error('发送超时，服务器未响应（内容已保留，请检查网络后重试）', { cause: err });
+        }
+        throw err;
       }
       throw err;
     } finally {
       window.clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   },
   cancelTurn: async (sessionId: string, timeoutMs = 15_000): Promise<{ ok: true }> => {

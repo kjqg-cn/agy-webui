@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -28,6 +28,7 @@ import type {
   UsageSummary,
 } from '@shared/protocol';
 import { ApiError, api } from '../lib/api';
+import { computeCenteredScrollLeft } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatMessageTime, formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
 import { getInfoToggleImpact } from '../lib/infoParsers';
@@ -209,6 +210,9 @@ export function InfoModal({
   const mountedRef = useRef(true);
   const activeTabRef = useRef<InfoModalTab>(tab);
   const tabReqIdRef = useRef<Record<string, number>>({});
+  const tabListRef = useRef<HTMLDivElement | null>(null);
+  const tabButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const hasPositionedTabRef = useRef(false);
 
   const jobPollTimerRef = useRef<number | null>(null);
   const jobPollAbortRef = useRef<AbortController | null>(null);
@@ -235,6 +239,27 @@ export function InfoModal({
 
   useEffect(() => {
     activeTabRef.current = tab;
+  }, [tab]);
+
+  // Keep the active tab scrolled into view inside the horizontal tab bar (instant on open, smooth on switch)
+  useLayoutEffect(() => {
+    if (!tab) return;
+    const container = tabListRef.current;
+    const btn = tabButtonRefs.current[tab];
+    if (!container || !btn) return;
+    const targetLeft = computeCenteredScrollLeft({
+      itemOffsetLeft: btn.offsetLeft,
+      itemOffsetWidth: btn.offsetWidth,
+      containerClientWidth: container.clientWidth,
+      containerScrollWidth: container.scrollWidth,
+    });
+    const isInitial = !hasPositionedTabRef.current;
+    hasPositionedTabRef.current = true;
+    if (isInitial || typeof container.scrollTo !== 'function') {
+      container.scrollLeft = targetLeft;
+    } else {
+      container.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    }
   }, [tab]);
 
   const stopJobPoll = useCallback(() => {
@@ -909,10 +934,13 @@ export function InfoModal({
       <div className="agy-modal-in relative z-10 flex h-[min(760px,85dvh)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         {/* Header + Tabs */}
         <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <div className="flex items-center gap-1 overflow-x-auto pr-2">
+          <div ref={tabListRef} className="relative flex items-center gap-1 overflow-x-auto pr-2">
             {TABS.map((t) => (
               <button
                 key={t.id}
+                ref={(el) => {
+                  tabButtonRefs.current[t.id] = el;
+                }}
                 type="button"
                 onClick={() => onSelectTab(t.id)}
                 className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${

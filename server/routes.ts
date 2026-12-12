@@ -21,6 +21,7 @@ import {
   type SessionManager,
   type SessionMessageLimit,
 } from './session-manager.js';
+import { SnippetStore, SnippetStoreError } from './snippet-store.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 import {
@@ -39,6 +40,7 @@ export interface RouteDeps {
   workspaces: WorkspaceService;
   sessions: SessionManager;
   attachments?: AttachmentStore;
+  snippets?: SnippetStore;
   updates?: UpdateService;
   bootId?: string;
   webuiVersion?: string;
@@ -60,6 +62,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     disconnectSessionSockets,
     disconnectAllSockets,
   } = deps;
+  const snippets = deps.snippets ?? new SnippetStore();
   const bootId = deps.bootId || crypto.randomBytes(6).toString('hex');
   const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.runtimeRoot || config.projectRoot || undefined);
 
@@ -266,6 +269,28 @@ export function createApiRouter(deps: RouteDeps): Router {
       settingsPath: config.agySettingsPath,
       settings: sanitizeSettingsForDisplay(settings),
     });
+  });
+
+  router.get('/snippets', (_req: Request, res: Response) => {
+    try {
+      res.json(snippets.getSnippets());
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.put('/snippets', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+      if (!body || !('snippets' in body)) {
+        res.status(400).json({ error: '缺少 snippets 字段' });
+        return;
+      }
+      const saved = snippets.saveSnippets(body.snippets);
+      res.json(saved);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.get('/cli/:command', async (req: Request, res: Response) => {
@@ -898,7 +923,8 @@ function handleRouteError(res: Response, err: unknown): void {
     err instanceof WorkspaceError ||
     err instanceof AttachmentError ||
     err instanceof McpError ||
-    err instanceof PluginError
+    err instanceof PluginError ||
+    err instanceof SnippetStoreError
   ) {
     res.status(err.statusCode).json({ error: err.message });
     return;

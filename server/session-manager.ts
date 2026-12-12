@@ -539,9 +539,11 @@ export function applyAcpSessionUpdate(
     } else {
       const blockId = `blk_${crypto.randomBytes(5).toString('hex')}`;
       let thoughtStartedAt: string | undefined;
-      if (!state.isReplaying && role === 'assistant' && blockKind === 'thought') {
+      if (!state.isReplaying && role === 'assistant' && blockKind === 'thought' && state.activeTurn) {
+        // Close any previously tracked open thought block before opening a new one so none can be orphaned
+        finalizeOpenThoughtBlock(state, patches, nowMs);
         const startMs =
-          state.activeTurn && state.activeTurn.runningToolIds.size === 0
+          state.activeTurn.runningToolIds.size === 0
             ? Math.max(state.activeTurn.startedAtMs, Math.min(nowMs, state.activeTurn.reasoningStartedAtMs))
             : nowMs;
         thoughtStartedAt = new Date(startMs).toISOString();
@@ -2524,7 +2526,8 @@ export class SessionManager {
         images,
         attachmentIds,
         rawCwd,
-        preferredConfig
+        preferredConfig,
+        cleanIdemId
       ).then(
         (res) => {
           const runningEntry = {
@@ -2584,7 +2587,8 @@ export class SessionManager {
     images: ImageAttachment[] = [],
     attachmentIds: string[] = [],
     rawCwd?: string,
-    preferredConfig?: PreferredSessionConfig
+    preferredConfig?: PreferredSessionConfig,
+    clientMessageId?: string
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
     const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
@@ -2776,6 +2780,7 @@ export class SessionManager {
       const userMsg: ChatMessage = {
         id: `msg_${crypto.randomBytes(6).toString('hex')}`,
         role: 'user',
+        ...(clientMessageId ? { clientMessageId } : {}),
         timestamp: promptStartIso,
         timingSource: 'live',
         blocks: uiBlocks,
@@ -3554,9 +3559,32 @@ export class SessionManager {
       if (m) turnAssistantMsgs.push(m);
     }
 
-    // Freeze any still-open tool timers in this turn so aborted/disconnected tools don't spin forever
+    // Freeze any still-open thought or tool timers in this turn so none can spin forever
     for (const msg of turnAssistantMsgs) {
       for (const blk of msg.blocks) {
+        if (blk.kind === 'thought') {
+          if (blk.startedAt && !blk.completedAt) {
+            const startMs = Date.parse(blk.startedAt);
+            const thoughtDur = Number.isFinite(startMs) ? Math.max(0, endMs - startMs) : 0;
+            blk.completedAt = endIso;
+            blk.durationMs = thoughtDur;
+            this.broadcastSession(state, {
+              type: 'session_delta',
+              sessionId: state.sessionId,
+              patch: {
+                kind: 'message_meta_update',
+                messageId: msg.id,
+                blockMeta: {
+                  blockId: blk.id,
+                  startedAt: blk.startedAt,
+                  completedAt: endIso,
+                  durationMs: thoughtDur,
+                },
+              },
+            });
+          }
+          continue;
+        }
         if (blk.kind !== 'tool') continue;
         const t = blk.tool;
         if (!t.completedAt && t.startedAt) {
