@@ -6,6 +6,8 @@ import {
   FileText,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
+  Minimize2,
   Paperclip,
   Plus,
   Search,
@@ -30,9 +32,12 @@ import { computeComposerPopoverMaxHeight } from '../lib/chatScroll';
 import {
   computeCtrlLeftAcrossNewline,
   INITIAL_COMPOSER_HISTORY_STATE,
+  INITIAL_COMPOSER_LAYOUT_STATE,
+  resolveComposerLayoutState,
   resolveComposerSessionSwitch,
   stepComposerHistory,
   type ComposerHistoryState,
+  type ComposerLayoutState,
 } from '../lib/composerKeys';
 import {
   insertSnippetAtCursor,
@@ -47,6 +52,7 @@ interface ComposerProps {
   cwd: string;
   isRunning: boolean;
   disabled: boolean;
+  submitDisabled?: boolean;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
@@ -230,6 +236,7 @@ export function Composer({
   cwd,
   isRunning,
   disabled,
+  submitDisabled = false,
   configOptions,
   modes,
   availableCommands,
@@ -255,6 +262,10 @@ export function Composer({
   const [showAllSlash, setShowAllSlash] = useState(false);
   const [quickSlashOverflows, setQuickSlashOverflows] = useState(false);
   const [popoverAvailableHeight, setPopoverAvailableHeight] = useState<number | null>(null);
+  const [quickPopoverGeometry, setQuickPopoverGeometry] = useState<{
+    bottomOffset: number;
+    availableHeight: number;
+  } | null>(null);
   const [snippetFilter, setSnippetFilter] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [sending, setSending] = useState(false);
@@ -264,8 +275,11 @@ export function Composer({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [historyState, setHistoryState] = useState<ComposerHistoryState>(INITIAL_COMPOSER_HISTORY_STATE);
+  const [layoutState, setLayoutState] = useState<ComposerLayoutState>(INITIAL_COMPOSER_LAYOUT_STATE);
+  const [textareaBottomFade, setTextareaBottomFade] = useState(false);
   const historyStateRef = useRef<ComposerHistoryState>(INITIAL_COMPOSER_HISTORY_STATE);
   const textRef = useRef(text);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef || internalTextareaRef;
   const pendingCaretPosRef = useRef<number | null>(null);
@@ -445,11 +459,13 @@ export function Composer({
     matchedCommands.length > 0 ||
     Boolean(activeMention && fileSuggestions.length > 0);
 
-  // Measure real visible space above Composer (between TopBar clipping edge and control bar)
-  // so mobile soft keyboards or tall drafts never push `@` / `/` / `⚡` popovers behind TopBar.
+  // Measure real visible space above Composer (`@` / `/` stay above the full input block so typing remains visible)
+  // and directly above the `⚡` trigger button for the quick-commands popover (just like the `📎` attachment menu,
+  // so tall drafts, expanded input mode, attachments, or mobile keyboards never crush the quick card).
   useLayoutEffect(() => {
     if (!anyUpwardPopoverOpen) {
       setPopoverAvailableHeight(null);
+      setQuickPopoverGeometry(null);
       return;
     }
     const rootEl = composerRootRef.current;
@@ -464,13 +480,26 @@ export function Composer({
     }
 
     const measure = () => {
-      const anchorTop = anchorEl.getBoundingClientRect().top;
+      const anchorRect = anchorEl.getBoundingClientRect();
       const clipTop =
         clipContainer && clipContainer !== document.documentElement
           ? clipContainer.getBoundingClientRect().top
           : 0;
       // Reserve 8px for bottom margin (mb-2) + 8px top breathing room
-      setPopoverAvailableHeight(Math.floor(anchorTop - clipTop - 16));
+      setPopoverAvailableHeight(Math.floor(anchorRect.top - clipTop - 16));
+
+      if (quickMenuOpen && quickTriggerRef.current) {
+        const triggerRect = quickTriggerRef.current.getBoundingClientRect();
+        const bottomOffset = Math.max(0, Math.round(anchorRect.bottom - triggerRect.top + 8));
+        const availableHeight = Math.floor(triggerRect.top - clipTop - 16);
+        setQuickPopoverGeometry((prev) =>
+          prev && prev.bottomOffset === bottomOffset && prev.availableHeight === availableHeight
+            ? prev
+            : { bottomOffset, availableHeight }
+        );
+      } else {
+        setQuickPopoverGeometry(null);
+      }
     };
 
     measure();
@@ -494,7 +523,65 @@ export function Composer({
       vv?.removeEventListener('scroll', measure);
       ro?.disconnect();
     };
-  }, [anyUpwardPopoverOpen, text, attachments.length]);
+  }, [anyUpwardPopoverOpen, quickMenuOpen, text, attachments.length, layoutState.expanded, layoutState.tall]);
+
+  // Synchronously resolve 3-state hysteresis composer layout before paint:
+  // State 1/2 (compact single-row pill) -> State 3 (full-width top textarea + bottom toolbar)
+  // on newline, visual line wrap, or attachments; only resets to State 1 when completely empty.
+  useLayoutEffect(() => {
+    const syncLayout = () => {
+      if (text.length === 0 && attachments.length === 0) {
+        setLayoutState((prev) =>
+          resolveComposerLayoutState(prev, { text: '', attachmentCount: 0, visuallyWrapped: false })
+        );
+        return;
+      }
+      if (layoutState.expanded || sending) return;
+      if (attachments.length > 0 || text.includes('\n')) {
+        setLayoutState((prev) =>
+          resolveComposerLayoutState(prev, { text, attachmentCount: attachments.length, visuallyWrapped: true })
+        );
+        return;
+      }
+      const mirrorEl = mirrorRef.current;
+      let visuallyWrapped = false;
+      if (mirrorEl && typeof window !== 'undefined') {
+        const style = window.getComputedStyle(mirrorEl);
+        const lineHeight = parseFloat(style.lineHeight) || 20;
+        const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+        visuallyWrapped = mirrorEl.scrollHeight > padY + lineHeight * 1.4;
+      }
+      if (visuallyWrapped) {
+        setLayoutState((prev) =>
+          resolveComposerLayoutState(prev, { text, attachmentCount: attachments.length, visuallyWrapped: true })
+        );
+      }
+    };
+
+    syncLayout();
+    if (!layoutState.expanded && text.length > 0 && typeof window !== 'undefined') {
+      window.addEventListener('resize', syncLayout);
+      return () => window.removeEventListener('resize', syncLayout);
+    }
+  }, [text, attachments.length, layoutState.expanded, sending]);
+
+  const syncTextareaFade = (el: HTMLTextAreaElement | null) => {
+    if (!el || !layoutState.expanded) {
+      setTextareaBottomFade(false);
+      return;
+    }
+    const next = el.scrollHeight - el.scrollTop - el.clientHeight > 4;
+    setTextareaBottomFade((prev) => (prev === next ? prev : next));
+  };
+
+  useLayoutEffect(() => {
+    const sync = () => syncTextareaFade(textareaRef.current);
+    sync();
+    if (!layoutState.expanded || typeof window === 'undefined') return;
+    window.addEventListener('resize', sync);
+    return () => window.removeEventListener('resize', sync);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable; re-check when content/layout changes
+  }, [text, layoutState.expanded, layoutState.tall]);
 
   // Mirror text for zero-collapse CSS Grid textarea auto-grow (avoids `height = 'auto'` reflow thrash
   // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
@@ -570,10 +657,11 @@ export function Composer({
 
   const handleSelectSnippet = async (snippet: PromptSnippet, forceInsert = false) => {
     if (sending) return;
-    setQuickMenuOpen(false);
     const behavior = resolveSnippetClickBehavior(snippet, text, attachments.length, forceInsert);
 
     if (behavior === 'send') {
+      if (disabled || submitDisabled) return;
+      setQuickMenuOpen(false);
       if (snippet.content.trim() === '/resume') {
         setText('');
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
@@ -609,6 +697,7 @@ export function Composer({
       return;
     }
 
+    setQuickMenuOpen(false);
     const el = textareaRef.current;
     const selStart = el?.selectionStart ?? text.length;
     const selEnd = el?.selectionEnd ?? selStart;
@@ -636,7 +725,7 @@ export function Composer({
   };
 
   const handleSend = async () => {
-    if (sending) return;
+    if (disabled || submitDisabled || sending) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
     if (trimmed === '/resume' && attachments.length === 0) {
@@ -744,6 +833,7 @@ export function Composer({
       !e.altKey &&
       !e.metaKey &&
       !disabled &&
+      !submitDisabled &&
       !sending &&
       !activeMention &&
       matchedCommands.length === 0 &&
@@ -954,9 +1044,10 @@ export function Composer({
   };
 
   const isDesktopViewport = typeof window !== 'undefined' && window.innerWidth >= 640;
+  const quickAvailableHeight = quickPopoverGeometry?.availableHeight ?? popoverAvailableHeight;
   const quickPopoverMaxHeight =
-    popoverAvailableHeight !== null
-      ? computeComposerPopoverMaxHeight(popoverAvailableHeight, isDesktopViewport ? 384 : 288)
+    quickAvailableHeight !== null
+      ? computeComposerPopoverMaxHeight(quickAvailableHeight, isDesktopViewport ? 384 : 320)
       : undefined;
   const slashPopoverMaxHeight =
     popoverAvailableHeight !== null
@@ -970,18 +1061,23 @@ export function Composer({
   return (
     <div
       ref={composerRootRef}
-      className="safe-pb relative shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 dark:border-slate-800 dark:bg-slate-900 sm:px-6"
+      className="agy-composer safe-pb relative shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 dark:border-slate-800 dark:bg-slate-900 sm:px-6"
     >
-      <div ref={popoverAnchorRef} className="relative mx-auto max-w-4xl">
-        {/* Quick Snippets & Common Slash Commands Popover */}
+      <div ref={popoverAnchorRef} className="agy-composer-inner relative mx-auto max-w-4xl">
+        {/* Quick Snippets & Common Slash Commands Popover (anchored directly above the ⚡ button like 📎) */}
         {quickMenuOpen && (
           <div
             ref={quickMenuRef}
             role="dialog"
             aria-label="快捷短语与常用指令"
             onMouseDown={preserveTextareaFocusOnMouseDown}
-            style={quickPopoverMaxHeight !== undefined ? { maxHeight: `${quickPopoverMaxHeight}px` } : undefined}
-            className="agy-pop-up absolute right-0 bottom-full left-0 z-40 mb-2 flex max-h-72 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white/98 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/98 sm:max-h-96"
+            style={{
+              ...(quickPopoverMaxHeight !== undefined ? { maxHeight: `${quickPopoverMaxHeight}px` } : {}),
+              ...(quickPopoverGeometry !== null ? { bottom: `${quickPopoverGeometry.bottomOffset}px` } : {}),
+            }}
+            className={`agy-pop-up absolute right-0 left-0 z-40 flex max-h-80 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white/98 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/98 sm:max-h-96 ${
+              quickPopoverGeometry === null ? 'bottom-full mb-2' : ''
+            }`}
           >
             {/* Unified scrollable body (slash strip + search + snippets) so cramped mobile viewports never trap the list in a tiny slit */}
             <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1104,7 +1200,7 @@ export function Composer({
                       >
                         <button
                           type="button"
-                          disabled={disabled || sending}
+                          disabled={disabled || sending || (submitDisabled && effectiveMode === 'send')}
                           onClick={() => void handleSelectSnippet(snippet, false)}
                           className="min-w-0 flex-1 px-2.5 py-2 text-left disabled:opacity-40"
                           title={
@@ -1390,14 +1486,18 @@ export function Composer({
           </div>
         )}
 
-        {/* Input Box: 2-row full-width textarea + compact bottom action row on mobile (< sm), classic single row on desktop (sm+) */}
+        {/* Input Box: unified 3-state hysteresis layout (States 1/2: single-row pill -> State 3: full-width dual-row card with ⤢ expand) */}
         <div
           onMouseDown={preserveTextareaFocusOnMouseDown}
           onClick={handleInputBoxClick}
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`flex flex-wrap items-end gap-x-2 gap-y-1 rounded-2xl border bg-slate-50 px-2.5 pt-2 pb-1.5 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 sm:flex-nowrap sm:gap-2 sm:py-2 ${
+          className={`agy-composer-box flex border bg-slate-50 transition-[border-color,box-shadow,border-radius] focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 ${
+            layoutState.expanded
+              ? 'flex-wrap items-end gap-x-2 gap-y-0.5 rounded-2xl px-3 pt-2 pb-1.5'
+              : 'flex-nowrap items-center gap-1.5 rounded-[26px] px-2 py-1.5 sm:gap-2 sm:px-2.5'
+          } ${
             dragActive
               ? 'border-indigo-500 ring-2 ring-indigo-500/30'
               : 'border-slate-300 dark:border-slate-700'
@@ -1427,7 +1527,11 @@ export function Composer({
             }}
           />
 
-          <div className="order-2 flex shrink-0 items-center gap-1 sm:order-1 sm:gap-2">
+          <div
+            className={`flex shrink-0 items-center gap-1 sm:gap-1.5 ${
+              layoutState.expanded ? 'order-2' : 'order-1'
+            }`}
+          >
             <div ref={attachMenuRef} className="relative shrink-0">
               {attachMenuOpen && (
                 <div className="agy-pop-up absolute bottom-full left-0 z-40 mb-2 w-40 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
@@ -1456,7 +1560,7 @@ export function Composer({
                   setQuickMenuOpen(false);
                   setAttachMenuOpen((v) => !v);
                 }}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8 sm:rounded-xl ${
+                className={`flex h-8 w-8 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${
                   attachMenuOpen
                     ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
                     : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
@@ -1477,7 +1581,7 @@ export function Composer({
                 setAttachMenuOpen(false);
                 setQuickMenuOpen((v) => !v);
               }}
-              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8 sm:rounded-xl ${
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 quickMenuOpen
                   ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
                   : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
@@ -1490,45 +1594,92 @@ export function Composer({
             </button>
           </div>
 
-          <div className="order-1 grid max-h-32 min-w-0 basis-full grid-cols-1 px-0.5 sm:order-2 sm:max-h-44 sm:basis-auto sm:flex-1 sm:px-0">
+          <div
+            className={`relative flex min-w-0 items-start ${
+              layoutState.expanded ? 'order-1 -mr-2.5 basis-full' : 'order-2 flex-1 px-0.5'
+            }`}
+          >
             <div
-              aria-hidden="true"
-              className="pointer-events-none invisible col-start-1 row-start-1 min-h-11 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-0.5 text-sm leading-5 sm:min-h-0 sm:max-h-44 sm:py-1.5"
+              className={`grid min-w-0 flex-1 grid-cols-1 ${
+                layoutState.tall
+                  ? 'min-h-[34dvh] max-h-[50dvh] sm:min-h-[38dvh] sm:max-h-[58dvh]'
+                  : layoutState.expanded
+                    ? 'max-h-36 sm:max-h-52'
+                    : 'max-h-10'
+              }`}
             >
-              {mirrorText}
-            </div>
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              enterKeyHint={isTouchDevice ? 'enter' : 'send'}
-              value={text}
-              onChange={handleChange}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              onFocus={() => {
-                if (isTouchDevice && typeof window !== 'undefined') {
-                  window.setTimeout(() => window.scrollTo(0, 0), 80);
+              <div
+                ref={mirrorRef}
+                aria-hidden="true"
+                className={`pointer-events-none invisible col-start-1 row-start-1 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words text-sm leading-5 ${
+                  layoutState.tall
+                    ? 'min-h-[34dvh] max-h-[50dvh] pt-0.5 pr-3 sm:min-h-[38dvh] sm:max-h-[58dvh]'
+                    : layoutState.expanded
+                      ? 'min-h-6 max-h-36 pt-0.5 pr-3 sm:max-h-52'
+                      : 'max-h-10 py-1.5'
+                }`}
+              >
+                {mirrorText}
+              </div>
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                enterKeyHint={isTouchDevice ? 'enter' : 'send'}
+                value={text}
+                onChange={handleChange}
+                onScroll={(e) => syncTextareaFade(e.currentTarget)}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                onFocus={() => {
+                  if (isTouchDevice && typeof window !== 'undefined') {
+                    window.setTimeout(() => window.scrollTo(0, 0), 80);
+                  }
+                }}
+                disabled={disabled}
+                readOnly={sending}
+                placeholder={
+                  isRunning
+                    ? '运行中：输入可插话纠偏...'
+                    : '输入任务、/指令 或 @文件...'
                 }
-              }}
-              disabled={disabled}
-              readOnly={sending}
-              placeholder={
-                isRunning
-                  ? '运行中：输入内容可实时插话纠偏，或点右侧停止...'
-                  : isTouchDevice
-                    ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
-                    : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
-              }
-              className="col-start-1 row-start-1 h-full min-h-11 max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-0.5 text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:min-h-0 sm:max-h-44 sm:py-1.5"
-            />
+                className={`col-start-1 row-start-1 h-full min-w-0 w-full resize-none overflow-y-auto bg-transparent text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 ${
+                  layoutState.tall
+                    ? 'min-h-[34dvh] max-h-[50dvh] pt-0.5 pr-3 sm:min-h-[38dvh] sm:max-h-[58dvh]'
+                    : layoutState.expanded
+                      ? 'min-h-6 max-h-36 pt-0.5 pr-3 sm:max-h-52'
+                      : 'max-h-10 py-1.5'
+                } ${textareaBottomFade && layoutState.expanded ? 'agy-textarea-fade-bottom' : ''}`}
+              />
+            </div>
           </div>
 
-          <div className="order-3 ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
-            {isRunning && (
+          <div
+            className={`order-3 flex shrink-0 items-center gap-1.5 ${
+              layoutState.expanded ? 'ml-auto' : ''
+            }`}
+          >
+            {layoutState.expanded && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => setLayoutState((prev) => ({ ...prev, tall: !prev.tall }))}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  layoutState.tall
+                    ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
+                    : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+                title={layoutState.tall ? '还原输入区高度' : '放大输入区'}
+                aria-label={layoutState.tall ? '还原输入区高度' : '放大输入区'}
+                aria-pressed={layoutState.tall}
+              >
+                {layoutState.tall ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              </button>
+            )}
+            {isRunning && !submitDisabled && (
               <button
                 type="button"
                 onClick={onCancel}
-                className="flex h-7 items-center gap-1 rounded-lg bg-rose-600 px-2 text-xs font-medium text-white transition hover:bg-rose-500 sm:h-8 sm:rounded-xl sm:px-2.5"
+                className="flex h-8 items-center gap-1 rounded-full bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500"
                 title="中断当前任务"
               >
                 <Square className="h-3 w-3 fill-current" />
@@ -1539,9 +1690,9 @@ export function Composer({
             <button
               type="button"
               onClick={() => void handleSend()}
-              disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
+              disabled={disabled || submitDisabled || sending || (!text.trim() && attachments.length === 0)}
               aria-busy={sending}
-              className={`flex h-7 items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 sm:h-8 sm:rounded-xl sm:px-3 ${
+              className={`flex h-8 items-center gap-1.5 rounded-full bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 sm:px-3 ${
                 sending
                   ? 'cursor-wait opacity-85'
                   : 'disabled:cursor-not-allowed disabled:opacity-40'
@@ -1553,9 +1704,11 @@ export function Composer({
                     : sendStage?.phase === 'creating'
                       ? '正在创建会话...'
                       : '正在发送消息...'
-                  : isRunning
-                    ? '插话纠偏 (Steer)'
-                    : '发送'
+                  : submitDisabled
+                    ? '会话加载中，暂不可发送'
+                    : isRunning
+                      ? '插话纠偏 (Steer)'
+                      : '发送'
               }
             >
               {sending ? (

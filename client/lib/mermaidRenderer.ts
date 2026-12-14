@@ -6,8 +6,16 @@ export type MermaidRenderResult =
 
 let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
 let renderQueue: Promise<unknown> = Promise.resolve();
-let lastTheme: 'default' | 'dark' | null = null;
+let lastThemeKey: string | null = null;
 let renderSeq = 0;
+
+export interface MermaidThemeConfig {
+  key?: string;
+  dark: boolean;
+  primaryColor?: string;
+  lineColor?: string;
+  background?: string;
+}
 
 function loadMermaid() {
   if (!mermaidModulePromise) {
@@ -32,8 +40,10 @@ function cleanupStrayMermaidNodes(renderId: string): void {
  */
 export function renderMermaidDiagram(
   code: string,
-  dark: boolean
+  darkOrTheme: boolean | MermaidThemeConfig
 ): Promise<MermaidRenderResult> {
+  const cfg: MermaidThemeConfig =
+    typeof darkOrTheme === 'boolean' ? { dark: darkOrTheme } : darkOrTheme;
   const task = renderQueue.then(async (): Promise<MermaidRenderResult> => {
     const trimmed = code.trim();
     if (!trimmed) {
@@ -43,17 +53,26 @@ export function renderMermaidDiagram(
     try {
       const mod = await loadMermaid();
       const mermaid = mod.default;
-      const theme: 'default' | 'dark' = dark ? 'dark' : 'default';
-      if (lastTheme !== theme) {
+      const theme: 'default' | 'dark' = cfg.dark ? 'dark' : 'default';
+      const themeKey = cfg.key || `${theme}:${cfg.primaryColor || ''}:${cfg.background || ''}`;
+      if (lastThemeKey !== themeKey) {
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
           theme,
+          themeVariables:
+            cfg.primaryColor || cfg.lineColor || cfg.background
+              ? {
+                  ...(cfg.primaryColor ? { primaryBorderColor: cfg.primaryColor } : {}),
+                  ...(cfg.lineColor ? { lineColor: cfg.lineColor } : {}),
+                  ...(cfg.background ? { background: cfg.background } : {}),
+                }
+              : undefined,
           suppressErrorRendering: true,
           fontFamily:
             'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
         });
-        lastTheme = theme;
+        lastThemeKey = themeKey;
       }
 
       const { svg } = await mermaid.render(renderId, trimmed);

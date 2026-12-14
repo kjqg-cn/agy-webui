@@ -1,4 +1,6 @@
 import type {
+  AppearanceConfig,
+  AppearanceResponse,
   AttachmentMeta,
   ChatMessage,
   CliCommandResult,
@@ -141,6 +143,12 @@ export const api = {
     fetchJson<PromptSnippetsResponse>('/api/snippets', {
       method: 'PUT',
       body: JSON.stringify({ snippets }),
+    }),
+  getAppearance: () => fetchJson<AppearanceResponse>('/api/appearance'),
+  saveAppearance: (config: AppearanceConfig) =>
+    fetchJson<AppearanceResponse>('/api/appearance', {
+      method: 'PUT',
+      body: JSON.stringify({ config }),
     }),
   runCliCommand: (cmd: string, refresh = false, source?: 'cli') => {
     const params = new URLSearchParams();
@@ -502,6 +510,11 @@ export const api = {
       signal ? { signal } : undefined
     );
   },
+  getWorkspaceImageUrl: (filePath: string, cwd?: string) => {
+    const params = new URLSearchParams({ path: filePath });
+    if (cwd) params.set('cwd', cwd);
+    return `/api/workspaces/image?${params.toString()}`;
+  },
   checkUpdates: async (refresh = false, timeoutMs = 35_000): Promise<UpdateCheckResponse> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -652,11 +665,17 @@ export class ReconnectingWsClient {
     ws.onmessage = (evt) => {
       if (this.ws !== ws) return;
       this.clearPongTimer();
+      let parsed: ServerWsMessage;
       try {
-        const parsed = JSON.parse(String(evt.data)) as ServerWsMessage;
-        this.onMessage(parsed);
+        parsed = JSON.parse(String(evt.data)) as ServerWsMessage;
       } catch {
         // Ignore malformed frame
+        return;
+      }
+      try {
+        this.onMessage(parsed);
+      } catch (err) {
+        console.error('[ws] failed to handle incoming message:', err);
       }
     };
 

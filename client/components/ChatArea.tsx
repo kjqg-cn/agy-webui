@@ -1027,9 +1027,9 @@ export function ChatArea({
         onTouchStart={handleUserScrollIntent}
         onWheel={handleUserScrollIntent}
         style={{ overflowAnchor: 'none' }}
-        className="h-full overflow-y-auto px-3 py-4 sm:px-6"
+        className="agy-chat h-full overflow-y-auto px-3 py-4 sm:px-6"
       >
-        <div ref={contentRef} className="mx-auto max-w-4xl space-y-5 pb-6">
+        <div ref={contentRef} className="agy-chat-column mx-auto max-w-4xl space-y-5 pb-6">
           {session.messages.length > 0 && session.hasMoreMessages && (
             <div className="flex justify-center">
               <button
@@ -1239,8 +1239,8 @@ const MessageBubble = React.memo(function MessageBubble({
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
-      <div data-message-id={message.id} className="flex flex-col items-end rounded-2xl">
-        <div className="max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
+      <div data-message-id={message.id} className="agy-msg-user-wrap flex flex-col items-end rounded-2xl">
+        <div className="agy-msg-user max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
               return (
@@ -1376,7 +1376,7 @@ const MessageBubble = React.memo(function MessageBubble({
       : '';
 
   return (
-    <div data-message-id={message.id} className="space-y-2.5 rounded-2xl">
+    <div data-message-id={message.id} className="agy-msg-assistant space-y-2.5 rounded-2xl">
       {message.blocks.map((block, blockIdx) => {
         if (block.kind === 'thought') {
           return (

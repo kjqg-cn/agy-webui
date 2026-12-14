@@ -43,7 +43,13 @@ import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from '../server/turn-metrics
 import { WorkspaceError, WorkspaceService } from '../server/workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
 import { mergeSessionUserHistory } from '../client/lib/composerKeys.js';
-import { SessionStateVersionTracker } from '../shared/protocol.js';
+import {
+  applySessionDelta,
+  mergeIncomingSessionSnapshot,
+  shouldApplyRunningFromPromptAck,
+  type ClientSessionSnapshot,
+} from '../client/lib/sessionWindow.js';
+import { SessionStateVersionTracker, type ChatMessage, type ServerWsMessage } from '../shared/protocol.js';
 import { extractTurnChangedFiles } from '../shared/turn-changes.js';
 import { makeEmptyManagedState } from './helpers.js';
 
@@ -6424,5 +6430,273 @@ test('P2-4: session outline, cross-page search, until jump slicing, validation, 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('R49-02 & R50-02: post-HTTP and new-session subscribe snapshots close HTTP->WS gaps without message loss or duplication', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r4902-'));
+  try {
+    let createdCounter = 0;
+    const sid = 'sess-r4902-gap';
+    let resolvePrompt!: (val: unknown) => void;
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/new') {
+          createdCounter += 1;
+          return {
+            sessionId: createdCounter === 1 ? sid : `sess-r5002-new-${createdCounter}`,
+            configOptions: [],
+          };
+        }
+        if (method === 'session/prompt') {
+          return await new Promise((r) => {
+            resolvePrompt = r;
+          });
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: 'ws-r49', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: 'ws-r49', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      bootId: 'boot-r4902',
+    });
+    await mgr.createSession(tmpDir);
+
+    const makeMockClient = () => {
+      const tracker = new SessionStateVersionTracker();
+      tracker.syncBootId('boot-r4902');
+      let clientSnap: ClientSessionSnapshot | null = null;
+      const frames: ServerWsMessage[] = [];
+      const ws = {
+        OPEN: WebSocket.OPEN,
+        readyState: WebSocket.OPEN,
+        send: (raw: string) => {
+          const msg = JSON.parse(raw) as ServerWsMessage;
+          frames.push(msg);
+          if (msg.type === 'session_snapshot') {
+            if (!tracker.shouldApplySnapshot(msg.snapshot.sessionId, msg.snapshot.stateVersion, msg.bootId ?? msg.snapshot.bootId)) {
+              return;
+            }
+            clientSnap = mergeIncomingSessionSnapshot(clientSnap, msg.snapshot);
+          } else if (msg.type === 'session_delta' && clientSnap && clientSnap.sessionId === msg.sessionId) {
+            if (msg.patch.kind === 'running_state') {
+              if (!tracker.shouldApplyDelta(msg.sessionId, msg.patch.stateVersion, msg.bootId)) return;
+            }
+            clientSnap = applySessionDelta(clientSnap, msg.patch);
+          }
+        },
+        close: () => {},
+      };
+      return {
+        ws,
+        frames,
+        applyHttpSnapshot: (snap: ClientSessionSnapshot) => {
+          assert.equal(tracker.shouldApplySnapshot(snap.sessionId, snap.stateVersion, snap.bootId), true);
+          clientSnap = snap;
+        },
+        applyPromptAck: (ack: { message: ChatMessage; stateVersion?: number; bootId?: string; fromWs?: boolean }) => {
+          if (!clientSnap) return;
+          const sidCurr = clientSnap.sessionId;
+          const shouldApplyRunning = shouldApplyRunningFromPromptAck(tracker, sidCurr, ack);
+          let next = applySessionDelta(clientSnap, { kind: 'message_append', message: ack.message });
+          if (shouldApplyRunning) {
+            next = applySessionDelta(next, {
+              kind: 'running_state',
+              isRunning: true,
+              lastError: null,
+              stateVersion: ack.stateVersion,
+              turnStartedAt: next.turnStartedAt || ack.message.timestamp,
+            });
+          }
+          clientSnap = next;
+        },
+        getSnap: () => clientSnap,
+      };
+    };
+
+    const getAssistantTexts = (snap: ClientSessionSnapshot | null) =>
+      (snap?.messages || [])
+        .filter((m) => m.role === 'assistant')
+        .map((m) =>
+          m.blocks
+            .filter((b): b is { id: string; kind: 'text'; text: string } => b.kind === 'text')
+            .map((b) => b.text)
+            .join('')
+        );
+
+    // Subcase 1: HTTP snapshot sees "AAA", gap emits "BBB", WS subscribes without skipSnapshot, then "CCC" + end_turn
+    const turn1 = await mgr.acceptAndStartPrompt(sid, 'turn 1');
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AAA' } } },
+    });
+
+    const client1 = makeMockClient();
+    const httpSnap1 = await mgr.loadOrGetSession(sid, tmpDir, false, undefined, 30);
+    client1.applyHttpSnapshot(httpSnap1);
+
+    // Emit "BBB" in the HTTP->WS subscribe gap
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BBB' } } },
+    });
+
+    // Subscribe with default skipSnapshot=false (matching fixed openSession / refreshBootstrap)
+    await mgr.subscribe(client1.ws as never, sid, false, undefined, 30);
+
+    // Emit "CCC" and complete turn after subscribe
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CCC' } } },
+    });
+    resolvePrompt({ stopReason: 'end_turn' });
+    await turn1.completion;
+
+    const finalSnap1 = client1.getSnap();
+    assert.ok(finalSnap1);
+    assert.equal(finalSnap1.isRunning, false);
+    const assistantMsg1 = finalSnap1.messages.filter((m) => m.role === 'assistant');
+    assert.equal(assistantMsg1.length, 1);
+    const text1 = assistantMsg1[0].blocks
+      .filter((b): b is { id: string; kind: 'text'; text: string } => b.kind === 'text')
+      .map((b) => b.text)
+      .join('');
+    assert.equal(text1, 'AAABBBCCC', 'Client must recover gap delta BBB without duplicating AAA');
+    mgr.unsubscribe(client1.ws as never, sid);
+
+    // Subcase 2: HTTP snapshot taken before any assistant message; gap creates reply AND finishes turn before subscribe
+    const turn2 = await mgr.acceptAndStartPrompt(sid, 'turn 2');
+    const client2 = makeMockClient();
+    const httpSnap2 = await mgr.loadOrGetSession(sid, tmpDir, false, undefined, 30);
+    client2.applyHttpSnapshot(httpSnap2);
+    assert.equal(httpSnap2.isRunning, true);
+
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Gap reply' } } },
+    });
+    resolvePrompt({ stopReason: 'end_turn' });
+    await turn2.completion;
+
+    await mgr.subscribe(client2.ws as never, sid, false, undefined, 30);
+    const finalSnap2 = client2.getSnap();
+    assert.ok(finalSnap2);
+    assert.equal(finalSnap2.isRunning, false, 'Client must observe turn completion that happened during gap');
+    const assistantMsgs2 = finalSnap2.messages.filter((m) => m.role === 'assistant');
+    assert.equal(assistantMsgs2.length, 2);
+    const text2 = assistantMsgs2[1].blocks
+      .filter((b): b is { id: string; kind: 'text'; text: string } => b.kind === 'text')
+      .map((b) => b.text)
+      .join('');
+    assert.equal(text2, 'Gap reply');
+
+    // R50-02 Subcase 3a: Brand-new session where HTTP POST /prompt + entire turn (AAA, BBB, end_turn)
+    // complete BEFORE delayed initial WS subscribe reaches server -> client recovers AAABBB & isRunning=false
+    const created3a = await mgr.createSession(tmpDir);
+    const client3a = makeMockClient();
+    client3a.applyHttpSnapshot(created3a);
+    const turn3a = await mgr.acceptAndStartPrompt(created3a.sessionId, 'first prompt 3a', undefined, undefined, 'cmid-3a');
+    client3a.applyPromptAck({
+      message: turn3a.message,
+      stateVersion: turn3a.stateVersion,
+      bootId: 'boot-r4902',
+    });
+    assert.equal(client3a.getSnap()?.isRunning, true);
+
+    // Entire assistant reply completes while WS subscribe is still delayed in transit
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: created3a.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AAA' } } },
+    });
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: created3a.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BBB' } } },
+    });
+    resolvePrompt({ stopReason: 'end_turn' });
+    await turn3a.completion;
+
+    // Delayed first subscribe arrives (skipSnapshot=false), followed by post-ACK subscribe (skipSnapshot=true)
+    await mgr.subscribe(client3a.ws as never, created3a.sessionId, false, undefined, 30);
+    await mgr.subscribe(client3a.ws as never, created3a.sessionId, true, undefined, 30);
+
+    const final3a = client3a.getSnap();
+    assert.ok(final3a);
+    assert.equal(final3a.isRunning, false);
+    assert.equal(final3a.messages.filter((m) => m.role === 'user').length, 1);
+    assert.deepEqual(getAssistantTexts(final3a), ['AAABBB']);
+    mgr.unsubscribe(client3a.ws as never, created3a.sessionId);
+
+    // R50-02 Subcase 3b: Brand-new session where first chunk AAA arrives BEFORE delayed WS subscribe,
+    // and BBB + end_turn arrive AFTER subscribe -> client recovers AAA, appends BBB, and finishes cleanly
+    const created3b = await mgr.createSession(tmpDir);
+    const client3b = makeMockClient();
+    client3b.applyHttpSnapshot(created3b);
+    const turn3b = await mgr.acceptAndStartPrompt(created3b.sessionId, 'first prompt 3b', undefined, undefined, 'cmid-3b');
+    client3b.applyPromptAck({
+      message: turn3b.message,
+      stateVersion: turn3b.stateVersion,
+      bootId: 'boot-r4902',
+    });
+
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: created3b.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AAA' } } },
+    });
+
+    // Delayed first subscribe arrives mid-turn (skipSnapshot=false)
+    await mgr.subscribe(client3b.ws as never, created3b.sessionId, false, undefined, 30);
+    await mgr.subscribe(client3b.ws as never, created3b.sessionId, true, undefined, 30);
+
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: created3b.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BBB' } } },
+    });
+    resolvePrompt({ stopReason: 'end_turn' });
+    await turn3b.completion;
+
+    const final3b = client3b.getSnap();
+    assert.ok(final3b);
+    assert.equal(final3b.isRunning, false);
+    assert.equal(final3b.messages.filter((m) => m.role === 'user').length, 1);
+    assert.deepEqual(getAssistantTexts(final3b), ['AAABBB']);
+    mgr.unsubscribe(client3b.ws as never, created3b.sessionId);
+
+    // R50-02 Subcase 3c: Delayed HTTP 202 ACK arrives AFTER WS subscribe snapshot (turn already completed)
+    // -> must NOT duplicate user message and must NOT revert isRunning back to true
+    const created3c = await mgr.createSession(tmpDir);
+    const client3c = makeMockClient();
+    client3c.applyHttpSnapshot(created3c);
+    const turn3c = await mgr.acceptAndStartPrompt(created3c.sessionId, 'first prompt 3c', undefined, undefined, 'cmid-3c');
+    fakeAcp.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: created3c.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AAABBB' } } },
+    });
+    resolvePrompt({ stopReason: 'end_turn' });
+    await turn3c.completion;
+
+    await mgr.subscribe(client3c.ws as never, created3c.sessionId, false, undefined, 30);
+    // Late HTTP 202 ACK arrives after v=2 completed snapshot
+    client3c.applyPromptAck({
+      message: turn3c.message,
+      stateVersion: turn3c.stateVersion,
+      bootId: 'boot-r4902',
+    });
+    const final3c = client3c.getSnap();
+    assert.ok(final3c);
+    assert.equal(final3c.isRunning, false);
+    assert.equal(final3c.messages.filter((m) => m.role === 'user').length, 1);
+    assert.deepEqual(getAssistantTexts(final3c), ['AAABBB']);
+    mgr.unsubscribe(client3c.ws as never, created3c.sessionId);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

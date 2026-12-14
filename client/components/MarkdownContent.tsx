@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy, FileCode2 } from 'lucide-react';
+import { Check, Copy, ExternalLink, FileCode2, Image as ImageIcon } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
+import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { parseFileLinkHref } from '../lib/fileLinks';
 import { useHighlightedLines } from '../lib/highlightLoader';
@@ -11,20 +12,265 @@ import {
   normalizeHighlightLanguage,
   shouldHighlightCode,
 } from '../lib/highlightMeta';
+import {
+  parseShieldsBadge,
+  rehypeSafeHtml,
+  type HastElementNode,
+  type HastNode,
+} from '../lib/markdownSafeHtml';
+import type { ImagePreviewTarget } from './ImageLightbox';
 import { MermaidBlock } from './MermaidBlock';
+
+const REMARK_PLUGINS = [remarkGfm];
+const SAFE_HTML_REHYPE_PLUGINS = [rehypeSafeHtml];
+const EMPTY_REHYPE_PLUGINS: never[] = [];
+
+function normalizeCssDimension(raw: string | number | undefined): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim();
+  if (!s) return undefined;
+  if (/^\d+$/.test(s)) return `${s}px`;
+  if (/^(?:\d+px|(?:100|[1-9]\d?)%)$/.test(s)) return s;
+  return undefined;
+}
+
+function resolveWorkspaceImageSrc(
+  rawSrc: string | undefined,
+  baseFilePath?: string,
+  workspaceCwd?: string
+): { url: string; displayName: string } | null {
+  if (!rawSrc) return null;
+  const trimmed = rawSrc.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || /^data:/i.test(trimmed)) {
+    return null;
+  }
+
+  const parsed = parseFileLinkHref(trimmed, baseFilePath);
+  if (parsed?.path) {
+    const cleanName = parsed.path.replace(/\\/g, '/').split('/').pop() || trimmed;
+    return {
+      url: api.getWorkspaceImageUrl(parsed.path, workspaceCwd),
+      displayName: cleanName,
+    };
+  }
+
+  // Fallback for relative paths when `workspaceCwd` is known without an absolute `baseFilePath`
+  if (
+    workspaceCwd &&
+    !trimmed.startsWith('/') &&
+    !trimmed.startsWith('\\') &&
+    !trimmed.startsWith('#') &&
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    const cleanRel = trimmed.split(/[?#]/)[0].trim();
+    if (!cleanRel) return null;
+    const cleanName = cleanRel.replace(/\\/g, '/').split('/').pop() || cleanRel;
+    return {
+      url: api.getWorkspaceImageUrl(cleanRel, workspaceCwd),
+      displayName: cleanName,
+    };
+  }
+
+  return null;
+}
+
+function useDocumentDark(): boolean {
+  const [isDark, setIsDark] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const root = document.documentElement;
+    const sync = () => setIsDark(root.classList.contains('dark'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
+  return isDark;
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  title,
+  width,
+  height,
+  baseFilePath,
+  workspaceCwd,
+  onPreviewImage,
+}: {
+  src?: string;
+  alt?: string;
+  title?: string;
+  width?: string | number;
+  height?: string | number;
+  baseFilePath?: string;
+  workspaceCwd?: string;
+  onPreviewImage?: (target: ImagePreviewTarget) => void;
+}) {
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLoadFailed(false);
+  }, [src, baseFilePath, workspaceCwd]);
+
+  const trimmedSrc = (src || '').trim();
+  const isExternal = /^https?:\/\//i.test(trimmedSrc);
+
+  // External images: never issue remote fetches (preserves strict CSP `img-src 'self' data: blob:`)
+  if (isExternal) {
+    const shields = parseShieldsBadge(trimmedSrc, alt);
+    if (shields) {
+      return (
+        <span
+          title={title || alt || trimmedSrc}
+          className="mx-0.5 my-0.5 inline-flex items-center overflow-hidden rounded text-[11px] font-medium leading-none shadow-xs align-middle"
+        >
+          {shields.label && (
+            <span className="bg-slate-700 px-1.5 py-1 text-white dark:bg-slate-800">{shields.label}</span>
+          )}
+          <span
+            style={{ backgroundColor: shields.colorHex, textShadow: '0 1px 1px rgb(0 0 0 / 0.25)' }}
+            className="px-1.5 py-1 text-white"
+          >
+            {shields.message}
+          </span>
+        </span>
+      );
+    }
+
+    return (
+      <a
+        href={trimmedSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={title || trimmedSrc}
+        className="mx-0.5 my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100/80 px-2.5 py-1 text-xs text-slate-600 no-underline transition hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-indigo-400 dark:hover:text-indigo-300"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-75" />
+        <span className="truncate">{alt || trimmedSrc}</span>
+        <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
+      </a>
+    );
+  }
+
+  const localImage = resolveWorkspaceImageSrc(trimmedSrc, baseFilePath, workspaceCwd);
+  if (!localImage || loadFailed) {
+    return (
+      <span
+        title={title || trimmedSrc}
+        className="mx-0.5 my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-dashed border-slate-300 bg-slate-100/70 px-2.5 py-1 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-400"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-70" />
+        <span className="truncate">{alt || localImage?.displayName || trimmedSrc || '图片'}</span>
+      </span>
+    );
+  }
+
+  const cssWidth = normalizeCssDimension(width);
+  const cssHeight = normalizeCssDimension(height);
+  const numericWidth = cssWidth && cssWidth.endsWith('px') ? parseInt(cssWidth, 10) : null;
+  const isSmallIcon = numericWidth !== null && numericWidth <= 80;
+  const canLightbox = Boolean(onPreviewImage && !isSmallIcon);
+
+  return (
+    <img
+      src={localImage.url}
+      alt={alt || localImage.displayName}
+      title={title || alt || localImage.displayName}
+      loading="lazy"
+      decoding="async"
+      onError={() => setLoadFailed(true)}
+      onClick={(e) => {
+        if (!canLightbox || !onPreviewImage) return;
+        if (e.currentTarget.closest('a')) return;
+        onPreviewImage({ src: localImage.url, name: alt || localImage.displayName });
+      }}
+      style={{
+        ...(cssWidth ? { width: cssWidth } : {}),
+        ...(cssHeight ? { height: cssHeight } : { height: 'auto' }),
+      }}
+      className={`inline-block max-w-full align-middle ${
+        isSmallIcon
+          ? 'rounded-lg'
+          : 'rounded-lg border border-slate-200/80 shadow-xs dark:border-slate-700/80'
+      } ${canLightbox ? 'cursor-zoom-in transition hover:opacity-95' : ''}`}
+    />
+  );
+}
+
+function MarkdownPicture({
+  node,
+  baseFilePath,
+  workspaceCwd,
+  onPreviewImage,
+}: {
+  node?: HastElementNode;
+  baseFilePath?: string;
+  workspaceCwd?: string;
+  onPreviewImage?: (target: ImagePreviewTarget) => void;
+}) {
+  const isDark = useDocumentDark();
+  const childElements = ((node?.children || []) as HastNode[]).filter(
+    (c): c is HastElementNode => c.type === 'element'
+  );
+
+  let darkSrc: string | undefined;
+  let lightSrc: string | undefined;
+  let imgProps: Record<string, unknown> | null = null;
+
+  for (const child of childElements) {
+    if (child.tagName === 'source') {
+      const media = typeof child.properties?.dataMedia === 'string' ? child.properties.dataMedia : '';
+      const srcset = typeof child.properties?.dataSrcset === 'string' ? child.properties.dataSrcset : '';
+      if (!srcset) continue;
+      if (media.includes('dark')) darkSrc = srcset;
+      else if (media.includes('light')) lightSrc = srcset;
+    } else if (child.tagName === 'img') {
+      imgProps = child.properties || {};
+    }
+  }
+
+  const fallbackSrc = typeof imgProps?.src === 'string' ? imgProps.src : undefined;
+  const resolvedSrc = (isDark ? darkSrc : lightSrc) || fallbackSrc || lightSrc || darkSrc;
+  if (!resolvedSrc) return null;
+
+  return (
+    <MarkdownImage
+      src={resolvedSrc}
+      alt={typeof imgProps?.alt === 'string' ? imgProps.alt : undefined}
+      title={typeof imgProps?.title === 'string' ? imgProps.title : undefined}
+      width={typeof imgProps?.width === 'string' || typeof imgProps?.width === 'number' ? imgProps.width : undefined}
+      height={typeof imgProps?.height === 'string' || typeof imgProps?.height === 'number' ? imgProps.height : undefined}
+      baseFilePath={baseFilePath}
+      workspaceCwd={workspaceCwd}
+      onPreviewImage={onPreviewImage}
+    />
+  );
+}
 
 export const MarkdownContent = React.memo(function MarkdownContent({
   text,
   onOpenFile,
   baseFilePath,
+  workspaceCwd,
+  allowSafeHtml = false,
+  onPreviewImage,
 }: {
   text: string;
   onOpenFile?: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   baseFilePath?: string;
+  workspaceCwd?: string;
+  allowSafeHtml?: boolean;
+  onPreviewImage?: (target: ImagePreviewTarget) => void;
 }) {
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={allowSafeHtml ? SAFE_HTML_REHYPE_PLUGINS : EMPTY_REHYPE_PLUGINS}
       urlTransform={(url) => (/^file:\/\//i.test(url) ? url : defaultUrlTransform(url))}
       components={{
         a({ href, children }) {
@@ -65,6 +311,33 @@ export const MarkdownContent = React.memo(function MarkdownContent({
               {children}
             </span>
           );
+        },
+        img({ src, alt, title, width, height }) {
+          return (
+            <MarkdownImage
+              src={src}
+              alt={alt}
+              title={title}
+              width={width}
+              height={height}
+              baseFilePath={baseFilePath}
+              workspaceCwd={workspaceCwd}
+              onPreviewImage={onPreviewImage}
+            />
+          );
+        },
+        picture({ node }) {
+          return (
+            <MarkdownPicture
+              node={node as unknown as HastElementNode}
+              baseFilePath={baseFilePath}
+              workspaceCwd={workspaceCwd}
+              onPreviewImage={onPreviewImage}
+            />
+          );
+        },
+        source() {
+          return null;
         },
         code({ className, children, ...props }) {
           const isBlock = Boolean(className) || String(children).includes('\n');

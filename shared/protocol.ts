@@ -825,3 +825,5 @@ export const DEFAULT_PROMPT_SNIPPETS: readonly PromptSnippet[] = [
     mode: 'send',
   },
 ];
+
+export * from './appearance.js';

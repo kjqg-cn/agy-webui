@@ -2,11 +2,11 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
+import { bootstrapDocumentAppearance } from './lib/theme';
 import './index.css';
 
-// Sync html.dark & <meta name="theme-color"> before first React render so light mode doesn't lock dark chrome on HTTPS
-applyDocumentTheme(readStoredDarkTheme(), false);
+// Sync html.dark, preset, accent, tokens & custom CSS before first React render (zero FOUC)
+bootstrapDocumentAppearance();
 
 // Recover automatically once if Vite ever fails to preload a stale hashed chunk after a rebuild
 if (typeof window !== 'undefined') {
@@ -53,10 +53,12 @@ if (typeof window !== 'undefined' && window.visualViewport) {
       lastWidth = w;
       maxHeight = h;
       wasKeyboardOpen = false;
+      document.documentElement.dataset.device = 'desktop';
       document.documentElement.dataset.keyboardOpen = '0';
       document.documentElement.style.removeProperty('--app-height');
       return;
     }
+    document.documentElement.dataset.device = 'mobile';
 
     const active = document.activeElement;
     const editableFocused = isEditableElement(active);

@@ -479,3 +479,76 @@ export function applySessionListRefresh(
     unreadAtBySession: pruned.unreadAtBySession,
   };
 }
+
+export interface SessionsListScope {
+  all: boolean;
+  workspace: string;
+}
+
+function normalizeWorkspacePathForCompare(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let p = raw.trim().replace(/\\/g, '/');
+  if (!p) return '';
+  if (/^\/[a-zA-Z]:\//.test(p)) {
+    p = p.slice(1);
+  }
+  while (p.length > 1 && p.endsWith('/') && !/^[a-zA-Z]:\/$/.test(p)) {
+    p = p.slice(0, -1);
+  }
+  if (/^[a-zA-Z]:(?:\/|$)/.test(p) || p.startsWith('//')) {
+    return p.toLowerCase();
+  }
+  return p;
+}
+
+export function isSameWorkspacePath(a: string | undefined | null, b: string | undefined | null): boolean {
+  const na = normalizeWorkspacePathForCompare(a);
+  const nb = normalizeWorkspacePathForCompare(b);
+  return Boolean(na && nb && na === nb);
+}
+
+export function filterSessionsForWorkspaceScope(
+  sessions: readonly SessionSummary[],
+  options: {
+    selectedWorkspace: string;
+    showAllWorkspaces: boolean;
+  }
+): SessionSummary[] {
+  if (options.showAllWorkspaces) {
+    return sessions as SessionSummary[];
+  }
+  if (!options.selectedWorkspace) {
+    return [];
+  }
+  return sessions.filter(
+    (s) =>
+      isSameWorkspacePath(s.cwd, options.selectedWorkspace) ||
+      (s.normalizedCwd ? isSameWorkspacePath(s.normalizedCwd, options.selectedWorkspace) : false)
+  );
+}
+
+/**
+ * Ensures「当前项目」never renders sessions belonging to another workspace while a workspace switch
+ * list request is pending or has failed (P2-01), while keeping「全部项目」cross-workspace behavior intact.
+ */
+export function resolveVisibleSessions(
+  sessions: readonly SessionSummary[],
+  scope: SessionsListScope | null,
+  options: {
+    selectedWorkspace: string;
+    showAllWorkspaces: boolean;
+  }
+): SessionSummary[] {
+  if (options.showAllWorkspaces) {
+    return sessions as SessionSummary[];
+  }
+  if (!options.selectedWorkspace || !scope) {
+    return [];
+  }
+  if (!scope.all) {
+    return isSameWorkspacePath(scope.workspace, options.selectedWorkspace)
+      ? (sessions as SessionSummary[])
+      : [];
+  }
+  return filterSessionsForWorkspaceScope(sessions, options);
+}

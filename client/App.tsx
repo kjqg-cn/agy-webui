@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
-import type { FilePreviewRequest } from '@shared/protocol';
+import { createPortal } from 'react-dom';
+import { AlertCircle, CheckCircle2, Loader2, ShieldAlert, X } from 'lucide-react';
+import {
+  type AppearanceConfig,
+  type ColorModePreference,
+  type FilePreviewRequest,
+  type ThemeAccentId,
+  type ThemePresetId,
+} from '@shared/protocol';
+import { AppearanceModal } from './components/AppearanceModal';
 import { ChatArea, type ChatJumpTarget } from './components/ChatArea';
 import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
@@ -17,7 +25,25 @@ import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
-import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
+import {
+  applyAppearanceToDocument,
+  buildCssPreviewConfirmSaveInput,
+  createNextCssPreviewState,
+  getSystemPrefersDark,
+  isSafeThemeMode,
+  migrateLegacyWorkspaceAccents,
+  readLocalAppearancePrefs,
+  resolveAppearanceSaveInput,
+  resolveEffectiveAccent,
+  resolveEffectiveDark,
+  runWithThemeTransition,
+  shouldAutoMigrateLegacyWorkspaceAccents,
+  writeLocalAppearancePrefs,
+  type AppearanceSaveInput,
+  type LocalAppearancePrefs,
+  type PendingCssPreviewState,
+  type WorkspaceAccentTarget,
+} from './lib/theme';
 
 function isElementClippedOutsideView(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
@@ -87,6 +113,12 @@ export default function App() {
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
   const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+  const [safeThemeMode, setSafeThemeMode] = useState<boolean>(() => isSafeThemeMode());
+  const cssPreviewSeqRef = useRef(0);
+  const confirmingCssPreviewRef = useRef(false);
+  const [pendingCssPreview, setPendingCssPreview] = useState<PendingCssPreviewState | null>(null);
+  const [confirmingCssPreview, setConfirmingCssPreview] = useState(false);
   const activeCwdRef = useRef<string>('');
   const activeSessionIdRef = useRef<string | null>(null);
   const activeLoadedMsgIdsRef = useRef<Set<string>>(new Set());
@@ -229,13 +261,402 @@ export default function App() {
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
   }, []);
-  const [dark, setDark] = useState<boolean>(readStoredDarkTheme);
+  const [localAppearance, setLocalAppearance] = useState<LocalAppearancePrefs>(readLocalAppearancePrefs);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
+  const dark = resolveEffectiveDark(localAppearance.colorMode, systemPrefersDark);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    applyDocumentTheme(dark, true);
-  }, [dark]);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const workspaces = useMemo(() => ui.status?.workspaces || [], [ui.status?.workspaces]);
+  const activeCwd = ui.activeSession?.cwd || ui.selectedWorkspace;
+  const activeWsInfo = useMemo(
+    () =>
+      workspaces.find((w) => w.path === activeCwd || w.normalizedPath === activeCwd) ||
+      workspaces.find((w) => w.path === ui.selectedWorkspace || w.normalizedPath === ui.selectedWorkspace) ||
+      null,
+    [workspaces, activeCwd, ui.selectedWorkspace]
+  );
+  const selectedWorkspaceName = activeWsInfo?.name || activeCwd;
+  const activeWorkspaceTarget: WorkspaceAccentTarget | null = useMemo(
+    () =>
+      activeWsInfo
+        ? { id: activeWsInfo.id, name: activeWsInfo.name, path: activeWsInfo.path }
+        : activeCwd
+          ? { name: activeCwd, path: activeCwd }
+          : null,
+    [activeWsInfo, activeCwd]
+  );
+
+  const activeAppearanceConfig = pendingCssPreview ? pendingCssPreview.config : ui.appearanceConfig;
+  const effectiveThemeAccent = resolveEffectiveAccent(
+    activeAppearanceConfig,
+    activeWorkspaceTarget,
+    workspaces
+  );
+
+  useEffect(() => {
+    applyAppearanceToDocument({
+      config: activeAppearanceConfig,
+      local: localAppearance,
+      isDark: dark,
+      activeWorkspaceName: ui.authenticated ? selectedWorkspaceName : '',
+      activeWorkspace: ui.authenticated ? activeWorkspaceTarget : null,
+      workspaces: ui.authenticated ? workspaces : null,
+      safeMode: safeThemeMode,
+      previewCustomCss:
+        pendingCssPreview && pendingCssPreview.config.customCssEnabled
+          ? pendingCssPreview.config.customCss
+          : undefined,
+    });
+  }, [
+    activeAppearanceConfig,
+    localAppearance,
+    dark,
+    ui.authenticated,
+    selectedWorkspaceName,
+    activeWorkspaceTarget,
+    workspaces,
+    safeThemeMode,
+    pendingCssPreview,
+  ]);
+
+  const isActiveSessionRunning = Boolean(ui.authenticated && ui.activeSession?.isRunning);
+  const hasPendingApproval = Boolean(
+    ui.authenticated && ui.globalPermissions.length + ui.globalElicitations.length > 0
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.agentRunning = isActiveSessionRunning ? 'true' : 'false';
+    document.documentElement.dataset.pendingPermission = hasPendingApproval ? 'true' : 'false';
+  }, [isActiveSessionRunning, hasPendingApproval]);
+
+  const showUiError = ui.showError;
+  const saveUiAppearance = ui.saveAppearance;
+  const migratedWsAccentsSigRef = useRef<string>('');
+
+  // Auto-migrate legacy basename workspaceAccents keys to stable workspace.id ONLY after the
+  // current login's server appearance sync has succeeded and only for uniquely matched names (R49-04, R50-01).
+  // Runs non-optimistically without 404 local fallback so a failed migration PUT never marks
+  // localStorage pendingSync=true or overwrites newer settings saved on another device (P2-01).
+  useEffect(() => {
+    if (!ui.authenticated) {
+      migratedWsAccentsSigRef.current = '';
+      return;
+    }
+    if (
+      !shouldAutoMigrateLegacyWorkspaceAccents({
+        authenticated: ui.authenticated,
+        appearanceSynced: ui.appearanceSynced,
+        workspaces,
+        workspaceAccents: ui.appearanceConfig.workspaceAccents,
+        hasPendingCssPreview: Boolean(pendingCssPreview),
+        confirmingCssPreview,
+      })
+    ) {
+      return;
+    }
+    const sig = `${ui.appearanceSyncSeq}:${JSON.stringify(Object.keys(ui.appearanceConfig.workspaceAccents).sort())}`;
+    if (migratedWsAccentsSigRef.current === sig) return;
+    migratedWsAccentsSigRef.current = sig;
+    void saveUiAppearance(
+      (base) => {
+        const nextMig = migrateLegacyWorkspaceAccents(base.workspaceAccents, workspaces);
+        return nextMig.changed ? { ...base, workspaceAccents: nextMig.workspaceAccents } : base;
+      },
+      { optimistic: false, allowLocalFallback: false }
+    );
+  }, [
+    ui.authenticated,
+    ui.appearanceSynced,
+    ui.appearanceSyncSeq,
+    ui.appearanceConfig.workspaceAccents,
+    workspaces,
+    pendingCssPreview,
+    confirmingCssPreview,
+    saveUiAppearance,
+  ]);
+
+  const handleExitSafeThemeMode = React.useCallback(() => {
+    setSafeThemeMode(false);
+    if (typeof window !== 'undefined') {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('safe-theme');
+        url.searchParams.delete('reset-theme');
+        window.history.replaceState(null, '', url.toString());
+      } catch {
+        // ignore history errors
+      }
+    }
+  }, []);
+
+  const revertPendingCssPreview = React.useCallback(
+    (target: { id?: number; restoreSafeMode: boolean } | null, errorMsg?: string) => {
+      setPendingCssPreview((curr) => {
+        if (!curr) return null;
+        if (target?.id !== undefined && curr.id !== target.id) return curr;
+        return null;
+      });
+      if (target?.restoreSafeMode) {
+        setSafeThemeMode(true);
+      }
+      if (errorMsg) {
+        showUiError(errorMsg);
+      }
+    },
+    [showUiError]
+  );
+
+  // 10-second automatic rollback safeguard bound to a fixed preview deadline (prevents UI lock-out).
+  // Partial edits (e.g. TopBar preset/accent) keep the same preview id & deadline so they cannot extend rollback,
+  // while explicit confirm saves pause countdown while the PUT is in flight.
+  const pendingPreviewId = pendingCssPreview?.id ?? null;
+  const pendingPreviewDeadlineMs = pendingCssPreview?.deadlineMs ?? null;
+  const pendingPreviewRestoreSafeMode = pendingCssPreview?.restoreSafeMode ?? false;
+  useEffect(() => {
+    if (pendingPreviewId === null || pendingPreviewDeadlineMs === null || confirmingCssPreview) return;
+    let reverted = false;
+    const tick = () => {
+      if (reverted) return;
+      const leftMs = pendingPreviewDeadlineMs - Date.now();
+      if (leftMs <= 0) {
+        reverted = true;
+        revertPendingCssPreview(
+          { id: pendingPreviewId, restoreSafeMode: pendingPreviewRestoreSafeMode },
+          '自定义 CSS 10 秒内未确认，已自动回滚至先前安全样式'
+        );
+        return;
+      }
+      const nextSec = Math.ceil(leftMs / 1000);
+      setPendingCssPreview((curr) =>
+        curr && curr.id === pendingPreviewId && curr.remainingSec !== nextSec
+          ? { ...curr, remainingSec: nextSec }
+          : curr
+      );
+    };
+    tick();
+    const timer = window.setInterval(tick, 200);
+    return () => window.clearInterval(timer);
+  }, [
+    pendingPreviewId,
+    pendingPreviewDeadlineMs,
+    pendingPreviewRestoreSafeMode,
+    confirmingCssPreview,
+    revertPendingCssPreview,
+  ]);
+
+  const handleUpdateLocalAppearance = React.useCallback(
+    (patch: Partial<LocalAppearancePrefs>, origin?: { x: number; y: number }) => {
+      const next: LocalAppearancePrefs = { ...localAppearance, ...patch };
+      writeLocalAppearancePrefs(next);
+      const nextDark = resolveEffectiveDark(next.colorMode, systemPrefersDark);
+      const applyDomAndState = () => {
+        applyAppearanceToDocument({
+          config: activeAppearanceConfig,
+          local: next,
+          isDark: nextDark,
+          activeWorkspaceName: ui.authenticated ? selectedWorkspaceName : '',
+          activeWorkspace: ui.authenticated ? activeWorkspaceTarget : null,
+          workspaces: ui.authenticated ? workspaces : null,
+          safeMode: safeThemeMode,
+          previewCustomCss:
+            pendingCssPreview && pendingCssPreview.config.customCssEnabled
+              ? pendingCssPreview.config.customCss
+              : undefined,
+        });
+        setLocalAppearance(next);
+      };
+      if (patch.colorMode !== undefined) {
+        runWithThemeTransition(applyDomAndState, origin, ui.appearanceConfig.viewTransition);
+      } else {
+        applyDomAndState();
+      }
+    },
+    [
+      localAppearance,
+      systemPrefersDark,
+      activeAppearanceConfig,
+      ui.authenticated,
+      ui.appearanceConfig.viewTransition,
+      selectedWorkspaceName,
+      activeWorkspaceTarget,
+      workspaces,
+      safeThemeMode,
+      pendingCssPreview,
+    ]
+  );
+
+  const handleSaveAppearanceConfig = React.useCallback(
+    async (
+      nextInput: AppearanceSaveInput,
+      origin?: { x: number; y: number },
+      options?: { endCssPreview?: boolean }
+    ) => {
+      const shouldEndPreview = Boolean(
+        pendingCssPreview &&
+          !confirmingCssPreview &&
+          (typeof nextInput !== 'function' || options?.endCssPreview)
+      );
+      const nextSafeMode =
+        shouldEndPreview && pendingCssPreview?.restoreSafeMode ? true : safeThemeMode;
+      const domBaseConfig = shouldEndPreview ? ui.appearanceConfig : activeAppearanceConfig;
+      const previewForDom = resolveAppearanceSaveInput(nextInput, domBaseConfig);
+      let savePromise: Promise<{ ok: boolean; localOnly?: boolean; error?: string }> | null = null;
+      const ensureSave = () => {
+        if (!savePromise) {
+          savePromise = saveUiAppearance(nextInput);
+        }
+        return savePromise;
+      };
+      const applyDomAndSave = () => {
+        if (shouldEndPreview) {
+          // Explicitly terminate unconfirmed CSS preview & restore prior safeThemeMode before applying new config
+          revertPendingCssPreview(pendingCssPreview);
+        } else if (typeof nextInput === 'function') {
+          // Keep live custom CSS preview in sync with partial edits while preserving original id & deadlineMs
+          setPendingCssPreview((curr) =>
+            curr ? { ...curr, config: resolveAppearanceSaveInput(nextInput, curr.config) } : null
+          );
+        }
+        applyAppearanceToDocument({
+          config: previewForDom,
+          local: localAppearance,
+          isDark: dark,
+          activeWorkspaceName: ui.authenticated ? selectedWorkspaceName : '',
+          activeWorkspace: ui.authenticated ? activeWorkspaceTarget : null,
+          workspaces: ui.authenticated ? workspaces : null,
+          safeMode: nextSafeMode,
+          previewCustomCss:
+            !shouldEndPreview &&
+            typeof nextInput === 'function' &&
+            pendingCssPreview &&
+            previewForDom.customCssEnabled
+              ? previewForDom.customCss
+              : undefined,
+        });
+        ensureSave();
+      };
+      if (origin && previewForDom.viewTransition) {
+        return new Promise<{ ok: boolean; localOnly?: boolean; error?: string }>((resolve) => {
+          runWithThemeTransition(
+            () => {
+              applyDomAndSave();
+              void ensureSave().then(resolve);
+            },
+            origin,
+            true
+          );
+        });
+      }
+      applyDomAndSave();
+      return ensureSave();
+    },
+    [
+      activeAppearanceConfig,
+      ui.appearanceConfig,
+      confirmingCssPreview,
+      pendingCssPreview,
+      revertPendingCssPreview,
+      saveUiAppearance,
+      ui.authenticated,
+      localAppearance,
+      dark,
+      selectedWorkspaceName,
+      activeWorkspaceTarget,
+      workspaces,
+      safeThemeMode,
+    ]
+  );
+
+  const handleStartCustomCssPreview = React.useCallback(
+    (nextConfig: AppearanceConfig, successLabel: string, options?: { replaceAll?: boolean }): boolean => {
+      if (confirmingCssPreviewRef.current || confirmingCssPreview) return false;
+      const nextPreview = createNextCssPreviewState({
+        id: ++cssPreviewSeqRef.current,
+        current: pendingCssPreview,
+        confirming: false,
+        safeThemeMode,
+        nextConfig,
+        successLabel,
+        replaceAll: options?.replaceAll,
+      });
+      if (!nextPreview) return false;
+      setSafeThemeMode(false);
+      setPendingCssPreview(nextPreview);
+      return true;
+    },
+    [safeThemeMode, pendingCssPreview, confirmingCssPreview]
+  );
+
+  const handleConfirmCustomCssPreview = React.useCallback(async () => {
+    if (!pendingCssPreview || confirmingCssPreviewRef.current || confirmingCssPreview) return;
+    confirmingCssPreviewRef.current = true;
+    setConfirmingCssPreview(true);
+    try {
+      const target = pendingCssPreview;
+      const saveInput = buildCssPreviewConfirmSaveInput(target);
+      // Defer formal state/localStorage commit until PUT succeeds so a 5xx/network failure truly rolls back
+      const res = await saveUiAppearance(saveInput, { optimistic: false });
+      if (!res.ok) {
+        revertPendingCssPreview(target, res.error || '保存自定义 CSS 失败，已自动回滚');
+        return;
+      }
+      setPendingCssPreview((curr) => (curr && curr.id === target.id ? null : curr));
+      if (target.restoreSafeMode) {
+        handleExitSafeThemeMode();
+      }
+    } finally {
+      confirmingCssPreviewRef.current = false;
+      setConfirmingCssPreview(false);
+    }
+  }, [pendingCssPreview, confirmingCssPreview, saveUiAppearance, revertPendingCssPreview, handleExitSafeThemeMode]);
+
+  const handleRevertCustomCssPreview = React.useCallback(() => {
+    if (confirmingCssPreviewRef.current || confirmingCssPreview) return;
+    revertPendingCssPreview(pendingCssPreview);
+  }, [pendingCssPreview, confirmingCssPreview, revertPendingCssPreview]);
+
+  const handleQuickChangeColorMode = React.useCallback(
+    (mode: ColorModePreference, origin?: { x: number; y: number }) => {
+      handleUpdateLocalAppearance({ colorMode: mode }, origin);
+    },
+    [handleUpdateLocalAppearance]
+  );
+
+  const handleQuickChangePreset = React.useCallback(
+    (preset: ThemePresetId, origin?: { x: number; y: number }) => {
+      void handleSaveAppearanceConfig((base) => ({ ...base, preset }), origin);
+    },
+    [handleSaveAppearanceConfig]
+  );
+
+  const handleQuickChangeAccent = React.useCallback(
+    (accent: ThemeAccentId, origin?: { x: number; y: number }) => {
+      void handleSaveAppearanceConfig((base) => ({ ...base, accent }), origin);
+    },
+    [handleSaveAppearanceConfig]
+  );
+
+  const handleDisableCustomCssFromSafeMode = React.useCallback(async () => {
+    const res = await saveUiAppearance(
+      (base) => ({ ...base, customCssEnabled: false, customTokens: {} }),
+      { optimistic: false }
+    );
+    if (!res.ok) {
+      showUiError(res.error || '停用自定义样式失败，请重试');
+      return;
+    }
+    handleExitSafeThemeMode();
+  }, [saveUiAppearance, showUiError, handleExitSafeThemeMode]);
 
   const activeSessionTitle = ui.authenticated ? ui.activeSession?.title?.trim() || '' : '';
   useEffect(() => {
@@ -344,17 +765,12 @@ export default function App() {
       <LoginScreen
         onLogin={ui.login}
         dark={dark}
-        onToggleDark={() => setDark((v) => !v)}
+        onToggleDark={() => handleUpdateLocalAppearance({ colorMode: dark ? 'light' : 'dark' })}
         notice={ui.toastError}
         onDismissNotice={ui.dismissError}
       />
     );
   }
-
-  const workspaces = ui.status?.workspaces || [];
-  const activeCwd = ui.activeSession?.cwd || ui.selectedWorkspace;
-  const activeWsInfo = workspaces.find((w) => w.path === activeCwd) || workspaces.find((w) => w.path === ui.selectedWorkspace);
-  const selectedWorkspaceName = activeWsInfo?.name || activeCwd;
 
   const handleOpenResume = () => {
     setSidebarOpen(true);
@@ -378,7 +794,7 @@ export default function App() {
       : ui.draftCommands;
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="agy-app-shell flex h-full w-full overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -386,7 +802,8 @@ export default function App() {
         agyVersion={ui.status?.agyVersion}
         workspaces={workspaces}
         selectedWorkspace={ui.selectedWorkspace}
-        onSelectWorkspace={ui.setSelectedWorkspace}
+        workspaceAccents={activeAppearanceConfig.workspaceAccents}
+        onSelectWorkspace={ui.selectWorkspace}
         showAllWorkspacesSessions={ui.showAllWorkspacesSessions}
         onToggleShowAll={ui.setShowAllWorkspacesSessions}
         sessions={ui.sessions}
@@ -421,6 +838,9 @@ export default function App() {
           sessionTitle={ui.activeSession?.title || ''}
           wsConnected={ui.wsConnected}
           dark={dark}
+          colorMode={localAppearance.colorMode}
+          themePreset={activeAppearanceConfig.preset}
+          themeAccent={effectiveThemeAccent}
           soundVolume={ui.soundVolume}
           desktopNotificationsEnabled={ui.desktopNotificationsEnabled}
           pendingPermissionCount={ui.globalPermissions.length + ui.globalElicitations.length}
@@ -429,7 +849,13 @@ export default function App() {
           unreadFailedCount={sidebarBadgeCounts.unreadFailedCount}
           outlineDrawerOpen={outlineDrawerOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
-          onToggleDark={() => setDark((v) => !v)}
+          onChangeColorMode={handleQuickChangeColorMode}
+          onChangeThemePreset={handleQuickChangePreset}
+          onChangeThemeAccent={handleQuickChangeAccent}
+          onOpenAppearanceModal={() => {
+            setAppearanceModalOpen(true);
+            void ui.refreshAppearance();
+          }}
           onChangeSoundVolume={ui.setSoundVolume}
           onChangeDesktopNotificationsEnabled={ui.setDesktopNotificationsEnabled}
           onOpenGitDrawer={() => openGitDrawer()}
@@ -439,6 +865,31 @@ export default function App() {
           onSyncSession={() => void ui.syncActiveSession()}
           onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
+
+        {safeThemeMode && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+            <span className="flex items-center gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>已进入外观安全模式（跳过自定义 CSS 与 Token 覆盖）</span>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleDisableCustomCssFromSafeMode()}
+                className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500"
+              >
+                永久停用自定义样式
+              </button>
+              <button
+                type="button"
+                onClick={handleExitSafeThemeMode}
+                className="rounded-md border border-amber-500/40 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/15"
+              >
+                退出安全模式
+              </button>
+            </div>
+          </div>
+        )}
 
         {ui.toastError && (
           <div className="flex shrink-0 items-center justify-between gap-2 bg-rose-600 px-4 py-2 text-xs text-white">
@@ -550,6 +1001,7 @@ export default function App() {
               cwd={activeCwd}
               isRunning={Boolean(ui.activeSession?.isRunning)}
               disabled={false}
+              submitDisabled={ui.sessionLoading}
               configOptions={effectiveConfigOptions}
               modes={effectiveModes}
               availableCommands={effectiveCommands}
@@ -604,6 +1056,7 @@ export default function App() {
         <FileViewerDrawer
           request={filePreviewReq}
           onClose={closeFilePreview}
+          onPreviewImage={setPreviewImage}
         />
       )}
 
@@ -630,6 +1083,89 @@ export default function App() {
         onSaveSnippets={ui.savePromptSnippets}
         onClose={() => setSnippetsModalOpen(false)}
       />
+      <AppearanceModal
+        open={appearanceModalOpen}
+        config={activeAppearanceConfig}
+        localPrefs={localAppearance}
+        effectiveDark={dark}
+        synced={ui.appearanceSynced}
+        safeMode={safeThemeMode}
+        cssConfirming={confirmingCssPreview}
+        activeWorkspace={activeWorkspaceTarget}
+        workspaces={workspaces}
+        onUpdateLocalPrefs={handleUpdateLocalAppearance}
+        onSaveConfig={handleSaveAppearanceConfig}
+        onStartCustomCssPreview={handleStartCustomCssPreview}
+        onClose={() => setAppearanceModalOpen(false)}
+      />
+      {pendingCssPreview &&
+        createPortal(
+          <div
+            role="alertdialog"
+            aria-label="自定义 CSS 预览确认"
+            style={{
+              position: 'fixed',
+              top: '14px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 2147483647,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              flexWrap: 'wrap',
+              maxWidth: 'calc(100vw - 24px)',
+              padding: '10px 14px',
+              borderRadius: '14px',
+              backgroundColor: '#0f172a',
+              color: '#f8fafc',
+              border: '1px solid rgba(251, 191, 36, 0.7)',
+              boxShadow: '0 16px 40px rgba(0, 0, 0, 0.45)',
+              fontSize: '12px',
+              opacity: 1,
+              visibility: 'visible',
+              pointerEvents: 'auto',
+            }}
+          >
+            <span style={{ fontWeight: 500 }}>
+              自定义样式预览中（{pendingCssPreview.remainingSec}s 后自动回滚）— 页面显示正常吗？
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                disabled={confirmingCssPreview}
+                onClick={() => void handleConfirmCustomCssPreview()}
+                style={{
+                  padding: '5px 12px',
+                  borderRadius: '8px',
+                  backgroundColor: '#10b981',
+                  color: '#ffffff',
+                  fontWeight: 600,
+                  border: 'none',
+                  cursor: confirmingCssPreview ? 'wait' : 'pointer',
+                }}
+              >
+                {confirmingCssPreview ? '保存中...' : '保留并保存'}
+              </button>
+              <button
+                type="button"
+                disabled={confirmingCssPreview}
+                onClick={handleRevertCustomCssPreview}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: '8px',
+                  backgroundColor: 'rgba(255, 255, 255, 0.12)',
+                  color: '#f8fafc',
+                  fontWeight: 500,
+                  border: '1px solid rgba(255, 255, 255, 0.25)',
+                  cursor: 'pointer',
+                }}
+              >
+                立即撤销
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />
     </div>
   );

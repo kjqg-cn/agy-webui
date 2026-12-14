@@ -2266,7 +2266,11 @@ export class SessionManager {
       loaded.lastActiveAt = Date.now();
     }
     if (!skipSnapshot) {
-      this.sendWs(ws, { type: 'session_snapshot', snapshot });
+      // Rebuild snapshot AFTER adding ws to subscribers so deltas arriving while loadOrGetSession resolved are included (R49-02)
+      this.sendWs(ws, {
+        type: 'session_snapshot',
+        snapshot: loaded ? this.buildSnapshot(loaded, effectiveLimit) : snapshot,
+      });
     }
   }
 

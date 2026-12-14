@@ -7,6 +7,7 @@ import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ClientWsMessage, ServerWsMessage } from '../shared/protocol.js';
 import { AcpClient } from './acp-client.js';
+import { APPEARANCE_FILE_NAME, AppearanceStore } from './appearance-store.js';
 import { AttachmentStore } from './attachment-store.js';
 import { AuthService } from './auth.js';
 import { CliBridge } from './cli-bridge.js';
@@ -69,6 +70,9 @@ const turnMetrics = new TurnMetricsStore({
 });
 const snippets = new SnippetStore({
   filePath: path.join(config.projectRoot, SNIPPETS_FILE_NAME),
+});
+const appearance = new AppearanceStore({
+  filePath: path.join(config.projectRoot, APPEARANCE_FILE_NAME),
 });
 const cli = new CliBridge(config);
 const acp = new AcpClient({
@@ -169,6 +173,7 @@ app.use(
     sessions,
     attachments,
     snippets,
+    appearance,
     updates,
     bootId,
     webuiVersion,

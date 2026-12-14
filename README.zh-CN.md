@@ -14,7 +14,7 @@
 
 一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
 
-> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动点击确认后触发的官方 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
+> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy mcp list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动二次确认后触发的官方 `agy mcp enable/disable`、`agy plugin enable/disable` 与 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
 
 ---
 
@@ -70,16 +70,20 @@ flowchart LR
 
 ## 核心特性
 
-- **工作空间白名单**：自动读取 `~/.gemini/antigravity-cli/settings.json` 中的 `trustedWorkspaces`，支持切换项目并强制阻止越权访问白名单以外的目录。
-- **与本机 CLI 会话完全互通**：可新建会话或续聊本机的历史会话；回到本机终端后用 `agy -c` / `agy -r <id>` / `/resume` 即可看到在 WebUI 上的完整对话与改动。
-- **实时流式、耗时统计与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff，支持消息时间与实时/定稿耗时（回合、思考块、工具调用及中间回复，含等待审批耗时明细）；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
-- **完整指令支持**：
-  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
-  - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases 新版本及更新说明；仅当检测到新版本且由你确认点击后才执行更新（CLI 更新自动确认 `agy acp` 退出并排空只读 CLI 查询后才替换二进制；WebUI 一键自更新默认关闭，开启 `ENABLE_SELF_UPDATE=true` 后在隔离 `git worktree` 中构建并实机执行 `--self-check` 启动自检，切换后保留旧版备份直至新进程成功监听端口，配合 `bootId` 探活与 `spawn` 模式启动失败自动回滚）；
-  - `@` 快速检索当前工作空间文件并插入路径引用；点击会话或文档中的 `file://` 与 Markdown 相对文件链接打开侧滑预览抽屉，支持抽屉内多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、滚动与视图模式恢复及返回闪烁定位；
-  - 支持图片与文件附件上传（图片直传视觉模型、中小文本通过 ACP `embeddedContext` 注入、PDF/大文件保存至独立临时目录零污染 Git 工作区；历史附件默认懒加载、预选与历史图片均支持点击灯箱查看原图）、运行中插话纠偏（Steering）和一键中断（Cancel）。
-- **大会话自适应分页与工具懒加载**：首屏按内容长度动态截取最近 2–10 条消息（凑满至少一屏），上滑无感锚定加载更多；折叠态工具调用详情（`rawInput`/`rawOutput`/Diff）默认剥离并在点击展开时按需拉取，大幅压缩移动端流量与首屏渲染开销；实时展示 `agy` 版本号、上下文窗口占用（tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**（切标签/重连自动同步缓存额度）、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
-- **移动端优化与断线恢复**：支持 PWA 添加到手机主屏幕；切后台/锁屏/断网重连后自动恢复当前会话流与待审批权限卡片。
+- **工作空间白名单与本机 CLI 完全互通**：自动读取 `~/.gemini/antigravity-cli/settings.json` 中的 `trustedWorkspaces`，强制阻止越权访问白名单以外的目录、Git 与文件/图片；可新建会话或续聊本机历史会话，回到终端用 `agy -c` / `agy -r <id>` / `/resume` 无缝衔接完整对话与改动。
+- **实时流式、多会话运行态与权限审批**：流式展示思考过程（可折叠）、按需懒加载的 28 种语言代码语法高亮（亮暗双主题同步）、Mermaid 图表渲染（`strict` 安全模式 + 图表/源码切换 + 全屏缩放）、工具调用与每轮折叠式变更文件汇总条，附带消息时间与实时/定稿耗时明细；侧边栏实时呈现并发会话「运行中」与「后台已完成未读」标记；触发 `ask` 规则时实时弹出 **Allow / Reject** 审批卡片，支持 4 档提示音量、试听与桌面通知。
+- **完整指令、快捷短语与三态输入框**：
+  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/outline`、`/search`、`/usage`、`/credits`、`/mcp`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
+  - `⚡` 贴按钮弹层整合横向常用 `/` 指令条与跨端同步快捷短语（支持弹窗增删改排序/JSON 导入导出、有草稿或附件时直发自动降级为插入）；
+  - 统一三态滞回输入框（单行胶囊 → 双行全宽卡片 + 底栏 `⤢` 放大/还原）、当前会话 `↑`/`↓` 历史回显、运行中插话纠偏（Steering）、一键中断（Cancel），以及图片与文件附件上传（视觉直传、`embeddedContext` 文本注入、临时隔离目录防污染 Git、历史懒加载与灯箱原图查看）。
+- **侧滑文件预览、提问目录与跨分页搜索**：
+  - `@` 快速检索工作区文件并插入引用；点击 `file://` 或 Markdown 相对链接打开侧滑预览抽屉，支持多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、逐行语法高亮、零 `rehype-raw` 的白名单安全 HTML / 离线徽章 / 跟随明暗主题 `<picture>` 与受控工作区图片灯箱预览、以及返回闪烁定位；
+  - 顶栏右侧抽屉提供全会话 **提问目录（Turn Outline）与跨分页字面搜索**（桌面端并排停靠 / 移动端自动收起），支持按需居中窗口跳转、双向翻页与一键回到最新。
+- **结构化信息中心、MCP/插件控制与更新中心**：
+  - `Permissions`、`Skills`、`Agents`、`Plugins`、`Hooks`、`Config` 支持可搜索结构化卡片与原文回退视图，内置行内二次确认的 **MCP 服务器与插件启停开关**（敏感凭据自动脱敏）；
+  - 点击侧边栏版本号（或 `/update`）手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases；确认后执行更新（CLI 更新排空进程后再替换；可选开启 `ENABLE_SELF_UPDATE=true` 在隔离 `git worktree` 中构建并通过 `--self-check` 与失败回滚保障）。
+- **三层渐进式外观与主题工作台**：内置 5 套视觉风格（经典现代 / 暖纸阅读 / 极客终端 / OLED 极黑 / 柔光玻璃）× 6 种强调色、本机明暗模式（跟随系统 / 浅色 / 深色）与字号/宽屏、气泡/文档流布局、工作区专属色标、主题包 JSON 导入导出，以及经解码安全校验的自定义 CSS（支持 10 秒未确认自动回滚与 `?safe-theme=1` 逃生模式）。
+- **大会话性能、额度可视化与移动端 PWA**：首屏自适应分页与工具详情懒加载，实时展示 `agy` 版本、上下文进度条（`tokens / 1M`）、**Gemini & 3P 模型 5H / 7D 额度与倒计时**、AI Credits 余额、Git Diff 审查抽屉，以及手机 PWA 切后台/断网自动恢复。
 
 ---
 

@@ -218,7 +218,7 @@
 .agy-md li { margin: 0.2em 0; }
 
 .agy-md blockquote {
-  border-left: 3px solid rgb(99 102 241 / 0.6);
+  border-left: 3px solid color-mix(in srgb, var(--agy-accent, #6366f1) 65%, transparent);
   padding-left: 0.85em;
   margin: 0.6em 0;
   opacity: 0.9;
@@ -231,6 +231,11 @@
   font-size: 0.85rem;
   display: block;
   overflow-x: auto;
+}
+
+.agy-md table:has(td[width]) {
+  display: table;
+  table-layout: fixed;
 }
 
 .agy-md th,
@@ -254,6 +259,57 @@
 .agy-md hr {
   border-color: rgb(148 163 184 / 0.2);
   margin: 0.9em 0;
+}
+
+.agy-md [data-align="center"] {
+  text-align: center;
+}
+
+.agy-md [data-align="right"] {
+  text-align: right;
+}
+
+.agy-md [data-align="left"] {
+  text-align: left;
+}
+
+.agy-md td[data-align="center"],
+.agy-md th[data-align="center"] {
+  text-align: center;
+}
+
+.agy-md td[data-align="right"],
+.agy-md th[data-align="right"] {
+  text-align: right;
+}
+
+.agy-md details {
+  margin: 0.65em 0;
+  border: 1px solid rgb(148 163 184 / 0.25);
+  border-radius: 0.65rem;
+  padding: 0.45em 0.75em;
+}
+
+.agy-md summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.agy-md kbd {
+  display: inline-block;
+  padding: 0.1em 0.4em;
+  font-size: 0.8em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  border: 1px solid rgb(148 163 184 / 0.4);
+  border-bottom-width: 2px;
+  border-radius: 0.35rem;
+  background: rgb(148 163 184 / 0.12);
+}
+
+.agy-md sub,
+.agy-md sup {
+  font-size: 0.78em;
+  line-height: 0;
 }
 
 .safe-pb {
@@ -395,5 +451,376 @@
 }
 
 .agy-mermaid-host svg {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+/* ============================================================================
+   P2-5 Appearance System: Semantic Tokens, 5 Visual Personas, 6 Accents,
+   Typography/Width/Stream Layout, Ambient Run Glow & View Transition Reveal
+   ============================================================================ */
+
+:root {
+  --agy-accent: #4f46e5;
+  --agy-accent-glow: rgba(79, 70, 229, 0.32);
+  --agy-user-bubble-bg: #e8f3fe;
+  --agy-user-bubble-border: #c7dffb;
+}
+
+html.dark {
+  --agy-accent: #6366f1;
+  --agy-accent-glow: rgba(99, 102, 241, 0.36);
+  --agy-user-bubble-bg: #1a2942;
+  --agy-user-bubble-border: #2a3f63;
+}
+
+.agy-msg-user {
+  background-color: var(--agy-user-bubble-bg);
+  border-color: var(--agy-user-bubble-border);
+}
+
+/* Custom token surface overrides (activated only when --agy-surface / --agy-bg are set by presets or custom tokens) */
+html[data-theme-preset="paper"]:not(.dark) .agy-topbar,
+html[data-theme-preset="paper"]:not(.dark) .agy-composer,
+html[data-theme-preset="terminal"]:not(.dark) .agy-topbar,
+html[data-theme-preset="terminal"]:not(.dark) .agy-composer {
+  background-color: var(--agy-surface);
+}
+
+html[data-theme-preset="paper"]:not(.dark) .agy-app-shell,
+html[data-theme-preset="terminal"]:not(.dark) .agy-app-shell {
+  background-color: var(--color-slate-50);
+}
+
+/* --- Visual Persona: Editorial Paper (warm low-fatigue reading) --- */
+html[data-theme-preset="paper"]:not(.dark) {
+  --color-slate-50: #f6f1e7;
+  --color-slate-100: #ede5d6;
+  --color-slate-200: #dfd5c3;
+  --color-slate-300: #cbbda6;
+  --color-slate-400: #8c7f6e;
+  --color-slate-500: #6f6354;
+  --color-slate-600: #554b3e;
+  --color-slate-700: #40372d;
+  --color-slate-800: #302820;
+  --color-slate-900: #241e18;
+  --color-slate-950: #1a1511;
+  --agy-surface: #fcf9f3;
+  --agy-user-bubble-bg: #efe7d8;
+  --agy-user-bubble-border: #d9ccb6;
+}
+
+html.dark[data-theme-preset="paper"] {
+  --color-slate-950: #161311;
+  --color-slate-900: #1f1b18;
+  --color-slate-800: #2d2723;
+  --color-slate-700: #3f3731;
+  --color-slate-600: #574d45;
+  --color-slate-500: #7a6e63;
+  --color-slate-400: #a5988b;
+  --color-slate-300: #cbc1b5;
+  --color-slate-200: #e2dad0;
+  --color-slate-100: #f1ebe3;
+  --color-slate-50: #faf6f0;
+  --agy-user-bubble-bg: #2a241f;
+  --agy-user-bubble-border: #443a32;
+}
+
+html[data-theme-preset="paper"] .agy-md {
+  line-height: 1.72;
+}
+
+/* --- Visual Persona: Geek Terminal (sharp corners & monospace tone) --- */
+html[data-theme-preset="terminal"] {
+  --radius-2xl: 0.375rem;
+  --radius-xl: 0.25rem;
+  --radius-lg: 0.25rem;
+}
+
+html[data-theme-preset="terminal"] .agy-composer-box {
+  border-radius: var(--radius-2xl);
+}
+
+html[data-theme-preset="terminal"]:not(.dark) {
+  --color-slate-50: #eef4f0;
+  --color-slate-100: #e1ece5;
+  --color-slate-200: #c7d9cd;
+  --color-slate-300: #abc4b3;
+  --color-slate-400: #5f7a6a;
+  --color-slate-500: #466151;
+  --color-slate-700: #24382c;
+  --color-slate-900: #122119;
+  --agy-surface: #f6faf7;
+  --agy-user-bubble-bg: #dfeee4;
+  --agy-user-bubble-border: #b3d2bd;
+}
+
+html.dark[data-theme-preset="terminal"] {
+  --color-slate-950: #070b0a;
+  --color-slate-900: #0d1412;
+  --color-slate-800: #182622;
+  --color-slate-700: #253a33;
+  --color-slate-600: #365249;
+  --color-slate-400: #82a89c;
+  --color-slate-300: #b2d1c7;
+  --color-slate-100: #dcf3ea;
+  --agy-user-bubble-bg: #10211c;
+  --agy-user-bubble-border: #23473c;
+}
+
+html[data-theme-preset="terminal"] .agy-chat-column,
+html[data-theme-preset="terminal"] .agy-composer-box,
+html[data-theme-preset="terminal"] .agy-sidebar {
+  font-family: var(--font-mono);
+}
+
+/* --- Visual Persona: OLED True Black / Crisp White --- */
+html[data-theme-preset="oled"]:not(.dark) {
+  --color-slate-50: #ffffff;
+  --color-slate-100: #f4f4f5;
+  --color-slate-200: #e4e4e7;
+  --color-slate-300: #d4d4d8;
+  --color-slate-400: #71717a;
+  --color-slate-500: #52525b;
+  --color-slate-700: #27272a;
+  --color-slate-900: #09090b;
+  --agy-user-bubble-bg: #f4f4f5;
+  --agy-user-bubble-border: #d4d4d8;
+}
+
+html.dark[data-theme-preset="oled"] {
+  --color-slate-950: #000000;
+  --color-slate-900: #09090b;
+  --color-slate-800: #18181b;
+  --color-slate-700: #27272a;
+  --color-slate-600: #3f3f46;
+  --color-slate-500: #71717a;
+  --color-slate-400: #a1a1aa;
+  --color-slate-300: #d4d4d8;
+  --color-slate-100: #fafafa;
+  --agy-user-bubble-bg: #111114;
+  --agy-user-bubble-border: #2b2b32;
+}
+
+/* --- Visual Persona: Frosted Aura (pure CSS ambient radial glow + translucent chrome) --- */
+html[data-theme-preset="aura"]:not(.dark) {
+  --color-slate-50: #f3f6ff;
+  --color-slate-100: #e8eeff;
+  --color-slate-200: #d4defa;
+  --color-slate-300: #bccaf2;
+  --agy-user-bubble-bg: color-mix(in srgb, var(--agy-accent) 11%, #ffffff);
+  --agy-user-bubble-border: color-mix(in srgb, var(--agy-accent) 26%, #d4defa);
+}
+
+html[data-theme-preset="aura"]:not(.dark) .agy-app-shell {
+  background-image:
+    radial-gradient(60% 45% at 15% 0%, color-mix(in srgb, var(--agy-accent) 14%, transparent), transparent 70%),
+    radial-gradient(50% 40% at 88% 100%, rgba(56, 189, 248, 0.12), transparent 72%);
+}
+
+html.dark[data-theme-preset="aura"] {
+  --color-slate-950: #070b18;
+  --color-slate-900: #0d1428;
+  --color-slate-800: #1a2544;
+  --color-slate-700: #2a3963;
+  --color-slate-400: #93a4cc;
+  --agy-user-bubble-bg: color-mix(in srgb, var(--agy-accent) 18%, #0f172a);
+  --agy-user-bubble-border: color-mix(in srgb, var(--agy-accent) 38%, #1e293b);
+}
+
+html.dark[data-theme-preset="aura"] .agy-app-shell {
+  background-image:
+    radial-gradient(58% 42% at 16% 0%, color-mix(in srgb, var(--agy-accent) 22%, transparent), transparent 72%),
+    radial-gradient(48% 38% at 85% 100%, rgba(14, 165, 233, 0.14), transparent 72%);
+}
+
+html[data-theme-preset="aura"] .agy-topbar,
+html[data-theme-preset="aura"] .agy-composer,
+html[data-theme-preset="aura"] .agy-sidebar {
+  backdrop-filter: blur(14px);
+}
+
+html[data-theme-preset="aura"]:not(.dark) .agy-topbar,
+html[data-theme-preset="aura"]:not(.dark) .agy-composer,
+html[data-theme-preset="aura"]:not(.dark) .agy-sidebar {
+  background-color: rgba(255, 255, 255, 0.78);
+}
+
+html.dark[data-theme-preset="aura"] .agy-topbar,
+html.dark[data-theme-preset="aura"] .agy-composer,
+html.dark[data-theme-preset="aura"] .agy-sidebar {
+  background-color: rgba(13, 20, 40, 0.78);
+}
+
+/* --- Accent Palettes (override Tailwind v4 indigo scale seamlessly) --- */
+html[data-accent="emerald"] {
+  --color-indigo-100: #d1fae5;
+  --color-indigo-200: #a7f3d0;
+  --color-indigo-300: #6ee7b7;
+  --color-indigo-400: #34d399;
+  --color-indigo-500: #10b981;
+  --color-indigo-600: #059669;
+  --color-indigo-700: #047857;
+  --color-indigo-800: #065f46;
+  --agy-accent: #059669;
+  --agy-accent-glow: rgba(16, 185, 129, 0.34);
+}
+html.dark[data-accent="emerald"] {
+  --agy-accent: #10b981;
+}
+
+html[data-accent="amber"] {
+  --color-indigo-100: #fef3c7;
+  --color-indigo-200: #fde68a;
+  --color-indigo-300: #fcd34d;
+  --color-indigo-400: #fbbf24;
+  --color-indigo-500: #f59e0b;
+  --color-indigo-600: #d97706;
+  --color-indigo-700: #b45309;
+  --color-indigo-800: #92400e;
+  --agy-accent: #d97706;
+  --agy-accent-glow: rgba(245, 158, 11, 0.34);
+}
+html.dark[data-accent="amber"] {
+  --agy-accent: #f59e0b;
+}
+
+html[data-accent="rose"] {
+  --color-indigo-100: #ffe4e6;
+  --color-indigo-200: #fecdd3;
+  --color-indigo-300: #fda4af;
+  --color-indigo-400: #fb7185;
+  --color-indigo-500: #f43f5e;
+  --color-indigo-600: #e11d48;
+  --color-indigo-700: #be123c;
+  --color-indigo-800: #9f1239;
+  --agy-accent: #e11d48;
+  --agy-accent-glow: rgba(244, 63, 94, 0.34);
+}
+html.dark[data-accent="rose"] {
+  --agy-accent: #f43f5e;
+}
+
+html[data-accent="cyan"] {
+  --color-indigo-100: #e0f2fe;
+  --color-indigo-200: #bae6fd;
+  --color-indigo-300: #7dd3fc;
+  --color-indigo-400: #38bdf8;
+  --color-indigo-500: #0ea5e9;
+  --color-indigo-600: #0284c7;
+  --color-indigo-700: #0369a1;
+  --color-indigo-800: #075985;
+  --agy-accent: #0284c7;
+  --agy-accent-glow: rgba(14, 165, 233, 0.34);
+}
+html.dark[data-accent="cyan"] {
+  --agy-accent: #0ea5e9;
+}
+
+html[data-accent="mono"] {
+  --color-indigo-100: #f4f4f5;
+  --color-indigo-200: #e4e4e7;
+  --color-indigo-300: #d4d4d8;
+  --color-indigo-400: #a1a1aa;
+  --color-indigo-500: #52525b;
+  --color-indigo-600: #27272a;
+  --color-indigo-700: #18181b;
+  --color-indigo-800: #09090b;
+  --agy-accent: #27272a;
+  --agy-accent-glow: rgba(113, 113, 122, 0.32);
+}
+html.dark[data-accent="mono"] {
+  --color-indigo-500: #71717a;
+  --color-indigo-600: #52525b;
+  --color-indigo-700: #3f3f46;
+  --agy-accent: #a1a1aa;
+}
+
+/* --- Typography, Width & Stream Chat Layout --- */
+html[data-font-size="compact"] .agy-chat-column {
+  font-size: 0.84rem;
+}
+html[data-font-size="compact"] .agy-msg-user {
+  font-size: 0.84rem;
+  padding: 0.5rem 0.85rem;
+}
+html[data-font-size="compact"] .agy-md {
+  font-size: 0.84rem;
+  line-height: 1.55;
+}
+
+html[data-font-size="large"] .agy-chat-column {
+  font-size: 1rem;
+}
+html[data-font-size="large"] .agy-msg-user {
+  font-size: 1rem;
+}
+html[data-font-size="large"] .agy-md {
+  font-size: 1rem;
+  line-height: 1.75;
+}
+
+html[data-content-width="wide"] .agy-chat-column,
+html[data-content-width="wide"] .agy-composer-inner {
+  max-width: 78rem;
+}
+
+html[data-chat-layout="stream"] .agy-msg-user-wrap {
+  align-items: stretch;
+}
+html[data-chat-layout="stream"] .agy-msg-user {
+  max-width: 100%;
+  border-radius: var(--radius-xl, 0.75rem);
+  border-left-width: 3px;
+  border-left-color: var(--agy-accent);
+}
+
+/* --- Ambient Run / Pending-Permission Glow --- */
+@keyframes agy-ambient-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--agy-glow-color, var(--agy-accent)) 36%, transparent),
+                0 0 16px -4px color-mix(in srgb, var(--agy-glow-color, var(--agy-accent)) 28%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--agy-glow-color, var(--agy-accent)) 68%, transparent),
+                0 0 24px -3px color-mix(in srgb, var(--agy-glow-color, var(--agy-accent)) 48%, transparent);
+  }
+}
+
+html[data-ambient-glow="1"][data-agent-running="true"] .agy-composer-box {
+  --agy-glow-color: var(--agy-accent);
+  border-color: color-mix(in srgb, var(--agy-accent) 62%, transparent);
+  animation: agy-ambient-pulse 2.4s ease-in-out infinite;
+}
+
+html[data-ambient-glow="1"][data-pending-permission="true"] .agy-composer-box {
+  --agy-glow-color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.75);
+  animation: agy-ambient-pulse 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-ambient-glow="1"][data-agent-running="true"] .agy-composer-box,
+  html[data-ambient-glow="1"][data-pending-permission="true"] .agy-composer-box {
+    animation: none;
+  }
+}
+
+/* Smooth theme-agnostic bottom fade mask for overflowing Composer textarea (preserves far-right scrollbar opacity) */
+.agy-textarea-fade-bottom {
+  -webkit-mask-image:
+    linear-gradient(to left, #000 0, #000 10px, transparent 10px),
+    linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
+  mask-image:
+    linear-gradient(to left, #000 0, #000 10px, transparent 10px),
+    linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
+}
+
+/* --- View Transitions API Circular Theme Reveal --- */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-new(root) {
+  z-index: 9999;
 }

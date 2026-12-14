@@ -8,6 +8,17 @@ import { loadTrustedWorkspaces, normalizeWorkspacePath, toNativePath, type Serve
 
 const execFileAsync = promisify(execFile);
 
+const WORKSPACE_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.svg': 'image/svg+xml',
+};
+
 const IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -611,8 +622,104 @@ export class WorkspaceService {
     };
   }
 
+  async readWorkspaceImage(
+    rawFilePath: string,
+    rawCwd?: string
+  ): Promise<{ path: string; name: string; mimeType: string; isSvg: boolean; data: Buffer }> {
+    if (!rawFilePath || typeof rawFilePath !== 'string') {
+      throw new WorkspaceError('File path is required', 400);
+    }
+
+    const trimmedRaw = rawFilePath.trim();
+    if (!trimmedRaw) {
+      throw new WorkspaceError('Invalid file path', 400);
+    }
+
+    const looksAbsolute =
+      path.isAbsolute(trimmedRaw) ||
+      (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(trimmedRaw));
+    let nativeTarget: string;
+    if (!looksAbsolute && rawCwd && rawCwd.trim()) {
+      const ws = this.assertTrusted(rawCwd);
+      nativeTarget = path.resolve(ws.path, trimmedRaw);
+    } else {
+      nativeTarget = toNativePath(trimmedRaw);
+    }
+
+    if (!nativeTarget) {
+      throw new WorkspaceError('Invalid file path', 400);
+    }
+
+    if (isSensitiveFilePath(nativeTarget)) {
+      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(nativeTarget)}`, 403);
+    }
+
+    let realTarget: string;
+    try {
+      realTarget = await fs.realpath(nativeTarget);
+    } catch {
+      throw new WorkspaceError(`图片不存在或无法访问：${nativeTarget}`, 404);
+    }
+
+    if (isSensitiveFilePath(realTarget)) {
+      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(realTarget)}`, 403);
+    }
+
+    const ext = path.extname(realTarget).toLowerCase();
+    const mimeType = WORKSPACE_IMAGE_MIME_BY_EXT[ext];
+    if (!mimeType) {
+      throw new WorkspaceError('仅支持预览常见图片格式（PNG/JPEG/WebP/GIF/AVIF/ICO/SVG）', 415);
+    }
+
+    const preStat = await fs.stat(realTarget);
+    if (!preStat.isFile()) {
+      throw new WorkspaceError('目标路径不是普通文件', 400);
+    }
+
+    const allowed = await this.resolveAllowedFileScope(realTarget, false);
+    if (!allowed) {
+      throw new WorkspaceError('该图片不在 trustedWorkspaces 白名单或会话产物目录内，已拒绝远程读取', 403);
+    }
+
+    const maxBytes = 10 * 1024 * 1024;
+    const handle = await fs.open(realTarget, 'r');
+    let data: Buffer;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new WorkspaceError('目标路径不是普通文件', 400);
+      }
+      if (stat.size > maxBytes) {
+        throw new WorkspaceError('图片体积超过 10 MB 限制', 413);
+      }
+      const probeCap = Math.min(Math.max(stat.size, 0) + 1, maxBytes + 1);
+      const rawBuf = Buffer.alloc(probeCap);
+      let totalRead = 0;
+      while (totalRead < probeCap) {
+        const { bytesRead } = await handle.read(rawBuf, totalRead, probeCap - totalRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+      if (totalRead > maxBytes) {
+        throw new WorkspaceError('图片体积超过 10 MB 限制', 413);
+      }
+      data = rawBuf.subarray(0, totalRead);
+    } finally {
+      await handle.close();
+    }
+
+    return {
+      path: realTarget,
+      name: path.basename(realTarget),
+      mimeType,
+      isSvg: ext === '.svg',
+      data,
+    };
+  }
+
   private async resolveAllowedFileScope(
-    realTarget: string
+    realTarget: string,
+    allowLogRoots = true
   ): Promise<{ displayPath: string; workspaceName: string } | null> {
     const trusted = this.listTrusted().filter((w) => w.exists);
     for (const ws of trusted) {
@@ -673,7 +780,7 @@ export class WorkspaceService {
     ];
 
     const ext = path.extname(realTarget).toLowerCase();
-    if (ext === '.log' || ext === '.txt') {
+    if (allowLogRoots && (ext === '.log' || ext === '.txt')) {
       for (const entry of logRoots) {
         try {
           const realLogRoot = await fs.realpath(entry.root);

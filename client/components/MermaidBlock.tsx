@@ -14,6 +14,7 @@ import {
 import { copyText } from '../lib/clipboard';
 import { shouldRenderMermaid } from '../lib/highlightMeta';
 import { renderMermaidDiagram } from '../lib/mermaidRenderer';
+import { getMermaidPaletteForDocument } from '../lib/theme';
 
 const FORBIDDEN_SVG_DOM_TAGS = new Set([
   'script',
@@ -31,22 +32,23 @@ const FORBIDDEN_SVG_DOM_TAGS = new Set([
 
 const UNSAFE_URI_RE = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)/i;
 
-function useDocumentDarkMode(): boolean {
-  const [dark, setDark] = useState<boolean>(() =>
-    typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false
-  );
+function useDocumentMermaidTheme() {
+  const [palette, setPalette] = useState(() => getMermaidPaletteForDocument());
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const root = document.documentElement;
-    const sync = () => setDark(root.classList.contains('dark'));
+    const sync = () => {
+      const next = getMermaidPaletteForDocument();
+      setPalette((prev) => (prev.key === next.key ? prev : next));
+    };
     sync();
     const obs = new MutationObserver(sync);
-    obs.observe(root, { attributes: true, attributeFilter: ['class'] });
+    obs.observe(root, { attributes: true, attributeFilter: ['class', 'data-theme-preset', 'data-accent'] });
     return () => obs.disconnect();
   }, []);
 
-  return dark;
+  return palette;
 }
 
 /**
@@ -119,7 +121,7 @@ const MAX_ZOOM = 2.0;
 const ZOOM_STEP = 0.25;
 
 export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: string }) {
-  const dark = useDocumentDarkMode();
+  const mermaidTheme = useDocumentMermaidTheme();
   const [viewMode, setViewMode] = useState<'diagram' | 'source'>('diagram');
   const [svg, setSvg] = useState<string | null>(null);
   const [rendering, setRendering] = useState(false);
@@ -148,7 +150,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
 
     const timer = window.setTimeout(() => {
       setRendering(true);
-      void renderMermaidDiagram(code, dark).then((res) => {
+      void renderMermaidDiagram(code, mermaidTheme).then((res) => {
         if (cancelled) return;
         setRendering(false);
         if (res.ok) {
@@ -166,7 +168,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [code, dark, tooLarge]);
+  }, [code, mermaidTheme, tooLarge]);
 
   const showingDiagram = viewMode === 'diagram' && !tooLarge && Boolean(svg);
 

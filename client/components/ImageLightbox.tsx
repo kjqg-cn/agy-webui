@@ -49,10 +49,15 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   useEffect(() => {
     if (!imageSrc) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
+      }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
   }, [imageSrc]);
 
   if (!image) return null;
@@ -61,7 +66,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
 
   return (
     <div
-      className="agy-fade-in fixed inset-0 z-50 flex flex-col bg-slate-950/90 backdrop-blur-sm"
+      className="agy-fade-in fixed inset-0 z-[60] flex flex-col bg-slate-950/90 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="原图预览"

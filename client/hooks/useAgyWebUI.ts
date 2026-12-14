@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   SessionStateVersionTracker,
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
+  type AppearanceConfig,
   type ChatMessage,
   type GitStatusSummary,
   type PendingElicitation,
@@ -34,13 +35,17 @@ import {
   applySessionRunSync,
   clearSessionUnread,
   createInitialSessionActivity,
+  filterSessionsForWorkspaceScope,
+  isSameWorkspacePath,
   markSessionLocallyRunning,
   parseStoredUnreadSessions,
   removeStoredSessionUnread,
+  resolveVisibleSessions,
   syncUnreadFromStorage,
   UNREAD_SESSIONS_STORAGE_KEY,
   writeStoredUnreadSessions,
   type SessionActivityState,
+  type SessionsListScope,
   type UnreadFinishStatus,
 } from '../lib/sessionActivity';
 import {
@@ -55,6 +60,18 @@ import {
   type SavePromptSnippetsResult,
   type SnippetsSyncHost,
 } from '../lib/promptSnippets';
+import {
+  AppearanceSyncCoordinator,
+  executeAppearanceRefresh,
+  executeAppearanceSave,
+  parseCachedAppearanceState,
+  readCachedAppearanceState,
+  SYNCED_APPEARANCE_STORAGE_KEY,
+  writeCachedAppearanceConfig,
+  type AppearanceSaveInput,
+  type AppearanceSaveOptions,
+  type AppearanceSyncHost,
+} from '../lib/theme';
 import {
   applySessionDelta,
   mergeAroundMessagesPage,
@@ -227,12 +244,18 @@ export function useAgyWebUI() {
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>('');
   const [showAllWorkspacesSessions, setShowAllWorkspacesSessions] = useState(false);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sessionsScope, setSessionsScope] = useState<SessionsListScope | null>(null);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionActivity, setSessionActivity] = useState<SessionActivityState>(() =>
     createInitialSessionActivity()
   );
   const [activeSession, setActiveSession] = useState<ClientSessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
+  const sessionLoadingRef = useRef(false);
+  const setSessionLoadingSync = useCallback((loading: boolean) => {
+    sessionLoadingRef.current = loading;
+    setSessionLoading(loading);
+  }, []);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [loadingNewerMessages, setLoadingNewerMessages] = useState(false);
   const [pinBottomSeq, setPinBottomSeq] = useState(0);
@@ -260,6 +283,15 @@ export function useAgyWebUI() {
   const promptSnippetsRef = useRef<PromptSnippet[]>(initialSnippetsState.snippets);
   const snippetsPendingSyncRef = useRef<boolean>(initialSnippetsState.pendingSync);
   const promptSnippetsSyncErrorRef = useRef<string | null>(null);
+
+  const [initialAppearanceState] = useState(() => readCachedAppearanceState());
+  const [appearanceConfig, setAppearanceConfig] = useState<AppearanceConfig>(() => initialAppearanceState.config);
+  const [appearanceSynced, setAppearanceSynced] = useState(false);
+  const [appearanceSyncSeq, setAppearanceSyncSeq] = useState(0);
+
+  const appearanceCoordinatorRef = useRef<AppearanceSyncCoordinator>(new AppearanceSyncCoordinator());
+  const appearanceConfigRef = useRef<AppearanceConfig>(initialAppearanceState.config);
+  const appearancePendingSyncRef = useRef<boolean>(initialAppearanceState.pendingSync);
 
   const wsRef = useRef<ReconnectingWsClient | null>(null);
   const sessionsRef = useRef<SessionSummary[]>(sessions);
@@ -447,15 +479,22 @@ export function useAgyWebUI() {
     }
   }, []);
 
+  const syncActiveSessionRefs = useCallback((next: ClientSessionSnapshot | null) => {
+    activeSessionRef.current = next;
+    activeSessionIdRef.current = next?.sessionId || null;
+    activeSessionConfigRef.current = next?.configOptions || [];
+    activeSessionMetaRef.current = next ? { title: next.title, cwd: next.cwd } : { title: '', cwd: '' };
+  }, []);
+
   const updateActiveSession = useCallback(
     (updater: (prev: ClientSessionSnapshot | null) => ClientSessionSnapshot | null): ClientSessionSnapshot | null => {
       const next = updater(activeSessionRef.current);
       if (next === activeSessionRef.current) return next;
-      activeSessionRef.current = next;
+      syncActiveSessionRefs(next);
       setActiveSession(next);
       return next;
     },
-    []
+    [syncActiveSessionRefs]
   );
 
   const setActiveSessionSync = useCallback(
@@ -467,10 +506,7 @@ export function useAgyWebUI() {
       const nextSnap: ClientSessionSnapshot | null = snap
         ? { ...snap, detachedTailEntries: undefined, tailObservationSeq: 0 }
         : null;
-      activeSessionRef.current = nextSnap;
-      activeSessionIdRef.current = nextSnap?.sessionId || null;
-      activeSessionMetaRef.current = nextSnap ? { title: nextSnap.title, cwd: nextSnap.cwd } : { title: '', cwd: '' };
-      activeSessionConfigRef.current = nextSnap?.configOptions || [];
+      syncActiveSessionRefs(nextSnap);
       if (nextSnap?.sessionId) {
         updateSessionActivity((prev) => clearSessionUnread(prev, nextSnap.sessionId));
         removeStoredSessionUnread(nextSnap.sessionId);
@@ -479,7 +515,7 @@ export function useAgyWebUI() {
       }
       setActiveSession(nextSnap);
     },
-    [invalidateOlderMessagesLoad, notifySessionRead, updateClockOffset, updateSessionActivity]
+    [invalidateOlderMessagesLoad, notifySessionRead, syncActiveSessionRefs, updateClockOffset, updateSessionActivity]
   );
 
   const syncPendingFromSnapshot = useCallback((snap: SessionSnapshot) => {
@@ -517,14 +553,6 @@ export function useAgyWebUI() {
     }
   }, [usage]);
 
-  useEffect(() => {
-    activeSessionIdRef.current = activeSession?.sessionId || null;
-    activeSessionConfigRef.current = activeSession?.configOptions || [];
-    if (activeSession) {
-      activeSessionMetaRef.current = { title: activeSession.title, cwd: activeSession.cwd };
-    }
-  }, [activeSession]);
-
   const showError = useCallback((msg: string) => {
     setToastError(msg);
     window.setTimeout(() => {
@@ -533,21 +561,49 @@ export function useAgyWebUI() {
   }, []);
 
   const setSelectedWorkspaceSync = useCallback((next: string | ((prev: string) => string)) => {
-    const resolved = typeof next === 'function' ? next(selectedWorkspaceRef.current) : next;
-    if (resolved !== selectedWorkspaceRef.current) {
+    const prev = selectedWorkspaceRef.current;
+    const resolved = typeof next === 'function' ? next(prev) : next;
+    if (resolved !== prev) {
       selectedWorkspaceRef.current = resolved;
       draftWorkspaceEpochRef.current += 1;
       sessionsReqIdRef.current += 1;
       gitStatusReqIdRef.current += 1;
+      // Clear stale workspace sessions immediately in single-workspace mode so pending/failed loads
+      // never leave another workspace's clickable entries in Sidebar or draft Recent Sessions (P2-01).
+      if (!showAllWorkspacesRef.current && (!resolved || !prev || !isSameWorkspacePath(resolved, prev))) {
+        sessionsRef.current = [];
+        setSessions([]);
+        setSessionsScope(null);
+        setSessionsLoading(Boolean(resolved));
+      }
     }
     setSelectedWorkspace(resolved);
   }, []);
 
   const setShowAllWorkspacesSessionsSync = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
-    const resolved = typeof next === 'function' ? next(showAllWorkspacesRef.current) : next;
-    if (resolved !== showAllWorkspacesRef.current) {
+    const prev = showAllWorkspacesRef.current;
+    const resolved = typeof next === 'function' ? next(prev) : next;
+    if (resolved !== prev) {
       showAllWorkspacesRef.current = resolved;
       sessionsReqIdRef.current += 1;
+      if (!resolved) {
+        const targetWs = selectedWorkspaceRef.current;
+        const scoped = filterSessionsForWorkspaceScope(sessionsRef.current, {
+          selectedWorkspace: targetWs,
+          showAllWorkspaces: false,
+        });
+        sessionsRef.current = scoped;
+        setSessions((curr) =>
+          filterSessionsForWorkspaceScope(curr, {
+            selectedWorkspace: targetWs,
+            showAllWorkspaces: false,
+          })
+        );
+        setSessionsScope(targetWs ? { all: false, workspace: targetWs } : null);
+        if (scoped.length === 0) {
+          setSessionsLoading(Boolean(targetWs));
+        }
+      }
     }
     setShowAllWorkspacesSessions(resolved);
   }, []);
@@ -610,12 +666,13 @@ export function useAgyWebUI() {
             skipRunStateMerge,
           })
         );
-        setSessions(
-          res.sessions.map((s) => {
-            const liveRunning = Boolean(nextActivity.runningIds[s.sessionId]);
-            return s.isRunning === liveRunning ? s : { ...s, isRunning: liveRunning };
-          })
-        );
+        const nextSessions = res.sessions.map((s) => {
+          const liveRunning = Boolean(nextActivity.runningIds[s.sessionId]);
+          return s.isRunning === liveRunning ? s : { ...s, isRunning: liveRunning };
+        });
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+        setSessionsScope({ all, workspace: all ? '' : workspace || '' });
         if (currentId) {
           const matched = res.sessions.find((s) => s.sessionId === currentId);
           if (matched?.title) {
@@ -736,78 +793,163 @@ export function useAgyWebUI() {
     [buildSnippetsSyncHost]
   );
 
+  const buildAppearanceSyncHost = useCallback(
+    (): AppearanceSyncHost => ({
+      coordinator: appearanceCoordinatorRef.current,
+      getAppearance: () => api.getAppearance(),
+      saveAppearance: (next) => api.saveAppearance(next),
+      readLocalState: () => readCachedAppearanceState(),
+      getCurrentState: () => ({
+        config: appearanceConfigRef.current,
+        pendingSync: appearancePendingSyncRef.current,
+      }),
+      commitOptimistic: (next) => {
+        appearanceConfigRef.current = next;
+        appearancePendingSyncRef.current = true;
+        setAppearanceConfig(next);
+        writeCachedAppearanceConfig(next, undefined, { pendingSync: true });
+      },
+      commitSynced: (next) => {
+        appearanceConfigRef.current = next;
+        appearancePendingSyncRef.current = false;
+        setAppearanceConfig(next);
+        setAppearanceSynced(true);
+        setAppearanceSyncSeq((seq) => seq + 1);
+        writeCachedAppearanceConfig(next, undefined, { pendingSync: false });
+      },
+      commitLocalFallback: (next) => {
+        appearanceConfigRef.current = next;
+        appearancePendingSyncRef.current = true;
+        setAppearanceConfig(next);
+        setAppearanceSynced(false);
+        writeCachedAppearanceConfig(next, undefined, { pendingSync: true });
+      },
+      markUnsynced: (preservePending = false) => {
+        if (preservePending) {
+          appearancePendingSyncRef.current = true;
+        }
+        setAppearanceSynced(false);
+      },
+      onUnauthorized: () => {
+        setAuthenticated(false);
+      },
+      getErrorStatus: (err) => (err instanceof ApiError ? err.status : null),
+    }),
+    []
+  );
+
+  const refreshAppearance = useCallback(async () => {
+    await executeAppearanceRefresh(buildAppearanceSyncHost());
+  }, [buildAppearanceSyncHost]);
+
+  const saveAppearance = useCallback(
+    async (
+      nextInput: AppearanceSaveInput,
+      options?: AppearanceSaveOptions
+    ): Promise<{ ok: boolean; localOnly?: boolean; error?: string }> =>
+      executeAppearanceSave(buildAppearanceSyncHost(), nextInput, options),
+    [buildAppearanceSyncHost]
+  );
+
   const refreshBootstrap = useCallback(async () => {
     void refreshPromptSnippets();
-    const wsEpochBefore = wsBootEpochRef.current;
-    const st = await api.getStatus();
-    if (wsBootEpochRef.current === wsEpochBefore) {
-      versionTrackerRef.current.syncBootId(st.bootId);
+    void refreshAppearance();
+    // Claim loading lock up front whenever restoring a direct #s=<id> hash session so sending
+    // cannot create a stray draft session while /api/status or /api/sessions/:id/load is pending (R49-01).
+    const initialHashSid = !activeSessionIdRef.current ? readSessionIdFromHash() : null;
+    const bootstrapReqId = initialHashSid ? ++openRequestIdRef.current : null;
+    if (initialHashSid) {
+      setSessionLoadingSync(true);
     }
-    setStatus(st);
-    statusDefaultsRef.current = {
-      configOptions: st.defaultConfigOptions || [],
-      modes: st.defaultModes || null,
-    };
-    if (st.cachedUsage) {
-      setUsage((curr) => pickNewerUsage(curr, st.cachedUsage || null));
-    }
-    setUsageUpdatedAtMs(Date.now());
-    // New/draft sessions always start from settings.json defaults provided by /api/status
-    setDraftConfigOptions((curr) => (curr.length > 0 ? curr : st.defaultConfigOptions || []));
-    setDraftModes((curr) => curr || st.defaultModes || null);
-    const savedWs = (() => {
-      try {
-        return localStorage.getItem('agy_webui_workspace') || '';
-      } catch {
-        return '';
+    try {
+      const wsEpochBefore = wsBootEpochRef.current;
+      const st = await api.getStatus();
+      if (wsBootEpochRef.current === wsEpochBefore) {
+        versionTrackerRef.current.syncBootId(st.bootId);
       }
-    })();
-    const validSaved = st.workspaces.find((w) => w.path === savedWs && w.exists);
-    const defaultWs = validSaved?.path || st.workspaces.find((w) => w.exists)?.path || st.workspaces[0]?.path || '';
-    setSelectedWorkspaceSync((curr) => (curr && st.workspaces.some((w) => w.path === curr) ? curr : defaultWs));
+      setStatus(st);
+      statusDefaultsRef.current = {
+        configOptions: st.defaultConfigOptions || [],
+        modes: st.defaultModes || null,
+      };
+      if (st.cachedUsage) {
+        setUsage((curr) => pickNewerUsage(curr, st.cachedUsage || null));
+      }
+      setUsageUpdatedAtMs(Date.now());
+      // New/draft sessions always start from settings.json defaults provided by /api/status
+      setDraftConfigOptions((curr) => (curr.length > 0 ? curr : st.defaultConfigOptions || []));
+      setDraftModes((curr) => curr || st.defaultModes || null);
+      const savedWs = (() => {
+        try {
+          return localStorage.getItem('agy_webui_workspace') || '';
+        } catch {
+          return '';
+        }
+      })();
+      const validSaved = st.workspaces.find((w) => w.path === savedWs && w.exists);
+      const defaultWs = validSaved?.path || st.workspaces.find((w) => w.exists)?.path || st.workspaces[0]?.path || '';
+      setSelectedWorkspaceSync((curr) => (curr && st.workspaces.some((w) => w.path === curr) ? curr : defaultWs));
 
-    // Restore active session across browser refresh if hash #s=<id> is present (lightweight load, no ACP recycle)
-    const hashSid = readSessionIdFromHash();
-    if (hashSid && !activeSessionIdRef.current) {
-      const reqId = ++openRequestIdRef.current;
-      setSessionLoading(true);
-      try {
-        const snap = await api.loadSession(
-          hashSid,
-          undefined,
-          false,
-          readSessionConfigPrefs(hashSid),
-          getAdaptiveMessageLimit()
-        );
-        if (openRequestIdRef.current !== reqId) return;
-        if (!versionTrackerRef.current.shouldApplySnapshot(snap.sessionId, snap.stateVersion, snap.bootId)) {
+      // Restore active session across browser refresh if hash #s=<id> is present (lightweight load, no ACP recycle)
+      const hashSid = initialHashSid || readSessionIdFromHash();
+      if (hashSid && !activeSessionIdRef.current) {
+        if (bootstrapReqId !== null && openRequestIdRef.current !== bootstrapReqId) {
           return;
         }
-        setActiveSessionSync(snap);
-        syncPendingFromSnapshot(snap);
-        prevRunningRef.current = snap.isRunning;
-        const workspaceChanged = Boolean(snap.cwd && snap.cwd !== selectedWorkspaceRef.current);
-        if (snap.cwd) setSelectedWorkspaceSync(snap.cwd);
-        wsRef.current?.send({
-          type: 'subscribe',
-          sessionId: snap.sessionId,
-          skipSnapshot: true,
-          messageLimit: getAdaptiveMessageLimit(),
-        });
-        if (!workspaceChanged) {
-          void refreshGitStatus(snap.cwd);
+        const reqId = bootstrapReqId ?? ++openRequestIdRef.current;
+        if (bootstrapReqId === null) {
+          setSessionLoadingSync(true);
         }
-      } catch {
-        if (openRequestIdRef.current === reqId) {
-          writeSessionIdToHash(null);
-        }
-      } finally {
-        if (openRequestIdRef.current === reqId) {
-          setSessionLoading(false);
+        try {
+          const snap = await api.loadSession(
+            hashSid,
+            undefined,
+            false,
+            readSessionConfigPrefs(hashSid),
+            getAdaptiveMessageLimit()
+          );
+          if (openRequestIdRef.current !== reqId) return;
+          if (!versionTrackerRef.current.shouldApplySnapshot(snap.sessionId, snap.stateVersion, snap.bootId)) {
+            return;
+          }
+          setActiveSessionSync(snap);
+          syncPendingFromSnapshot(snap);
+          prevRunningRef.current = snap.isRunning;
+          const workspaceChanged = Boolean(snap.cwd && snap.cwd !== selectedWorkspaceRef.current);
+          if (snap.cwd) setSelectedWorkspaceSync(snap.cwd);
+          // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
+          wsRef.current?.send({
+            type: 'subscribe',
+            sessionId: snap.sessionId,
+            messageLimit: getAdaptiveMessageLimit(),
+          });
+          if (!workspaceChanged) {
+            void refreshGitStatus(snap.cwd);
+          }
+        } catch {
+          if (openRequestIdRef.current === reqId) {
+            writeSessionIdToHash(null);
+          }
+        } finally {
+          if (openRequestIdRef.current === reqId) {
+            setSessionLoadingSync(false);
+          }
         }
       }
+    } finally {
+      if (bootstrapReqId !== null && openRequestIdRef.current === bootstrapReqId) {
+        setSessionLoadingSync(false);
+      }
     }
-  }, [refreshGitStatus, refreshPromptSnippets, setActiveSessionSync, setSelectedWorkspaceSync, syncPendingFromSnapshot]);
+  }, [
+    refreshAppearance,
+    refreshGitStatus,
+    refreshPromptSnippets,
+    setActiveSessionSync,
+    setSelectedWorkspaceSync,
+    setSessionLoadingSync,
+    syncPendingFromSnapshot,
+  ]);
 
   // Initial auth check
   useEffect(() => {
@@ -826,6 +968,15 @@ export function useAgyWebUI() {
   // Bootstrap + WebSocket lifecycle when authenticated
   useEffect(() => {
     if (!authenticated) {
+      openRequestIdRef.current += 1;
+      sessionsReqIdRef.current += 1;
+      setSessionLoadingSync(false);
+      setSessionsLoading(false);
+      sessionsRef.current = [];
+      setSessions([]);
+      setSessionsScope(null);
+      setAppearanceSynced(false);
+      setAppearanceSyncSeq(0);
       wsRef.current?.disconnect();
       wsRef.current = null;
       return;
@@ -1238,6 +1389,7 @@ export function useAgyWebUI() {
       client.probeOrReconnect();
       client.send({ type: 'sync_quota' });
       void refreshPromptSnippets();
+      void refreshAppearance();
       if (activeSessionIdRef.current) {
         updateSessionActivity((prev) => clearSessionUnread(prev, activeSessionIdRef.current));
         removeStoredSessionUnread(activeSessionIdRef.current);
@@ -1269,6 +1421,21 @@ export function useAgyWebUI() {
           } else {
             promptSnippetsSyncErrorRef.current = null;
             setPromptSnippetsSyncError(null);
+          }
+        }
+      }
+      if (
+        e.key === SYNCED_APPEARANCE_STORAGE_KEY &&
+        e.newValue &&
+        !appearanceCoordinatorRef.current.isWriteInFlight()
+      ) {
+        const parsed = parseCachedAppearanceState(e.newValue);
+        if (parsed) {
+          appearanceConfigRef.current = parsed.config;
+          appearancePendingSyncRef.current = parsed.pendingSync;
+          setAppearanceConfig(parsed.config);
+          if (parsed.pendingSync) {
+            setAppearanceSynced(false);
           }
         }
       }
@@ -1314,7 +1481,9 @@ export function useAgyWebUI() {
     refreshBootstrap,
     refreshGitStatus,
     refreshPromptSnippets,
+    refreshAppearance,
     setActiveSessionSync,
+    setSessionLoadingSync,
     showBackgroundNotice,
     showError,
     syncPendingFromSnapshot,
@@ -1324,13 +1493,18 @@ export function useAgyWebUI() {
   ]);
 
   // Reload sessions + git status whenever workspace or filter changes
+  // (selectedWorkspaceRef & showAllWorkspacesRef are kept in sync synchronously by *Sync setters;
+  // never overwrite them from a passive useEffect or fast switches can rewind newer ref values)
   useEffect(() => {
-    selectedWorkspaceRef.current = selectedWorkspace;
-    showAllWorkspacesRef.current = showAllWorkspacesSessions;
     if (!authenticated) return;
     if (!selectedWorkspace) {
       sessionsReqIdRef.current += 1;
       gitStatusReqIdRef.current += 1;
+      if (!showAllWorkspacesSessions) {
+        sessionsRef.current = [];
+        setSessions([]);
+        setSessionsScope(null);
+      }
       setSessionsLoading(false);
       setGitStatus(null);
       return;
@@ -1391,7 +1565,9 @@ export function useAgyWebUI() {
       setDraftModes(null);
       statusDefaultsRef.current = { configOptions: [], modes: null };
       draftOverridesRef.current = {};
+      sessionsRef.current = [];
       setSessions([]);
+      setSessionsScope(null);
       runStateSessionEpochRef.current.clear();
       recordSessionRunEpoch();
       updateSessionActivity(() => ({ runningIds: {}, unreadBySession: {}, bootId: null }));
@@ -1419,6 +1595,8 @@ export function useAgyWebUI() {
    */
   const startDraftSession = useCallback(() => {
     openRequestIdRef.current += 1;
+    // Clear any in-flight history-load indicator immediately so draft view & composer unlock (R49-03)
+    setSessionLoadingSync(false);
     invalidateOlderMessagesLoad();
     pendingPromptAttemptRef.current = null;
     const prevId = activeSessionIdRef.current;
@@ -1436,13 +1614,32 @@ export function useAgyWebUI() {
       setDraftModes(statusDefaultsRef.current.modes);
     }
     writeSessionIdToHash(null);
-  }, [invalidateOlderMessagesLoad, setActiveSessionSync]);
+  }, [invalidateOlderMessagesLoad, setActiveSessionSync, setSessionLoadingSync]);
+
+  const selectWorkspace = useCallback(
+    (nextPath: string) => {
+      if (!nextPath) return;
+      const prevSelected = selectedWorkspaceRef.current;
+      const changed = !prevSelected || !isSameWorkspacePath(nextPath, prevSelected);
+      if (changed || nextPath !== prevSelected) {
+        setSelectedWorkspaceSync(nextPath);
+      }
+      const activeCwd = activeSessionMetaRef.current.cwd;
+      const activeDiffersFromTarget = Boolean(
+        activeSessionIdRef.current && activeCwd && !isSameWorkspacePath(activeCwd, nextPath)
+      );
+      if (changed || activeDiffersFromTarget) {
+        startDraftSession();
+      }
+    },
+    [setSelectedWorkspaceSync, startDraftSession]
+  );
 
   const openSession = useCallback(
     async (sessionId: string, cwd?: string, forceReload = false) => {
       if (!forceReload && activeSessionIdRef.current === sessionId) {
         openRequestIdRef.current += 1;
-        setSessionLoading(false);
+        setSessionLoadingSync(false);
         if (window.location.hash !== `#s=${sessionId}`) {
           writeSessionIdToHash(sessionId);
         }
@@ -1450,7 +1647,7 @@ export function useAgyWebUI() {
       }
       const reqId = ++openRequestIdRef.current;
       invalidateOlderMessagesLoad();
-      setSessionLoading(true);
+      setSessionLoadingSync(true);
       try {
         let snap = await api.loadSession(
           sessionId,
@@ -1496,10 +1693,10 @@ export function useAgyWebUI() {
         if (workspaceChanged) {
           setSelectedWorkspaceSync(snap.cwd);
         }
+        // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
         wsRef.current?.send({
           type: 'subscribe',
           sessionId: snap.sessionId,
-          skipSnapshot: true,
           messageLimit: getAdaptiveMessageLimit(),
         });
         if (!workspaceChanged) {
@@ -1511,7 +1708,7 @@ export function useAgyWebUI() {
         }
       } finally {
         if (openRequestIdRef.current === reqId) {
-          setSessionLoading(false);
+          setSessionLoadingSync(false);
         }
       }
     },
@@ -1520,6 +1717,7 @@ export function useAgyWebUI() {
       refreshGitStatus,
       setActiveSessionSync,
       setSelectedWorkspaceSync,
+      setSessionLoadingSync,
       showError,
       syncPendingFromSnapshot,
     ]
@@ -1541,7 +1739,7 @@ export function useAgyWebUI() {
 
   const loadOlderMessages = useCallback(async (): Promise<boolean> => {
     if (loadingOlderRef.current) return false;
-    const current = activeSession;
+    const current = activeSessionRef.current;
     if (!current || !current.hasMoreMessages || current.messages.length === 0) return false;
 
     const reqId = ++olderMessagesReqIdRef.current;
@@ -1597,11 +1795,7 @@ export function useAgyWebUI() {
         setLoadingOlderMessages(false);
       }
     }
-  }, [activeSession, setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
-
-  useEffect(() => {
-    activeSessionRef.current = activeSession;
-  }, [activeSession]);
+  }, [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
 
   const loadNewerMessages = useCallback(async (): Promise<boolean> => {
     if (loadingNewerRef.current) return false;
@@ -1926,6 +2120,13 @@ export function useAgyWebUI() {
         }
       }
 
+      // Block message submission while a session switch or #s=<id> hash restore is still loading
+      // so drafts never misdeliver to the previous session or spawn a stray draft session (R49-01).
+      if (sessionLoadingRef.current) {
+        showError('会话正在加载中，请等待加载完成后再发送');
+        return false;
+      }
+
       // Snapshot target session & draft context BEFORE async uploads so switching sessions mid-upload never misdelivers
       const initialSessionId = activeSessionIdRef.current;
       const initialCwd = activeSessionMetaRef.current.cwd || selectedWorkspace || undefined;
@@ -2026,10 +2227,11 @@ export function useAgyWebUI() {
           if (stayedInOriginalDraft) {
             setActiveSessionSync(snap);
             writeSessionIdToHash(snap.sessionId);
+            // Request snapshot on new-session first subscribe so if HTTP POST /prompt outruns WS subscribe,
+            // any early assistant chunks or turn completion are recovered atomically (R50-02).
             wsRef.current?.send({
               type: 'subscribe',
               sessionId: sid,
-              skipSnapshot: true,
               messageLimit: getAdaptiveMessageLimit(),
             });
           }
@@ -2456,6 +2658,15 @@ export function useAgyWebUI() {
     [showError, updateActiveSession]
   );
 
+  const visibleSessions = useMemo(
+    () =>
+      resolveVisibleSessions(sessions, sessionsScope, {
+        selectedWorkspace,
+        showAllWorkspaces: showAllWorkspacesSessions,
+      }),
+    [sessions, sessionsScope, selectedWorkspace, showAllWorkspacesSessions]
+  );
+
   return {
     authChecked,
     authenticated,
@@ -2469,9 +2680,10 @@ export function useAgyWebUI() {
     refreshUsage,
     selectedWorkspace,
     setSelectedWorkspace: setSelectedWorkspaceSync,
+    selectWorkspace,
     showAllWorkspacesSessions,
     setShowAllWorkspacesSessions: setShowAllWorkspacesSessionsSync,
-    sessions,
+    sessions: visibleSessions,
     sessionsLoading,
     refreshSessions,
     runningSessionIds: sessionActivity.runningIds,
@@ -2520,5 +2732,10 @@ export function useAgyWebUI() {
     promptSnippetsSyncError,
     refreshPromptSnippets,
     savePromptSnippets,
+    appearanceConfig,
+    appearanceSynced,
+    appearanceSyncSeq,
+    refreshAppearance,
+    saveAppearance,
   };
 }

@@ -363,3 +363,44 @@ export function stepComposerHistory(
     caretPos: computeRecalledCaretPos(nextText, 'down', isTextVisuallyMultiline),
   };
 }
+
+export interface ComposerLayoutState {
+  /** True in State 3 (full-width top textarea + bottom toolbar). */
+  expanded: boolean;
+  /** True when user toggled the maximize button in State 3 for tall editing. */
+  tall: boolean;
+}
+
+export const INITIAL_COMPOSER_LAYOUT_STATE: ComposerLayoutState = {
+  expanded: false,
+  tall: false,
+};
+
+/**
+ * Resolves the 3-state hysteresis composer layout (unified across desktop & mobile):
+ * - State 1/2 (compact single-row pill): empty or single short line with no attachments.
+ * - State 3 (full-width dual-row card): triggered by newline, visual line wrap, or attachments.
+ * - Hysteresis lock: once expanded to State 3, deleting characters never collapses back to State 2;
+ *   only completely clearing the composer (text === '' && attachmentCount === 0) resets to State 1.
+ */
+export function resolveComposerLayoutState(
+  prev: ComposerLayoutState,
+  input: {
+    text: string;
+    attachmentCount: number;
+    visuallyWrapped: boolean;
+  }
+): ComposerLayoutState {
+  const isEmpty = input.text.length === 0 && input.attachmentCount === 0;
+  if (isEmpty) {
+    if (!prev.expanded && !prev.tall) return prev;
+    return INITIAL_COMPOSER_LAYOUT_STATE;
+  }
+  if (prev.expanded) {
+    return prev;
+  }
+  if (input.attachmentCount > 0 || input.text.includes('\n') || input.visuallyWrapped) {
+    return { expanded: true, tall: false };
+  }
+  return prev;
+}

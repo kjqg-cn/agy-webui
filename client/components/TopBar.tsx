@@ -11,14 +11,25 @@ import {
   Loader2,
   LogOut,
   Menu,
+  Monitor,
   Moon,
+  Palette,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Sun,
   Volume2,
   X,
 } from 'lucide-react';
-import type { ContextUsage, GitStatusSummary, SystemStatus, UsageSummary } from '@shared/protocol';
+import type {
+  ColorModePreference,
+  ContextUsage,
+  GitStatusSummary,
+  SystemStatus,
+  ThemeAccentId,
+  ThemePresetId,
+  UsageSummary,
+} from '@shared/protocol';
 import { copyText } from '../lib/clipboard';
 import {
   contextBarClass,
@@ -28,6 +39,7 @@ import {
   quotaColorClass,
   type NotificationVolume,
 } from '../lib/format';
+import { THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
 const VOLUME_OPTIONS: ReadonlyArray<{ value: NotificationVolume; label: string }> = [
@@ -62,6 +74,9 @@ interface TopBarProps {
   sessionTitle: string;
   wsConnected: boolean;
   dark: boolean;
+  colorMode: ColorModePreference;
+  themePreset: ThemePresetId;
+  themeAccent: ThemeAccentId;
   soundVolume: NotificationVolume;
   desktopNotificationsEnabled: boolean;
   pendingPermissionCount: number;
@@ -70,7 +85,10 @@ interface TopBarProps {
   unreadFailedCount?: number;
   outlineDrawerOpen?: boolean;
   onToggleSidebar: () => void;
-  onToggleDark: () => void;
+  onChangeColorMode: (mode: ColorModePreference, origin?: { x: number; y: number }) => void;
+  onChangeThemePreset: (preset: ThemePresetId, origin?: { x: number; y: number }) => void;
+  onChangeThemeAccent: (accent: ThemeAccentId, origin?: { x: number; y: number }) => void;
+  onOpenAppearanceModal: () => void;
   onChangeSoundVolume: (volume: NotificationVolume) => void;
   onChangeDesktopNotificationsEnabled: (enabled: boolean) => void;
   onOpenGitDrawer: () => void;
@@ -97,6 +115,9 @@ export function TopBar({
   sessionTitle,
   wsConnected,
   dark,
+  colorMode,
+  themePreset,
+  themeAccent,
   soundVolume,
   desktopNotificationsEnabled,
   pendingPermissionCount,
@@ -105,7 +126,10 @@ export function TopBar({
   unreadFailedCount = 0,
   outlineDrawerOpen = false,
   onToggleSidebar,
-  onToggleDark,
+  onChangeColorMode,
+  onChangeThemePreset,
+  onChangeThemeAccent,
+  onOpenAppearanceModal,
   onChangeSoundVolume,
   onChangeDesktopNotificationsEnabled,
   onOpenGitDrawer,
@@ -119,6 +143,7 @@ export function TopBar({
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
   const [soundPopoverOpen, setSoundPopoverOpen] = useState(false);
   const [ctxPopoverOpen, setCtxPopoverOpen] = useState(false);
+  const [themePopoverOpen, setThemePopoverOpen] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     readNotificationPermission()
   );
@@ -129,9 +154,11 @@ export function TopBar({
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const [soundPopoverPos, setSoundPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const [ctxPopoverPos, setCtxPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const [themePopoverPos, setThemePopoverPos] = useState<{ top: number; left: number } | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const soundButtonRef = useRef<HTMLButtonElement | null>(null);
   const ctxButtonRef = useRef<HTMLButtonElement | null>(null);
+  const themeButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
@@ -173,6 +200,18 @@ export function TopBar({
     };
   }, []);
 
+  const computeThemePopoverPos = useCallback((): { top: number; left: number } | null => {
+    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+    const rect = themeButtonRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const popoverWidth = 304;
+    const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
+    return {
+      top: Math.round(rect.bottom + 8),
+      left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
+    };
+  }, []);
+
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
     setPopoverPos(null);
@@ -188,36 +227,55 @@ export function TopBar({
     setCtxPopoverPos(null);
   }, []);
 
+  const closeThemePopover = useCallback(() => {
+    setThemePopoverOpen(false);
+    setThemePopoverPos(null);
+  }, []);
+
   const toggleInfoPopover = useCallback(() => {
     const next = !infoPopoverOpen;
     if (next) {
       closeSoundPopover();
       closeCtxPopover();
+      closeThemePopover();
     }
     setPopoverPos(next ? computePopoverPos() : null);
     setInfoPopoverOpen(next);
-  }, [infoPopoverOpen, computePopoverPos, closeSoundPopover, closeCtxPopover]);
+  }, [infoPopoverOpen, computePopoverPos, closeSoundPopover, closeCtxPopover, closeThemePopover]);
 
   const toggleSoundPopover = useCallback(() => {
     const next = !soundPopoverOpen;
     if (next) {
       closeInfoPopover();
       closeCtxPopover();
+      closeThemePopover();
       setNotificationPermission(readNotificationPermission());
     }
     setSoundPopoverPos(next ? computeSoundPopoverPos() : null);
     setSoundPopoverOpen(next);
-  }, [soundPopoverOpen, computeSoundPopoverPos, closeInfoPopover, closeCtxPopover]);
+  }, [soundPopoverOpen, computeSoundPopoverPos, closeInfoPopover, closeCtxPopover, closeThemePopover]);
 
   const toggleCtxPopover = useCallback(() => {
     const next = !ctxPopoverOpen;
     if (next) {
       closeInfoPopover();
       closeSoundPopover();
+      closeThemePopover();
     }
     setCtxPopoverPos(next ? computeCtxPopoverPos() : null);
     setCtxPopoverOpen(next);
-  }, [ctxPopoverOpen, computeCtxPopoverPos, closeInfoPopover, closeSoundPopover]);
+  }, [ctxPopoverOpen, computeCtxPopoverPos, closeInfoPopover, closeSoundPopover, closeThemePopover]);
+
+  const toggleThemePopover = useCallback(() => {
+    const next = !themePopoverOpen;
+    if (next) {
+      closeInfoPopover();
+      closeSoundPopover();
+      closeCtxPopover();
+    }
+    setThemePopoverPos(next ? computeThemePopoverPos() : null);
+    setThemePopoverOpen(next);
+  }, [themePopoverOpen, computeThemePopoverPos, closeInfoPopover, closeSoundPopover, closeCtxPopover]);
 
   useEffect(() => {
     if (!infoPopoverOpen) return;
@@ -266,6 +324,22 @@ export function TopBar({
       window.removeEventListener('resize', onResize);
     };
   }, [ctxPopoverOpen, computeCtxPopoverPos, closeCtxPopover]);
+
+  useEffect(() => {
+    if (!themePopoverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeThemePopover();
+    };
+    const onResize = () => {
+      setThemePopoverPos(computeThemePopoverPos());
+    };
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [themePopoverOpen, computeThemePopoverPos, closeThemePopover]);
 
   const closeLogoutModal = useCallback(() => {
     logoutAbortRef.current?.abort();
@@ -349,7 +423,7 @@ export function TopBar({
   };
 
   return (
-    <header className="relative z-30 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+    <header className="agy-topbar relative z-30 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
       <div className="flex h-12 items-center justify-between gap-2 px-2.5 sm:px-4">
         {/* Left: Menu + Status + Workspace/Title */}
         <div className="flex min-w-0 items-center gap-2">
@@ -405,7 +479,12 @@ export function TopBar({
               ref={titleButtonRef}
               type="button"
               onClick={toggleInfoPopover}
-              className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-sm font-semibold text-slate-900 transition hover:bg-slate-100 active:scale-[0.99] dark:text-slate-100 dark:hover:bg-slate-800"
+              aria-expanded={infoPopoverOpen}
+              className={`min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-sm font-semibold transition active:scale-[0.99] ${
+                infoPopoverOpen
+                  ? 'bg-indigo-500/15 text-indigo-700 dark:bg-sky-500/20 dark:text-sky-200'
+                  : 'text-slate-900 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
+              }`}
               title="点击查看完整会话名称、ID 与工作空间路径"
             >
               {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
@@ -421,7 +500,11 @@ export function TopBar({
               ref={ctxButtonRef}
               type="button"
               onClick={toggleCtxPopover}
-              className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] transition hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900 md:flex"
+              className={`hidden items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition md:flex ${
+                ctxPopoverOpen
+                  ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/15 dark:text-sky-200'
+                  : 'border-slate-200 bg-slate-50 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
+              }`}
               title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`}
               aria-expanded={ctxPopoverOpen}
             >
@@ -497,7 +580,9 @@ export function TopBar({
               type="button"
               onClick={() => {
                 closeInfoPopover();
+                closeCtxPopover();
                 closeSoundPopover();
+                closeThemePopover();
                 onToggleOutlineDrawer();
               }}
               className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
@@ -517,7 +602,11 @@ export function TopBar({
             ref={soundButtonRef}
             type="button"
             onClick={toggleSoundPopover}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+              soundPopoverOpen
+                ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
+                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+            }`}
             title={`提示音：${VOLUME_LABELS[soundVolume]}（点击调整音量或试听）`}
             aria-label="提示音与通知设置"
             aria-expanded={soundPopoverOpen}
@@ -526,19 +615,40 @@ export function TopBar({
           </button>
 
           <button
+            ref={themeButtonRef}
             type="button"
-            onClick={onToggleDark}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-            title="切换深色/浅色主题"
+            onClick={toggleThemePopover}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+              themePopoverOpen
+                ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
+                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+            }`}
+            title={
+              colorMode === 'system'
+                ? '外观主题：跟随系统（点击切换或自定义）'
+                : colorMode === 'light'
+                  ? '外观主题：浅色（点击切换或自定义）'
+                  : '外观主题：深色（点击切换或自定义）'
+            }
+            aria-label="外观与主题设置"
+            aria-expanded={themePopoverOpen}
           >
-            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            {colorMode === 'system' ? (
+              <Monitor className="h-4 w-4" />
+            ) : colorMode === 'light' ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => {
               closeInfoPopover();
+              closeCtxPopover();
               closeSoundPopover();
+              closeThemePopover();
               setLogoutError(null);
               setLogoutModalOpen(true);
             }}
@@ -556,11 +666,22 @@ export function TopBar({
         <button
           type="button"
           onClick={toggleInfoPopover}
-          className="flex min-w-0 max-w-44 items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-100 active:scale-[0.98] dark:hover:bg-slate-800"
+          aria-expanded={infoPopoverOpen}
+          className={`flex min-w-0 max-w-44 items-center gap-1 rounded px-1 py-0.5 transition active:scale-[0.98] ${
+            infoPopoverOpen
+              ? 'bg-indigo-500/15 text-indigo-700 dark:bg-sky-500/20 dark:text-sky-200'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
           title="点击查看完整会话与工作空间信息"
         >
           <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-400" />
-          <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+          <span
+            className={`truncate font-medium ${
+              infoPopoverOpen
+                ? 'text-indigo-700 dark:text-sky-200'
+                : 'text-slate-700 dark:text-slate-300'
+            }`}
+          >
             {selectedWorkspaceName}
           </span>
         </button>
@@ -569,7 +690,11 @@ export function TopBar({
             <button
               type="button"
               onClick={toggleCtxPopover}
-              className="rounded px-1 py-0.5 font-mono text-sky-500 transition hover:bg-slate-100 active:scale-[0.98] dark:text-sky-400 dark:hover:bg-slate-800"
+              className={`rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
+                ctxPopoverOpen
+                  ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
+                  : 'text-sky-500 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800'
+              }`}
               aria-label="查看上下文精确用量"
               aria-expanded={ctxPopoverOpen}
             >
@@ -925,6 +1050,143 @@ export function TopBar({
                         : '切到后台标签页时，回合结束或待审批将弹出浏览器通知'}
                 </div>
               </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Portal-rendered Quick Theme & Accent Popover */}
+      {themePopoverOpen &&
+        createPortal(
+          <div className="agy-fade-in fixed inset-0 z-50" onClick={closeThemePopover}>
+            <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={
+                themePopoverPos
+                  ? { top: `${themePopoverPos.top}px`, left: `${themePopoverPos.left}px`, right: 'auto' }
+                  : undefined
+              }
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-[304px]"
+            >
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  <Palette className="h-3.5 w-3.5 text-indigo-500" />
+                  外观与主题
+                </span>
+                <button
+                  type="button"
+                  onClick={closeThemePopover}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  aria-label="关闭主题设置"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-900/90">
+                {[
+                  { value: 'system' as ColorModePreference, label: '跟随系统', icon: Monitor },
+                  { value: 'light' as ColorModePreference, label: '浅色', icon: Sun },
+                  { value: 'dark' as ColorModePreference, label: '深色', icon: Moon },
+                ].map(({ value, label, icon: Icon }) => {
+                  const active = colorMode === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={(e) =>
+                        onChangeColorMode(value, { x: e.clientX, y: e.clientY })
+                      }
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium transition ${
+                        active
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-white/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <Icon className="h-3 w-3" />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">视觉风格</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {THEME_PRESETS.map((preset) => {
+                    const active = themePreset === preset.id;
+                    const swatch = dark ? preset.darkSwatch : preset.lightSwatch;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={(e) =>
+                          onChangeThemePreset(preset.id, { x: e.clientX, y: e.clientY })
+                        }
+                        className={`flex items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-left transition ${
+                          active
+                            ? 'border-indigo-500 bg-indigo-500/12 text-indigo-700 dark:text-indigo-200'
+                            : 'border-slate-200 bg-slate-50/80 text-slate-700 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate text-[11px] font-medium">{preset.label}</span>
+                        <span className="flex shrink-0 items-center gap-0.5">
+                          {swatch.slice(0, 2).map((hex, i) => (
+                            <span
+                              key={i}
+                              style={{ backgroundColor: hex }}
+                              className="h-2.5 w-2.5 rounded-full border border-slate-400/40"
+                            />
+                          ))}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">强调色</div>
+                <div className="flex items-center justify-between gap-1.5">
+                  {THEME_ACCENTS.map((item) => {
+                    const active = themeAccent === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={(e) =>
+                          onChangeThemeAccent(item.id, { x: e.clientX, y: e.clientY })
+                        }
+                        title={item.label}
+                        aria-label={`强调色：${item.label}`}
+                        className={`flex h-7 w-7 items-center justify-center rounded-full border transition ${
+                          active
+                            ? 'scale-110 border-slate-900 ring-2 ring-indigo-500/40 dark:border-white'
+                            : 'border-transparent hover:scale-105'
+                        }`}
+                      >
+                        <span
+                          style={{ backgroundColor: item.swatch }}
+                          className="h-5 w-5 rounded-full shadow-xs"
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  closeThemePopover();
+                  onOpenAppearanceModal();
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 hover:bg-indigo-500/8 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:hover:border-indigo-400/60 dark:hover:text-indigo-300"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>更多外观、主题包与自定义 CSS</span>
+              </button>
             </div>
           </div>,
           document.body

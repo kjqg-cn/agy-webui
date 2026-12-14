@@ -6,6 +6,7 @@ import { copyText } from '../lib/clipboard';
 import { toDisplayRelativePath } from '../lib/fileLinks';
 import { useHighlightedLines } from '../lib/highlightLoader';
 import { inferHighlightLanguageFromPath } from '../lib/highlightMeta';
+import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
 
 const MAX_HISTORY_ENTRIES = 30;
@@ -44,6 +45,7 @@ type PendingScrollAction =
 interface FileViewerDrawerProps {
   request: FilePreviewRequest | null;
   onClose: () => void;
+  onPreviewImage?: (target: ImagePreviewTarget) => void;
 }
 
 function getPreviewCacheKey(req: FilePreviewRequest): string | null {
@@ -73,7 +75,7 @@ function getShortFileName(req: FilePreviewRequest | undefined): string {
   return req.startLine ? `${base}:L${req.startLine}` : base;
 }
 
-export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
+export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewerDrawerProps) {
   const [navState, setNavState] = useState<FileNavState>(() =>
     request
       ? { sourceRequest: request, entries: [{ id: 1, request }], index: 0 }
@@ -631,6 +633,9 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
                 text={data.content}
                 onOpenFile={handleNestedOpenFile}
                 baseFilePath={markdownBaseFilePath}
+                workspaceCwd={activeRequest?.cwd}
+                allowSafeHtml
+                onPreviewImage={onPreviewImage}
               />
             </div>
           ) : data ? (

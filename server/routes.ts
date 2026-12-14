@@ -21,6 +21,7 @@ import {
   type SessionManager,
   type SessionMessageLimit,
 } from './session-manager.js';
+import { AppearanceStore, AppearanceStoreError } from './appearance-store.js';
 import { SnippetStore, SnippetStoreError } from './snippet-store.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
@@ -41,6 +42,7 @@ export interface RouteDeps {
   sessions: SessionManager;
   attachments?: AttachmentStore;
   snippets?: SnippetStore;
+  appearance?: AppearanceStore;
   updates?: UpdateService;
   bootId?: string;
   webuiVersion?: string;
@@ -63,6 +65,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     disconnectAllSockets,
   } = deps;
   const snippets = deps.snippets ?? new SnippetStore();
+  const appearance = deps.appearance ?? new AppearanceStore();
   const bootId = deps.bootId || crypto.randomBytes(6).toString('hex');
   const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.runtimeRoot || config.projectRoot || undefined);
 
@@ -287,6 +290,28 @@ export function createApiRouter(deps: RouteDeps): Router {
         return;
       }
       const saved = snippets.saveSnippets(body.snippets);
+      res.json(saved);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/appearance', (_req: Request, res: Response) => {
+    try {
+      res.json(appearance.getAppearance());
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.put('/appearance', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+      if (!body || !('config' in body)) {
+        res.status(400).json({ error: '缺少 config 字段' });
+        return;
+      }
+      const saved = appearance.saveAppearance(body.config);
       res.json(saved);
     } catch (err) {
       handleRouteError(res, err);
@@ -796,6 +821,27 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/workspaces/image', async (req: Request, res: Response) => {
+    try {
+      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const image = await workspaces.readWorkspaceImage(filePath, cwd);
+      const encodedName = encodeURIComponent(image.name);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Type', image.mimeType);
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+      if (image.isSvg) {
+        // Sandbox standalone SVG navigation so embedded scripts can never run in app origin
+        res.setHeader('Content-Security-Policy', 'sandbox');
+      }
+      res.setHeader('Content-Length', String(image.data.length));
+      res.end(image.data);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/updates/check', async (req: Request, res: Response) => {
     try {
       if (!updates) {
@@ -924,7 +970,8 @@ function handleRouteError(res: Response, err: unknown): void {
     err instanceof AttachmentError ||
     err instanceof McpError ||
     err instanceof PluginError ||
-    err instanceof SnippetStoreError
+    err instanceof SnippetStoreError ||
+    err instanceof AppearanceStoreError
   ) {
     res.status(err.statusCode).json({ error: err.message });
     return;

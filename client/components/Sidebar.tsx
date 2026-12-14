@@ -17,13 +17,14 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { SessionSummary, UsageSummary, WorkspaceInfo } from '@shared/protocol';
+import type { SessionSummary, ThemeAccentId, UsageSummary, WorkspaceInfo } from '@shared/protocol';
 import {
   formatRelativeTime,
   formatResetCountdown,
   quotaBarClass,
   quotaColorClass,
 } from '../lib/format';
+import { resolveWorkspaceAccentBindingKey, THEME_ACCENTS } from '../lib/theme';
 import type { UnreadFinishStatus } from '../lib/sessionActivity';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
@@ -48,6 +49,7 @@ interface SidebarProps {
   agyVersion?: string;
   workspaces: WorkspaceInfo[];
   selectedWorkspace: string;
+  workspaceAccents?: Record<string, ThemeAccentId>;
   onSelectWorkspace: (path: string) => void;
   showAllWorkspacesSessions: boolean;
   onToggleShowAll: (all: boolean) => void;
@@ -90,6 +92,7 @@ export function Sidebar({
   agyVersion,
   workspaces,
   selectedWorkspace,
+  workspaceAccents,
   onSelectWorkspace,
   showAllWorkspacesSessions,
   onToggleShowAll,
@@ -170,10 +173,42 @@ export function Sidebar({
     );
   }, [sessions, query]);
 
-  const activeWs = workspaces.find((w) => w.path === selectedWorkspace);
+  const activeWs = workspaces.find((w) => w.path === selectedWorkspace || w.normalizedPath === selectedWorkspace);
+  const resolveWsAccentMeta = (ws: WorkspaceInfo | undefined) => {
+    if (!ws || !workspaceAccents) return null;
+    const boundKey = resolveWorkspaceAccentBindingKey(workspaceAccents, ws, workspaces);
+    if (!boundKey) return null;
+    const accentId = workspaceAccents[boundKey];
+    return THEME_ACCENTS.find((a) => a.id === accentId) || null;
+  };
+  const getAccentIconProps = (meta: (typeof THEME_ACCENTS)[number] | null, selected: boolean) => {
+    if (!meta) {
+      return {
+        className: selected
+          ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+          : 'text-slate-400',
+        style: undefined,
+      };
+    }
+    if (meta.id === 'mono') {
+      return {
+        className: 'bg-zinc-500/15 text-zinc-700 dark:bg-zinc-400/20 dark:text-zinc-300',
+        style: undefined,
+      };
+    }
+    return {
+      className: '',
+      style: {
+        color: meta.swatch,
+        backgroundColor: `${meta.swatch}1f`,
+      },
+    };
+  };
+  const activeWsAccentMeta = resolveWsAccentMeta(activeWs);
+  const activeWsIconProps = getAccentIconProps(activeWsAccentMeta, true);
 
   const content = (
-    <aside className="flex h-full w-[min(19rem,85vw)] flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900 lg:w-76">
+    <aside className="agy-sidebar flex h-full w-[min(19rem,85vw)] flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900 lg:w-76">
       {/* Header + Workspace Selector */}
       <div className="space-y-3 border-b border-slate-200 p-3 dark:border-slate-800">
         <div className="flex items-center justify-between gap-2">
@@ -246,7 +281,11 @@ export function Sidebar({
                 : 'border-slate-200/90 bg-white hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/80 dark:hover:border-indigo-500/50'
             }`}
           >
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+            <div
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${activeWsIconProps.className}`}
+              style={activeWsIconProps.style}
+              title={activeWsAccentMeta ? `专属色标：${activeWsAccentMeta.label}` : undefined}
+            >
               <FolderGit2 className="h-4 w-4" />
             </div>
             <div className="min-w-0 flex-1">
@@ -272,7 +311,9 @@ export function Sidebar({
               className="agy-pop-down absolute top-full right-0 left-0 z-30 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-xl shadow-slate-900/15 backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:shadow-slate-950/60"
             >
               {workspaces.map((ws) => {
-                const isSelected = ws.path === selectedWorkspace;
+                const isSelected = ws.path === selectedWorkspace || ws.normalizedPath === selectedWorkspace;
+                const accentMeta = resolveWsAccentMeta(ws);
+                const iconProps = getAccentIconProps(accentMeta, isSelected);
                 return (
                   <button
                     key={ws.id}
@@ -292,11 +333,14 @@ export function Sidebar({
                           : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/90'
                     }`}
                   >
-                    <FolderGit2
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        isSelected ? 'text-indigo-500 dark:text-indigo-300' : 'text-slate-400'
-                      }`}
-                    />
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${iconProps.className}`}
+                      style={iconProps.style}
+                      title={accentMeta ? `专属色标：${accentMeta.label}` : undefined}
+                      aria-label={accentMeta ? `专属色标：${accentMeta.label}` : undefined}
+                    >
+                      <FolderGit2 className="h-3.5 w-3.5" />
+                    </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-xs font-medium">{ws.name}</span>

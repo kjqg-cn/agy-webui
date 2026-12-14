@@ -1,17 +1,536 @@
-const THEME_STORAGE_KEY = 'agy_webui_theme';
-const LIGHT_THEME_COLOR = '#ffffff';
-const DARK_THEME_COLOR = '#0f172a';
+import {
+  APPEARANCE_SCHEMA_VERSION,
+  cloneAppearanceConfig,
+  CUSTOM_COLOR_TOKEN_KEYS,
+  DEFAULT_APPEARANCE_CONFIG,
+  MAX_APPEARANCE_IMPORT_RAW_BYTES,
+  sanitizeAppearanceConfigFallback,
+  validateAppearanceConfigInput,
+  validateCustomCssSecurity,
+  type AppearanceConfig,
+  type AppearanceContentWidth,
+  type AppearanceFontSize,
+  type AppearanceResponse,
+  type ColorModePreference,
+  type CustomThemeColorTokens,
+  type CustomThemeTokens,
+  type ThemeAccentId,
+  type ThemePresetId,
+} from '@shared/protocol';
 
-export function readStoredDarkTheme(): boolean {
+const LEGACY_THEME_STORAGE_KEY = 'agy_webui_theme';
+export const LOCAL_APPEARANCE_STORAGE_KEY = 'agy_webui_local_appearance_v1';
+export const SYNCED_APPEARANCE_STORAGE_KEY = 'agy_webui_appearance_v1';
+
+const CUSTOM_TOKENS_STYLE_ID = 'agy-custom-tokens';
+const CUSTOM_CSS_STYLE_ID = 'agy-custom-css';
+
+export interface LocalAppearancePrefs {
+  colorMode: ColorModePreference;
+  fontSize: AppearanceFontSize;
+  contentWidth: AppearanceContentWidth;
+}
+
+export const DEFAULT_LOCAL_APPEARANCE_PREFS: LocalAppearancePrefs = {
+  colorMode: 'dark',
+  fontSize: 'normal',
+  contentWidth: 'standard',
+};
+
+export interface CachedAppearanceState {
+  config: AppearanceConfig;
+  pendingSync: boolean;
+}
+
+export interface ThemePresetMeta {
+  id: ThemePresetId;
+  label: string;
+  tagline: string;
+  lightSwatch: [string, string, string];
+  darkSwatch: [string, string, string];
+  lightMetaColor: string;
+  darkMetaColor: string;
+}
+
+export const THEME_PRESETS: readonly ThemePresetMeta[] = [
+  {
+    id: 'classic',
+    label: '经典现代',
+    tagline: '干净利落 · 默认风格',
+    lightSwatch: ['#f8fafc', '#ffffff', '#e2e8f0'],
+    darkSwatch: ['#020617', '#0f172a', '#1e293b'],
+    lightMetaColor: '#ffffff',
+    darkMetaColor: '#0f172a',
+  },
+  {
+    id: 'paper',
+    label: '暖纸阅读',
+    tagline: '柔光暖纸 · 久读护眼',
+    lightSwatch: ['#f6f1e7', '#fcf9f3', '#ded4c1'],
+    darkSwatch: ['#171412', '#201c19', '#342d28'],
+    lightMetaColor: '#fcf9f3',
+    darkMetaColor: '#201c19',
+  },
+  {
+    id: 'terminal',
+    label: '极客终端',
+    tagline: '锐利直角 · 等宽质感',
+    lightSwatch: ['#edf3ef', '#f6faf7', '#cbd9d0'],
+    darkSwatch: ['#090d0c', '#101715', '#21302b'],
+    lightMetaColor: '#f6faf7',
+    darkMetaColor: '#101715',
+  },
+  {
+    id: 'oled',
+    label: 'OLED 极黑',
+    tagline: '真黑底色 · 夜间省电',
+    lightSwatch: ['#ffffff', '#f8f8fa', '#e4e4e7'],
+    darkSwatch: ['#000000', '#0a0a0c', '#202024'],
+    lightMetaColor: '#ffffff',
+    darkMetaColor: '#000000',
+  },
+  {
+    id: 'aura',
+    label: '柔光玻璃',
+    tagline: '微光氛围 · 磨砂通透',
+    lightSwatch: ['#eef2ff', '#ffffff', '#c7d2fe'],
+    darkSwatch: ['#070b18', '#0f172a', '#243252'],
+    lightMetaColor: '#eef2ff',
+    darkMetaColor: '#0c1326',
+  },
+];
+
+export interface ThemeAccentMeta {
+  id: ThemeAccentId;
+  label: string;
+  swatch: string;
+  lightPrimary: string;
+  darkPrimary: string;
+}
+
+export const THEME_ACCENTS: readonly ThemeAccentMeta[] = [
+  { id: 'indigo', label: '靛蓝', swatch: '#4f46e5', lightPrimary: '#4f46e5', darkPrimary: '#6366f1' },
+  { id: 'emerald', label: '翠绿', swatch: '#059669', lightPrimary: '#059669', darkPrimary: '#10b981' },
+  { id: 'amber', label: '琥珀', swatch: '#d97706', lightPrimary: '#d97706', darkPrimary: '#f59e0b' },
+  { id: 'rose', label: '玫红', swatch: '#e11d48', lightPrimary: '#e11d48', darkPrimary: '#f43f5e' },
+  { id: 'cyan', label: '天青', swatch: '#0284c7', lightPrimary: '#0284c7', darkPrimary: '#0ea5e9' },
+  { id: 'mono', label: '极简', swatch: '#52525b', lightPrimary: '#27272a', darkPrimary: '#71717a' },
+];
+
+export const APPEARANCE_CSS_HOOKS_REFERENCE = `/* 状态属性 (html 根节点) */
+html[data-theme-preset="classic|paper|terminal|oled|aura"]
+html[data-accent="indigo|emerald|amber|rose|cyan|mono"]
+html[data-color-mode="light|dark"]
+html[data-device="mobile|desktop"]
+html[data-agent-running="true|false"]
+html[data-pending-permission="true|false"]
+html[data-workspace="工作区名"]
+
+/* 稳定区域类名 */
+.agy-app-shell   /* 应用主容器 */
+.agy-topbar      /* 顶部状态栏 */
+.agy-sidebar     /* 左侧会话栏 */
+.agy-chat        /* 对话滚动区 */
+.agy-chat-column /* 对话内容列 */
+.agy-msg-user    /* 用户消息气泡 */
+.agy-msg-assistant /* 助手回复容器 */
+.agy-composer    /* 底部输入区外层 */
+.agy-composer-box /* 输入框边框容器 */
+
+/* 常用 CSS 变量 */
+--agy-accent / --agy-user-bubble-bg / --agy-user-bubble-border
+--color-slate-50 .. --color-slate-950 / --color-indigo-400 .. --color-indigo-700`;
+
+const PRESET_MAP = new Map<ThemePresetId, ThemePresetMeta>(THEME_PRESETS.map((p) => [p.id, p]));
+const ACCENT_MAP = new Map<ThemeAccentId, ThemeAccentMeta>(THEME_ACCENTS.map((a) => [a.id, a]));
+
+export function isSafeThemeMode(search?: string): boolean {
+  const query =
+    search !== undefined
+      ? search
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  if (!query) return false;
   try {
-    return localStorage.getItem(THEME_STORAGE_KEY) !== 'light';
+    const params = new URLSearchParams(query);
+    return params.get('safe-theme') === '1' || params.get('reset-theme') === '1';
   } catch {
-    return true;
+    return false;
   }
 }
 
+export function getSystemPrefersDark(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+export function resolveEffectiveDark(colorMode: ColorModePreference, systemDark = getSystemPrefersDark()): boolean {
+  if (colorMode === 'dark') return true;
+  if (colorMode === 'light') return false;
+  return systemDark;
+}
+
+export interface WorkspaceAccentTarget {
+  id?: string | null;
+  name?: string | null;
+  path?: string | null;
+}
+
+function isUniqueWorkspaceName(
+  name: string,
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): boolean {
+  if (!workspaces || workspaces.length === 0) return true;
+  let count = 0;
+  for (const ws of workspaces) {
+    if ((ws.name || '').trim() === name) {
+      count += 1;
+      if (count > 1) return false;
+    }
+  }
+  return count <= 1;
+}
+
+/**
+ * Resolves which key inside `workspaceAccents` applies to the given workspace:
+ * 1. Direct match on stable `workspace.id` (disambiguates duplicate directory names like `D:/A/web` & `D:/B/web`)
+ * 2. Legacy `workspace.name` fallback ONLY when no other workspace shares that name
+ */
+export function resolveWorkspaceAccentBindingKey(
+  workspaceAccents: Record<string, ThemeAccentId> | undefined,
+  target?: WorkspaceAccentTarget | string | null,
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): string | null {
+  if (!workspaceAccents) return null;
+  if (typeof target === 'string') {
+    const key = target.trim();
+    return key && key in workspaceAccents ? key : null;
+  }
+  const id = target?.id?.trim();
+  if (id && id in workspaceAccents) {
+    return id;
+  }
+  const name = target?.name?.trim();
+  if (name && name in workspaceAccents && isUniqueWorkspaceName(name, workspaces)) {
+    return name;
+  }
+  return null;
+}
+
+export function resolveEffectiveAccent(
+  config: Pick<AppearanceConfig, 'accent' | 'workspaceAccents'>,
+  target?: WorkspaceAccentTarget | string | null,
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): ThemeAccentId {
+  const key = resolveWorkspaceAccentBindingKey(config.workspaceAccents, target, workspaces);
+  if (key) {
+    return config.workspaceAccents[key];
+  }
+  return config.accent;
+}
+
+/**
+ * Updates `workspaceAccents` using the stable workspace `id` (cleaning up any unique legacy name key).
+ */
+export function applyWorkspaceAccentBinding(
+  workspaceAccents: Record<string, ThemeAccentId>,
+  target: WorkspaceAccentTarget,
+  accent: ThemeAccentId | 'default',
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): Record<string, ThemeAccentId> {
+  const id = target.id?.trim() || '';
+  const name = target.name?.trim() || '';
+  const primaryKey = id || name;
+  if (!primaryKey) return { ...workspaceAccents };
+  const next = { ...workspaceAccents };
+  if (id && name && name !== id && name in next && isUniqueWorkspaceName(name, workspaces)) {
+    delete next[name];
+  }
+  if (accent === 'default') {
+    delete next[primaryKey];
+  } else {
+    next[primaryKey] = accent;
+  }
+  return next;
+}
+
+/**
+ * Resolves the workspace target to unbind when removing a workspace accent chip by `wsKey`.
+ * - Exact `workspace.id` match -> returns that workspace.
+ * - Uniquely matched legacy `workspace.name` (when its stable `id` is not already explicitly bound) ->
+ *   returns that workspace so removing the chip while auto-migration is in flight also removes the
+ *   migrated `workspace.id` key upon FIFO rebase (P3-01).
+ * - Ambiguous duplicate names, unknown keys, or a shadowed legacy key alongside an explicit `id` ->
+ *   returns `null` so only the literal `wsKey` is deleted.
+ */
+export function resolveWorkspaceAccentRemovalTarget(
+  wsKey: string,
+  currentWorkspaceAccents: Record<string, ThemeAccentId>,
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): WorkspaceAccentTarget | null {
+  const key = wsKey.trim();
+  const list = workspaces || [];
+  if (!key || list.length === 0) return null;
+  const byId = list.find((w) => (w.id || '').trim() === key);
+  if (byId) return byId;
+  if (isUniqueWorkspaceName(key, list)) {
+    const uniqueWs = list.find((w) => (w.name || '').trim() === key) || null;
+    const uniqueId = uniqueWs?.id?.trim();
+    if (uniqueWs && (!uniqueId || !(uniqueId in currentWorkspaceAccents))) {
+      return uniqueWs;
+    }
+  }
+  return null;
+}
+
+export function buildRemoveWorkspaceAccentUpdater(
+  wsKey: string,
+  currentWorkspaceAccents: Record<string, ThemeAccentId>,
+  workspaces?: readonly WorkspaceAccentTarget[] | null
+): (workspaceAccents: Record<string, ThemeAccentId>) => Record<string, ThemeAccentId> {
+  const target = resolveWorkspaceAccentRemovalTarget(wsKey, currentWorkspaceAccents, workspaces);
+  return (baseWorkspaceAccents) => {
+    if (target) {
+      return applyWorkspaceAccentBinding(baseWorkspaceAccents, target, 'default', workspaces);
+    }
+    const next = { ...baseWorkspaceAccents };
+    delete next[wsKey];
+    return next;
+  };
+}
+
+/**
+ * Migrates legacy basename keys in `workspaceAccents` to stable `workspace.id` keys ONLY when the
+ * legacy name uniquely matches a single known workspace (never guessing across duplicate basenames).
+ */
+export function migrateLegacyWorkspaceAccents(
+  workspaceAccents: Record<string, ThemeAccentId>,
+  workspaces: readonly WorkspaceAccentTarget[]
+): { changed: boolean; workspaceAccents: Record<string, ThemeAccentId> } {
+  if (!workspaces.length) {
+    return { changed: false, workspaceAccents: { ...workspaceAccents } };
+  }
+  const byId = new Set<string>();
+  const byName = new Map<string, WorkspaceAccentTarget[]>();
+  for (const ws of workspaces) {
+    const id = ws.id?.trim();
+    const name = ws.name?.trim();
+    if (id) byId.add(id);
+    if (name) {
+      const list = byName.get(name);
+      if (list) list.push(ws);
+      else byName.set(name, [ws]);
+    }
+  }
+
+  let changed = false;
+  const next: Record<string, ThemeAccentId> = {};
+  // Copy existing ID-keyed entries first so explicit ID bindings always take precedence over legacy names
+  for (const [key, acc] of Object.entries(workspaceAccents)) {
+    if (byId.has(key)) {
+      next[key] = acc;
+    }
+  }
+  for (const [key, acc] of Object.entries(workspaceAccents)) {
+    if (byId.has(key)) continue;
+    const matches = byName.get(key);
+    const uniqueTarget = matches && matches.length === 1 ? matches[0] : null;
+    const targetId = uniqueTarget?.id?.trim();
+    if (targetId) {
+      if (!(targetId in next)) {
+        next[targetId] = acc;
+      }
+      changed = true;
+    } else {
+      next[key] = acc;
+    }
+  }
+  return { changed, workspaceAccents: next };
+}
+
+/**
+ * Guards automatic legacy workspace-name -> workspace-id migration so it NEVER runs on stale
+ * localStorage cache before the current login's server GET /api/appearance sync has succeeded (R50-01).
+ */
+export function shouldAutoMigrateLegacyWorkspaceAccents(params: {
+  authenticated: boolean;
+  appearanceSynced: boolean;
+  workspaces: readonly WorkspaceAccentTarget[];
+  workspaceAccents: Record<string, ThemeAccentId>;
+  hasPendingCssPreview: boolean;
+  confirmingCssPreview: boolean;
+}): boolean {
+  if (
+    !params.authenticated ||
+    !params.appearanceSynced ||
+    params.workspaces.length === 0 ||
+    params.hasPendingCssPreview ||
+    params.confirmingCssPreview
+  ) {
+    return false;
+  }
+  return migrateLegacyWorkspaceAccents(params.workspaceAccents, params.workspaces).changed;
+}
+
+/**
+ * Formats a concise human-readable workspace label, appending parent path segments when multiple
+ * workspaces share the same basename (e.g. `A/web` vs `B/web`).
+ */
+export function formatWorkspaceAccentDisplay(
+  targetOrKey: WorkspaceAccentTarget | string,
+  workspaces: readonly WorkspaceAccentTarget[]
+): { label: string; title: string } {
+  let ws: WorkspaceAccentTarget | undefined;
+  let fallbackKey: string;
+  if (typeof targetOrKey === 'string') {
+    fallbackKey = targetOrKey;
+    ws = workspaces.find((w) => w.id === targetOrKey);
+    if (!ws && isUniqueWorkspaceName(targetOrKey, workspaces)) {
+      ws = workspaces.find((w) => w.name === targetOrKey);
+    }
+  } else {
+    ws = targetOrKey;
+    fallbackKey = targetOrKey.name || targetOrKey.id || targetOrKey.path || '';
+  }
+
+  if (!ws) {
+    return { label: fallbackKey, title: fallbackKey };
+  }
+  const name = (ws.name || '').trim() || fallbackKey;
+  const fullPath = (ws.path || '').trim() || name;
+  const sameNameGroup = workspaces.filter((w) => (w.name || '').trim() === name);
+  if (sameNameGroup.length <= 1 || !ws.path) {
+    return { label: name, title: fullPath };
+  }
+  const splitSegments = (p: string) => p.replace(/\\/g, '/').split('/').filter(Boolean);
+  const mySegs = splitSegments(ws.path);
+  const peerSegs = sameNameGroup
+    .filter((w) => w !== ws && w.id !== ws?.id && w.path)
+    .map((w) => splitSegments(w.path!));
+  for (let depth = 2; depth <= mySegs.length; depth += 1) {
+    const candidate = mySegs.slice(-depth).join('/');
+    if (!peerSegs.some((segs) => segs.slice(-depth).join('/') === candidate)) {
+      return { label: candidate, title: fullPath };
+    }
+  }
+  return { label: fullPath, title: fullPath };
+}
+
+export function parseLocalAppearancePrefs(
+  raw: string | null | undefined,
+  legacyTheme?: string | null
+): LocalAppearancePrefs {
+  const fallbackColorMode: ColorModePreference =
+    legacyTheme === 'light' ? 'light' : legacyTheme === 'dark' ? 'dark' : DEFAULT_LOCAL_APPEARANCE_PREFS.colorMode;
+  const base: LocalAppearancePrefs = {
+    ...DEFAULT_LOCAL_APPEARANCE_PREFS,
+    colorMode: fallbackColorMode,
+  };
+  if (!raw) return base;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
+    if (parsed.colorMode === 'system' || parsed.colorMode === 'light' || parsed.colorMode === 'dark') {
+      base.colorMode = parsed.colorMode;
+    }
+    if (parsed.fontSize === 'compact' || parsed.fontSize === 'normal' || parsed.fontSize === 'large') {
+      base.fontSize = parsed.fontSize;
+    }
+    if (parsed.contentWidth === 'standard' || parsed.contentWidth === 'wide') {
+      base.contentWidth = parsed.contentWidth;
+    }
+    return base;
+  } catch {
+    return base;
+  }
+}
+
+export function readLocalAppearancePrefs(
+  storage: Pick<Storage, 'getItem'> | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null
+): LocalAppearancePrefs {
+  if (!storage) return { ...DEFAULT_LOCAL_APPEARANCE_PREFS };
+  try {
+    return parseLocalAppearancePrefs(
+      storage.getItem(LOCAL_APPEARANCE_STORAGE_KEY),
+      storage.getItem(LEGACY_THEME_STORAGE_KEY)
+    );
+  } catch {
+    return { ...DEFAULT_LOCAL_APPEARANCE_PREFS };
+  }
+}
+
+export function writeLocalAppearancePrefs(
+  prefs: LocalAppearancePrefs,
+  storage: Pick<Storage, 'setItem'> | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(LOCAL_APPEARANCE_STORAGE_KEY, JSON.stringify(prefs));
+    if (prefs.colorMode === 'light' || prefs.colorMode === 'dark') {
+      storage.setItem(LEGACY_THEME_STORAGE_KEY, prefs.colorMode);
+    }
+  } catch {
+    // ignore storage failures in private mode
+  }
+}
+
+export function parseCachedAppearanceState(raw: string | null | undefined): CachedAppearanceState | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { config?: unknown; pendingSync?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const configSource = parsed.config && typeof parsed.config === 'object' ? parsed.config : parsed;
+    return {
+      config: sanitizeAppearanceConfigFallback(configSource),
+      pendingSync: parsed.pendingSync === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function readCachedAppearanceState(
+  storage: Pick<Storage, 'getItem'> | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null
+): CachedAppearanceState {
+  if (!storage) {
+    return { config: cloneAppearanceConfig(DEFAULT_APPEARANCE_CONFIG), pendingSync: false };
+  }
+  try {
+    const parsed = parseCachedAppearanceState(storage.getItem(SYNCED_APPEARANCE_STORAGE_KEY));
+    return parsed ?? { config: cloneAppearanceConfig(DEFAULT_APPEARANCE_CONFIG), pendingSync: false };
+  } catch {
+    return { config: cloneAppearanceConfig(DEFAULT_APPEARANCE_CONFIG), pendingSync: false };
+  }
+}
+
+export function writeCachedAppearanceConfig(
+  config: AppearanceConfig,
+  storage: Pick<Storage, 'setItem'> | null | undefined = typeof localStorage !== 'undefined' ? localStorage : null,
+  options: { pendingSync?: boolean } = {}
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(
+      SYNCED_APPEARANCE_STORAGE_KEY,
+      JSON.stringify({
+        schemaVersion: APPEARANCE_SCHEMA_VERSION,
+        ...(options.pendingSync ? { pendingSync: true } : {}),
+        config,
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function readStoredDarkTheme(): boolean {
+  const local = readLocalAppearancePrefs();
+  return resolveEffectiveDark(local.colorMode);
+}
+
 function replaceMetaTag(name: string, content: string): void {
-  const existing = document.head.querySelectorAll(`meta[name="${name}"]`);
+  const existing = Array.from(document.head.querySelectorAll(`meta[name="${name}"]`));
   for (const el of existing) {
     el.remove();
   }
@@ -21,22 +540,948 @@ function replaceMetaTag(name: string, content: string): void {
   document.head.appendChild(meta);
 }
 
-/**
- * Synchronizes `html.dark`, `<meta name="theme-color">`, `<meta name="color-scheme">`,
- * and iOS status bar style so HTTPS mobile browsers & PWAs match light/dark mode immediately.
- */
-export function applyDocumentTheme(dark: boolean, persist = false): void {
-  if (typeof document === 'undefined') return;
-  document.documentElement.classList.toggle('dark', dark);
-  replaceMetaTag('theme-color', dark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
-  replaceMetaTag('color-scheme', dark ? 'dark' : 'light');
-  replaceMetaTag('apple-mobile-web-app-status-bar-style', dark ? 'black-translucent' : 'default');
+function syncHeadStyleElement(id: string, cssText: string): void {
+  const existing = document.getElementById(id) as HTMLStyleElement | null;
+  if (!cssText.trim()) {
+    existing?.remove();
+    return;
+  }
+  const el = existing ?? document.createElement('style');
+  el.id = id;
+  if (el.textContent !== cssText) {
+    el.textContent = cssText;
+  }
+  if (!el.parentNode) {
+    document.head.appendChild(el);
+  }
+}
 
-  if (persist) {
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
-    } catch {
-      // ignore storage failures in private mode
+/**
+ * Compiles validated CustomThemeTokens into scoped CSS variable rules.
+ * Selectors intentionally carry higher specificity than preset (`html.dark[data-theme-preset="..."]`)
+ * and accent (`html.dark[data-accent="..."]`) rules so custom tokens always win over built-in personas.
+ */
+export function buildCustomTokensCss(tokens: CustomThemeTokens): string {
+  const blocks: string[] = [];
+  const rootSelector = 'html[data-theme-preset][data-accent]';
+  const lightSelector = 'html:not(.dark)[data-theme-preset][data-accent]';
+  const darkSelector = 'html.dark[data-theme-preset][data-accent]';
+
+  const rootDecls: string[] = [];
+  if (tokens.radius) {
+    rootDecls.push(
+      `--radius-2xl: ${tokens.radius};`,
+      `--radius-xl: ${tokens.radius};`,
+      `--radius-lg: ${tokens.radius};`,
+      `--agy-radius: ${tokens.radius};`
+    );
+  }
+  if (tokens.fontSans) {
+    rootDecls.push(`--font-sans: ${tokens.fontSans};`, `--agy-font-sans: ${tokens.fontSans};`);
+  }
+  if (tokens.fontMono) {
+    rootDecls.push(`--font-mono: ${tokens.fontMono};`, `--agy-font-mono: ${tokens.fontMono};`);
+  }
+  if (rootDecls.length > 0) {
+    blocks.push(`${rootSelector} {\n  ${rootDecls.join('\n  ')}\n}`);
+  }
+
+  const buildColorDecls = (map: NonNullable<CustomThemeTokens['light']>, isDarkMode: boolean): string[] => {
+    const decls: string[] = [];
+    if (map.bg) {
+      decls.push(isDarkMode ? `--color-slate-950: ${map.bg};` : `--color-slate-50: ${map.bg};`);
+      decls.push(`--agy-bg: ${map.bg};`);
+    }
+    if (map.surface) {
+      decls.push(isDarkMode ? `--color-slate-900: ${map.surface};` : `--agy-surface: ${map.surface};`);
+      if (isDarkMode) decls.push(`--agy-surface: ${map.surface};`);
+    }
+    if (map.surfaceAlt) {
+      decls.push(isDarkMode ? `--color-slate-800: ${map.surfaceAlt};` : `--color-slate-100: ${map.surfaceAlt};`);
+      decls.push(`--agy-surface-alt: ${map.surfaceAlt};`);
+    }
+    if (map.border) {
+      decls.push(isDarkMode ? `--color-slate-700: ${map.border};` : `--color-slate-200: ${map.border};`);
+      if (!isDarkMode) {
+        decls.push(`--color-slate-300: ${map.border};`);
+      } else if (!map.surfaceAlt) {
+        decls.push(`--color-slate-800: ${map.border};`);
+      }
+      decls.push(`--agy-border: ${map.border};`);
+    }
+    if (map.text) {
+      decls.push(isDarkMode ? `--color-slate-100: ${map.text};` : `--color-slate-900: ${map.text};`);
+      decls.push(`--agy-text: ${map.text};`);
+    }
+    if (map.textMuted) {
+      decls.push(isDarkMode ? `--color-slate-400: ${map.textMuted};` : `--color-slate-500: ${map.textMuted};`);
+      decls.push(`--agy-text-muted: ${map.textMuted};`);
+    }
+    if (map.accent) {
+      decls.push(
+        `--color-indigo-400: ${map.accent};`,
+        `--color-indigo-500: ${map.accent};`,
+        `--color-indigo-600: ${map.accent};`,
+        `--color-indigo-700: ${map.accent};`,
+        `--agy-accent: ${map.accent};`,
+        `--agy-accent-glow: color-mix(in srgb, ${map.accent} 36%, transparent);`
+      );
+    }
+    if (map.userBubbleBg) {
+      decls.push(`--agy-user-bubble-bg: ${map.userBubbleBg};`);
+    }
+    if (map.userBubbleBorder) {
+      decls.push(`--agy-user-bubble-border: ${map.userBubbleBorder};`);
+    }
+    return decls;
+  };
+
+  if (tokens.light && Object.keys(tokens.light).length > 0) {
+    const decls = buildColorDecls(tokens.light, false);
+    if (decls.length > 0) {
+      blocks.push(`${lightSelector} {\n  ${decls.join('\n  ')}\n}`);
+    }
+    if (tokens.light.bg) {
+      blocks.push(`${lightSelector} .agy-app-shell { background-color: ${tokens.light.bg}; }`);
+    }
+    if (tokens.light.surface) {
+      blocks.push(
+        `${lightSelector} .agy-topbar, ${lightSelector} .agy-composer, ${lightSelector} .agy-sidebar { background-color: ${tokens.light.surface}; }`
+      );
     }
   }
+  if (tokens.dark && Object.keys(tokens.dark).length > 0) {
+    const decls = buildColorDecls(tokens.dark, true);
+    if (decls.length > 0) {
+      blocks.push(`${darkSelector} {\n  ${decls.join('\n  ')}\n}`);
+    }
+    if (tokens.dark.bg) {
+      blocks.push(`${darkSelector} .agy-app-shell { background-color: ${tokens.dark.bg}; }`);
+    }
+    if (tokens.dark.surface) {
+      blocks.push(
+        `${darkSelector} .agy-topbar, ${darkSelector} .agy-composer, ${darkSelector} .agy-sidebar { background-color: ${tokens.dark.surface}; }`
+      );
+    }
+  }
+
+  return blocks.join('\n\n');
+}
+
+export interface ApplyAppearanceInput {
+  config: AppearanceConfig;
+  local: LocalAppearancePrefs;
+  isDark: boolean;
+  activeWorkspaceName?: string | null;
+  activeWorkspace?: WorkspaceAccentTarget | null;
+  workspaces?: readonly WorkspaceAccentTarget[] | null;
+  safeMode?: boolean;
+  previewCustomCss?: string | null;
+}
+
+/**
+ * Synchronizes document root attributes, meta theme-color, validated token overrides, and custom CSS.
+ */
+export function applyAppearanceToDocument(input: ApplyAppearanceInput): void {
+  if (typeof document === 'undefined') return;
+  const {
+    config,
+    local,
+    isDark,
+    activeWorkspaceName,
+    activeWorkspace,
+    workspaces,
+    safeMode = false,
+    previewCustomCss,
+  } = input;
+  const root = document.documentElement;
+  const effectiveAccent = resolveEffectiveAccent(
+    config,
+    activeWorkspace ?? activeWorkspaceName,
+    workspaces
+  );
+  const presetMeta = PRESET_MAP.get(config.preset) ?? THEME_PRESETS[0];
+
+  root.classList.toggle('dark', isDark);
+  root.dataset.themePreset = config.preset;
+  root.dataset.accent = effectiveAccent;
+  root.dataset.colorMode = isDark ? 'dark' : 'light';
+  root.dataset.fontSize = local.fontSize;
+  root.dataset.contentWidth = local.contentWidth;
+  root.dataset.chatLayout = config.chatLayout;
+  root.dataset.ambientGlow = config.ambientGlow ? '1' : '0';
+
+  const cleanWs = ((activeWorkspace?.name ?? activeWorkspaceName) || '').trim().slice(0, 80);
+  if (cleanWs) {
+    root.dataset.workspace = cleanWs;
+  } else {
+    delete root.dataset.workspace;
+  }
+  const cleanWsId = (activeWorkspace?.id || '').trim().slice(0, 80);
+  if (cleanWsId) {
+    root.dataset.workspaceId = cleanWsId;
+  } else {
+    delete root.dataset.workspaceId;
+  }
+
+  const metaColor = isDark
+    ? (config.customTokens.dark?.surface || presetMeta.darkMetaColor)
+    : (config.customTokens.light?.surface || presetMeta.lightMetaColor);
+  replaceMetaTag('theme-color', metaColor);
+  replaceMetaTag('color-scheme', isDark ? 'dark' : 'light');
+  replaceMetaTag('apple-mobile-web-app-status-bar-style', isDark ? 'black-translucent' : 'default');
+
+  if (safeMode) {
+    syncHeadStyleElement(CUSTOM_TOKENS_STYLE_ID, '');
+    syncHeadStyleElement(CUSTOM_CSS_STYLE_ID, '');
+    return;
+  }
+
+  syncHeadStyleElement(CUSTOM_TOKENS_STYLE_ID, buildCustomTokensCss(config.customTokens));
+
+  const candidateCss =
+    previewCustomCss !== undefined && previewCustomCss !== null
+      ? previewCustomCss
+      : config.customCssEnabled
+        ? config.customCss
+        : '';
+  if (candidateCss.trim()) {
+    const check = validateCustomCssSecurity(candidateCss);
+    syncHeadStyleElement(CUSTOM_CSS_STYLE_ID, check.ok ? check.normalizedCss : '');
+  } else {
+    syncHeadStyleElement(CUSTOM_CSS_STYLE_ID, '');
+  }
+}
+
+export function applyDocumentTheme(dark: boolean, persist = false): void {
+  const local = readLocalAppearancePrefs();
+  const nextLocal: LocalAppearancePrefs = {
+    ...local,
+    colorMode: dark ? 'dark' : 'light',
+  };
+  const synced = readCachedAppearanceState();
+  applyAppearanceToDocument({
+    config: synced.config,
+    local: nextLocal,
+    isDark: dark,
+    safeMode: isSafeThemeMode(),
+  });
+  if (persist) {
+    writeLocalAppearancePrefs(nextLocal);
+  }
+}
+
+export function bootstrapDocumentAppearance(): void {
+  if (typeof document === 'undefined') return;
+  const local = readLocalAppearancePrefs();
+  const synced = readCachedAppearanceState();
+  const isDark = resolveEffectiveDark(local.colorMode);
+  applyAppearanceToDocument({
+    config: synced.config,
+    local,
+    isDark,
+    safeMode: isSafeThemeMode(),
+  });
+}
+
+export function getMermaidPaletteForDocument(): {
+  key: string;
+  dark: boolean;
+  primaryColor: string;
+  lineColor: string;
+  background: string;
+} {
+  if (typeof document === 'undefined') {
+    return {
+      key: 'classic:indigo:dark',
+      dark: true,
+      primaryColor: '#6366f1',
+      lineColor: '#94a3b8',
+      background: '#0f172a',
+    };
+  }
+  const root = document.documentElement;
+  const dark = root.classList.contains('dark');
+  const preset = (root.dataset.themePreset as ThemePresetId) || 'classic';
+  const accent = (root.dataset.accent as ThemeAccentId) || 'indigo';
+  const presetMeta = PRESET_MAP.get(preset) ?? THEME_PRESETS[0];
+  const accentMeta = ACCENT_MAP.get(accent) ?? THEME_ACCENTS[0];
+  return {
+    key: `${preset}:${accent}:${dark ? 'dark' : 'light'}`,
+    dark,
+    primaryColor: dark ? accentMeta.darkPrimary : accentMeta.lightPrimary,
+    lineColor: dark ? '#94a3b8' : '#475569',
+    background: dark ? presetMeta.darkMetaColor : presetMeta.lightMetaColor,
+  };
+}
+
+/**
+ * Runs a theme mutation inside the browser View Transitions API with a circular ripple
+ * expanding from the clicked coordinates (gracefully falls back to immediate apply).
+ */
+export function runWithThemeTransition(
+  applyMutation: () => void,
+  origin?: { x: number; y: number } | null,
+  enabled = true
+): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !enabled) {
+    applyMutation();
+    return;
+  }
+  const prefersReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const startViewTransition = (
+    document as Document & {
+      startViewTransition?: (cb: () => void) => { ready: Promise<void> };
+    }
+  ).startViewTransition;
+
+  if (prefersReduced || typeof startViewTransition !== 'function') {
+    applyMutation();
+    return;
+  }
+
+  const x = origin?.x ?? window.innerWidth / 2;
+  const y = origin?.y ?? window.innerHeight / 2;
+  const endRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  );
+
+  let invoked = false;
+  const runOnce = () => {
+    if (invoked) return;
+    invoked = true;
+    applyMutation();
+  };
+
+  try {
+    const transition = startViewTransition.call(document, runOnce);
+    void transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${Math.ceil(endRadius)}px at ${x}px ${y}px)`],
+          },
+          {
+            duration: 380,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            pseudoElement: '::view-transition-new(root)',
+          }
+        );
+      })
+      .catch(() => {
+        runOnce();
+      });
+  } catch {
+    runOnce();
+  }
+}
+
+// --- JSON Theme Pack export / import ---
+
+export function serializeAppearanceThemePack(config: AppearanceConfig, name = 'AGY Custom Theme'): string {
+  return JSON.stringify(
+    {
+      schemaVersion: APPEARANCE_SCHEMA_VERSION,
+      name,
+      exportedAt: new Date().toISOString(),
+      config: cloneAppearanceConfig(config),
+    },
+    null,
+    2
+  );
+}
+
+export type ThemePackParseResult =
+  | { ok: true; config: AppearanceConfig; name?: string }
+  | { ok: false; error: string };
+
+export function parseAppearanceThemePack(rawJson: string): ThemePackParseResult {
+  const trimmed = rawJson.trim();
+  if (!trimmed) {
+    return { ok: false, error: '请先粘贴或选择主题包 JSON 文件' };
+  }
+  const rawBytes = new TextEncoder().encode(trimmed).length;
+  if (rawBytes > MAX_APPEARANCE_IMPORT_RAW_BYTES) {
+    return {
+      ok: false,
+      error: `主题包文件超过 ${Math.round(MAX_APPEARANCE_IMPORT_RAW_BYTES / 1024)} KB 解析上限`,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'JSON 格式解析失败，请检查括号与引号是否完整' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: '主题包 JSON 根节点必须为对象' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const target = obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config) ? obj.config : obj;
+  const validated = validateAppearanceConfigInput(target);
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 60) : undefined;
+  return { ok: true, config: validated.config, name };
+}
+
+// --- Single-writer Appearance Sync Coordinator (same rigor as SnippetsSyncCoordinator) ---
+
+export type AppearanceWriteKind = 'save' | 'migrate';
+
+export interface AppearanceRefreshToken {
+  readReqId: number;
+  writeEpoch: number;
+}
+
+export interface AppearanceSaveToken {
+  writeEpoch: number;
+  kind: AppearanceWriteKind;
+}
+
+export type AppearanceSaveResult = { ok: boolean; localOnly?: boolean; error?: string };
+
+export type AppearanceConfigUpdater = (base: AppearanceConfig) => AppearanceConfig;
+export type AppearanceSaveInput = AppearanceConfig | AppearanceConfigUpdater;
+
+export function resolveAppearanceSaveInput(
+  input: AppearanceSaveInput,
+  base: AppearanceConfig
+): AppearanceConfig {
+  return typeof input === 'function' ? input(cloneAppearanceConfig(base)) : cloneAppearanceConfig(input);
+}
+
+export interface PendingCssPreviewState {
+  id: number;
+  config: AppearanceConfig;
+  successLabel: string;
+  remainingSec: number;
+  deadlineMs: number;
+  restoreSafeMode: boolean;
+  replaceAll: boolean;
+}
+
+/**
+ * Pure transition for starting/refining a 10-second Custom CSS preview:
+ * - Refuses overlapping previews while an explicit confirm PUT is in flight (R47-02)
+ * - Preserves `replaceAll: true` when refining CSS during an unconfirmed Theme Pack preview (R47-01)
+ */
+export function createNextCssPreviewState(params: {
+  id: number;
+  current: PendingCssPreviewState | null;
+  confirming: boolean;
+  safeThemeMode: boolean;
+  nextConfig: AppearanceConfig;
+  successLabel: string;
+  replaceAll?: boolean;
+  nowMs?: number;
+}): PendingCssPreviewState | null {
+  if (params.confirming) return null;
+  const nowMs = params.nowMs ?? Date.now();
+  return {
+    id: params.id,
+    config: cloneAppearanceConfig(params.nextConfig),
+    successLabel: params.successLabel,
+    remainingSec: 10,
+    deadlineMs: nowMs + 10_000,
+    restoreSafeMode: params.safeThemeMode || Boolean(params.current?.restoreSafeMode),
+    replaceAll: Boolean(params.replaceAll || params.current?.replaceAll),
+  };
+}
+
+export function buildCssPreviewConfirmSaveInput(
+  preview: Pick<PendingCssPreviewState, 'config' | 'replaceAll'>
+): AppearanceSaveInput {
+  if (preview.replaceAll) {
+    return cloneAppearanceConfig(preview.config);
+  }
+  const { customCss, customCssEnabled } = preview.config;
+  return (base) => ({
+    ...base,
+    customCss,
+    customCssEnabled,
+  });
+}
+
+export interface AppearanceSaveOptions {
+  /**
+   * When true (default), immediately commits to React state and localStorage before the PUT resolves.
+   * Set to false for guarded confirmation flows (e.g. Custom CSS 10s preview confirm) and best-effort
+   * background migrations so a failed PUT never leaks unconfirmed state or marks local cache `pendingSync: true`.
+   */
+  optimistic?: boolean;
+  /**
+   * When true (default), a 404 PUT on an older server falls back to localStorage with `pendingSync: true`.
+   * Set to false for background key-name migrations so a 404 never stages a full-config local overwrite (P2-01).
+   */
+  allowLocalFallback?: boolean;
+}
+
+interface QueuedAppearanceSave {
+  input: AppearanceSaveInput;
+  optimistic: boolean;
+  allowLocalFallback: boolean;
+  resolvers: Array<(res: AppearanceSaveResult) => void>;
+}
+
+export class AppearanceSyncCoordinator {
+  private writeEpoch = 0;
+  private activeWrite: AppearanceSaveToken | null = null;
+  private readReqId = 0;
+  private queue: QueuedAppearanceSave[] = [];
+
+  isWriteInFlight(): boolean {
+    return this.activeWrite !== null || this.queue.length > 0;
+  }
+
+  hasQueuedSave(): boolean {
+    return this.queue.length > 0;
+  }
+
+  beginRefresh(): AppearanceRefreshToken | null {
+    if (this.activeWrite !== null || this.queue.length > 0) return null;
+    this.readReqId += 1;
+    return { readReqId: this.readReqId, writeEpoch: this.writeEpoch };
+  }
+
+  canCommitRefresh(token: AppearanceRefreshToken): boolean {
+    return (
+      this.activeWrite === null &&
+      this.queue.length === 0 &&
+      this.writeEpoch === token.writeEpoch &&
+      this.readReqId === token.readReqId
+    );
+  }
+
+  beginSave(kind: AppearanceWriteKind = 'save'): AppearanceSaveToken | null {
+    if (this.activeWrite !== null) return null;
+    this.writeEpoch += 1;
+    const token: AppearanceSaveToken = { writeEpoch: this.writeEpoch, kind };
+    this.activeWrite = token;
+    return token;
+  }
+
+  enqueueSave(
+    input: AppearanceSaveInput,
+    optimistic = true,
+    allowLocalFallback = true
+  ): Promise<AppearanceSaveResult> {
+    this.writeEpoch += 1;
+    const storedInput: AppearanceSaveInput =
+      typeof input === 'function' ? input : cloneAppearanceConfig(input);
+    const tail = this.queue[this.queue.length - 1];
+    // Only coalesce consecutive optimistic writes at the tail of the FIFO queue.
+    // Whenever a non-optimistic save (e.g. CSS confirm or safe-mode disable) sits before or after
+    // optimistic edits, keep separate FIFO entries so neither edit is dropped or cancelled.
+    if (tail && tail.optimistic && optimistic && tail.allowLocalFallback === allowLocalFallback) {
+      const prevInput = tail.input;
+      tail.input =
+        typeof storedInput === 'function'
+          ? (base) => storedInput(resolveAppearanceSaveInput(prevInput, base))
+          : storedInput;
+      return new Promise<AppearanceSaveResult>((resolve) => {
+        tail.resolvers.push(resolve);
+      });
+    }
+    return new Promise<AppearanceSaveResult>((resolve) => {
+      this.queue.push({ input: storedInput, optimistic, allowLocalFallback, resolvers: [resolve] });
+    });
+  }
+
+  shiftQueuedSave(): QueuedAppearanceSave | null {
+    return this.queue.shift() ?? null;
+  }
+
+  drainAllQueuedSaves(): QueuedAppearanceSave[] {
+    if (this.queue.length === 0) return [];
+    const items = this.queue;
+    this.queue = [];
+    return items;
+  }
+
+  canCommitSave(token: AppearanceSaveToken): boolean {
+    return this.activeWrite !== null && this.activeWrite.writeEpoch === token.writeEpoch;
+  }
+
+  finishSave(token?: AppearanceSaveToken): void {
+    if (!this.activeWrite) return;
+    if (!token || this.activeWrite.writeEpoch === token.writeEpoch) {
+      this.activeWrite = null;
+    }
+  }
+}
+
+function isSameColorTokenMap(a?: CustomThemeColorTokens, b?: CustomThemeColorTokens): boolean {
+  for (const key of CUSTOM_COLOR_TOKEN_KEYS) {
+    if ((a?.[key] || '') !== (b?.[key] || '')) return false;
+  }
+  return true;
+}
+
+function isSameAppearanceConfig(a: AppearanceConfig, b: AppearanceConfig): boolean {
+  if (
+    a.preset !== b.preset ||
+    a.accent !== b.accent ||
+    a.chatLayout !== b.chatLayout ||
+    a.ambientGlow !== b.ambientGlow ||
+    a.viewTransition !== b.viewTransition ||
+    a.customCss !== b.customCss ||
+    a.customCssEnabled !== b.customCssEnabled
+  ) {
+    return false;
+  }
+  const aWsKeys = Object.keys(a.workspaceAccents);
+  const bWsKeys = Object.keys(b.workspaceAccents);
+  if (aWsKeys.length !== bWsKeys.length) return false;
+  for (const key of aWsKeys) {
+    if (a.workspaceAccents[key] !== b.workspaceAccents[key]) return false;
+  }
+  if (
+    (a.customTokens.radius || '') !== (b.customTokens.radius || '') ||
+    (a.customTokens.fontSans || '') !== (b.customTokens.fontSans || '') ||
+    (a.customTokens.fontMono || '') !== (b.customTokens.fontMono || '')
+  ) {
+    return false;
+  }
+  return (
+    isSameColorTokenMap(a.customTokens.light, b.customTokens.light) &&
+    isSameColorTokenMap(a.customTokens.dark, b.customTokens.dark)
+  );
+}
+
+export interface AppearanceSyncHost {
+  coordinator: AppearanceSyncCoordinator;
+  getAppearance: () => Promise<AppearanceResponse>;
+  saveAppearance: (config: AppearanceConfig) => Promise<AppearanceResponse>;
+  readLocalState: () => CachedAppearanceState;
+  getCurrentState: () => CachedAppearanceState;
+  commitOptimistic?: (config: AppearanceConfig) => void;
+  commitSynced: (config: AppearanceConfig) => void;
+  commitLocalFallback: (config: AppearanceConfig) => void;
+  markUnsynced: (preservePending?: boolean) => void;
+  onUnauthorized: () => void;
+  getErrorStatus: (err: unknown) => number | null;
+}
+
+async function runAppearanceWriteLoop(
+  host: AppearanceSyncHost,
+  initialConfig: AppearanceConfig,
+  saveToken: AppearanceSaveToken,
+  initialOptimistic: boolean,
+  initialAllowLocalFallback: boolean,
+  initialResolvers: Array<(res: AppearanceSaveResult) => void>
+): Promise<void> {
+  const { coordinator } = host;
+  let currentConfig = initialConfig;
+  let currentOptimistic = initialOptimistic;
+  let currentAllowLocalFallback = initialAllowLocalFallback;
+  let pendingResolvers = [...initialResolvers];
+  // Captures the safe baseline before any queued follow-up edits mutate optimistic state.
+  // For optimistic writes, initialConfig is already committed optimistically; for non-optimistic writes
+  // (e.g. CSS preview confirm or background migration), host.getCurrentState().config holds the safe baseline.
+  let lastSafeBase = cloneAppearanceConfig(
+    initialOptimistic ? initialConfig : host.getCurrentState().config
+  );
+
+  const settleWaiters = (res: AppearanceSaveResult) => {
+    const waiters = pendingResolvers;
+    pendingResolvers = [];
+    for (const resolve of waiters) resolve(res);
+  };
+
+  try {
+    while (true) {
+      try {
+        const res = await host.saveAppearance(currentConfig);
+        let advanced = false;
+        while (true) {
+          const queued = coordinator.shiftQueuedSave();
+          if (!queued) {
+            host.commitSynced(res.config);
+            settleWaiters({ ok: true });
+            return;
+          }
+          // Rebase queued edits onto the newly confirmed server response in strict FIFO order
+          const nextCandidate = resolveAppearanceSaveInput(queued.input, res.config);
+          const nextValidated = validateAppearanceConfigInput(nextCandidate);
+          if (!nextValidated.ok) {
+            for (const resolve of queued.resolvers) resolve({ ok: false, error: nextValidated.error });
+            continue;
+          }
+          // Skip redundant best-effort migration PUT when an earlier write already eliminated legacy keys
+          if (!queued.optimistic && !queued.allowLocalFallback && isSameAppearanceConfig(nextValidated.config, res.config)) {
+            for (const resolve of queued.resolvers) resolve({ ok: true });
+            continue;
+          }
+          if (queued.optimistic) {
+            if (host.commitOptimistic) {
+              host.commitOptimistic(nextValidated.config);
+            } else {
+              host.commitSynced(res.config);
+            }
+            lastSafeBase = cloneAppearanceConfig(nextValidated.config);
+          } else {
+            // Only overwrite optimistic state with res.config if no later optimistic edits are queued behind it
+            if (!coordinator.hasQueuedSave()) {
+              host.commitSynced(res.config);
+            }
+            lastSafeBase = cloneAppearanceConfig(res.config);
+          }
+          settleWaiters({ ok: true });
+          currentConfig = nextValidated.config;
+          currentOptimistic = queued.optimistic;
+          currentAllowLocalFallback = queued.allowLocalFallback;
+          pendingResolvers = queued.resolvers;
+          advanced = true;
+          break;
+        }
+        if (advanced) continue;
+        return;
+      } catch (err) {
+        const status = host.getErrorStatus(err);
+        if (status === 401) {
+          host.onUnauthorized();
+          for (const item of coordinator.drainAllQueuedSaves()) {
+            pendingResolvers.push(...item.resolvers);
+          }
+          settleWaiters({ ok: false, error: '登录会话已过期，请重新登录' });
+          return;
+        }
+        if (status === 404) {
+          const queuedItems = coordinator.drainAllQueuedSaves();
+          const hasFallbackQueued = queuedItems.some((item) => item.allowLocalFallback);
+          if (!currentAllowLocalFallback && !hasFallbackQueued) {
+            for (const item of queuedItems) {
+              pendingResolvers.push(...item.resolvers);
+            }
+            settleWaiters({ ok: false, error: '服务端不支持外观配置同步' });
+            return;
+          }
+          let latestConfig = currentAllowLocalFallback ? currentConfig : lastSafeBase;
+          const fallbackResolvers: Array<(res: AppearanceSaveResult) => void> = [];
+          if (currentAllowLocalFallback) {
+            fallbackResolvers.push(...pendingResolvers);
+            pendingResolvers = [];
+          } else {
+            settleWaiters({ ok: false, error: '服务端不支持外观配置同步' });
+          }
+          for (const item of queuedItems) {
+            if (!item.allowLocalFallback) {
+              for (const resolve of item.resolvers) {
+                resolve({ ok: false, error: '服务端不支持外观配置同步' });
+              }
+              continue;
+            }
+            const candidate = resolveAppearanceSaveInput(item.input, latestConfig);
+            const validated = validateAppearanceConfigInput(candidate);
+            if (validated.ok) {
+              latestConfig = validated.config;
+            }
+            fallbackResolvers.push(...item.resolvers);
+          }
+          host.commitLocalFallback(latestConfig);
+          for (const resolve of fallbackResolvers) resolve({ ok: true, localOnly: true });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '保存外观配置失败，请稍后重试';
+        let advanced = false;
+        while (true) {
+          const queued = coordinator.shiftQueuedSave();
+          if (!queued) {
+            if (currentOptimistic) {
+              host.markUnsynced(true);
+            }
+            settleWaiters({ ok: false, error: msg });
+            return;
+          }
+          const nextCandidate = resolveAppearanceSaveInput(queued.input, lastSafeBase);
+          const nextValidated = validateAppearanceConfigInput(nextCandidate);
+          if (!nextValidated.ok) {
+            for (const resolve of queued.resolvers) resolve({ ok: false, error: nextValidated.error });
+            continue;
+          }
+          // Settle failed write accurately: non-optimistic always reports failure; optimistic reports
+          // failure when handing off to a non-optimistic write (and keeps pendingSync=true in case it also fails)
+          settleWaiters(currentOptimistic && queued.optimistic ? { ok: true } : { ok: false, error: msg });
+          if (currentOptimistic && !queued.optimistic) {
+            host.markUnsynced(true);
+          }
+          if (queued.optimistic) {
+            host.commitOptimistic?.(nextValidated.config);
+            lastSafeBase = cloneAppearanceConfig(nextValidated.config);
+          }
+          currentConfig = nextValidated.config;
+          currentOptimistic = queued.optimistic;
+          currentAllowLocalFallback = queued.allowLocalFallback;
+          pendingResolvers = queued.resolvers;
+          advanced = true;
+          break;
+        }
+        if (advanced) continue;
+        return;
+      }
+    }
+  } finally {
+    settleWaiters({ ok: false, error: '保存外观配置失败，请稍后重试' });
+    coordinator.finishSave(saveToken);
+  }
+}
+
+function drainAppearanceWriteLoop(
+  host: AppearanceSyncHost,
+  initialConfig: AppearanceConfig,
+  saveToken: AppearanceSaveToken,
+  initialOptimistic = true,
+  initialAllowLocalFallback = true,
+  initialResolvers: Array<(res: AppearanceSaveResult) => void> = []
+): Promise<AppearanceSaveResult> {
+  return new Promise<AppearanceSaveResult>((resolveFirst) => {
+    void runAppearanceWriteLoop(
+      host,
+      initialConfig,
+      saveToken,
+      initialOptimistic,
+      initialAllowLocalFallback,
+      [resolveFirst, ...initialResolvers]
+    );
+  });
+}
+
+export async function executeAppearanceRefresh(host: AppearanceSyncHost): Promise<void> {
+  const { coordinator } = host;
+  const storedBefore = host.readLocalState();
+  const currentBefore = host.getCurrentState();
+  const pendingBefore = currentBefore.pendingSync || storedBefore.pendingSync;
+
+  let migrateToken: AppearanceSaveToken | null = null;
+  let readToken: AppearanceRefreshToken | null = null;
+  if (pendingBefore) {
+    migrateToken = coordinator.beginSave('migrate');
+    if (!migrateToken) return;
+  } else {
+    readToken = coordinator.beginRefresh();
+    if (!readToken) return;
+  }
+
+  const canCommitCurrent = () =>
+    !coordinator.hasQueuedSave() &&
+    (migrateToken
+      ? coordinator.canCommitSave(migrateToken)
+      : Boolean(readToken && coordinator.canCommitRefresh(readToken)));
+
+  try {
+    const res = await host.getAppearance();
+    if (!canCommitCurrent()) return;
+
+    const stored = host.readLocalState();
+    const current = host.getCurrentState();
+    const hasPendingLocal = current.pendingSync || stored.pendingSync;
+    const localConfig = current.pendingSync ? current.config : stored.config;
+
+    if (hasPendingLocal) {
+      if (isSameAppearanceConfig(localConfig, res.config)) {
+        host.commitSynced(res.config);
+        return;
+      }
+      if (!migrateToken) {
+        migrateToken = coordinator.beginSave('migrate');
+        if (!migrateToken) return;
+      }
+      try {
+        const pushed = await host.saveAppearance(localConfig);
+        if (!canCommitCurrent()) return;
+        host.commitSynced(pushed.config);
+      } catch (pushErr) {
+        if (!canCommitCurrent()) return;
+        const pushStatus = host.getErrorStatus(pushErr);
+        if (pushStatus === 401) {
+          host.onUnauthorized();
+          return;
+        }
+        if (pushStatus === 400 || pushStatus === 413) {
+          // Local staged config is permanently rejected by server validation: adopt server config so client never wedges
+          host.commitSynced(res.config);
+          return;
+        }
+        // Transient failure (5xx / 404 / network): keep local pendingSync intact for next refresh retry
+        host.markUnsynced(true);
+      }
+      return;
+    }
+
+    host.commitSynced(res.config);
+  } catch (err) {
+    if (!canCommitCurrent()) return;
+    const status = host.getErrorStatus(err);
+    if (status === 401) {
+      host.onUnauthorized();
+      return;
+    }
+    if (migrateToken) {
+      host.markUnsynced(true);
+    } else if (status === 404) {
+      host.markUnsynced(false);
+    }
+  } finally {
+    if (migrateToken) {
+      coordinator.finishSave(migrateToken);
+      // If user saves arrived while migration was in flight, flush queued entries in FIFO order now
+      while (coordinator.hasQueuedSave()) {
+        const queued = coordinator.shiftQueuedSave();
+        if (!queued) break;
+        const nextCandidate = resolveAppearanceSaveInput(queued.input, host.getCurrentState().config);
+        const nextValidated = validateAppearanceConfigInput(nextCandidate);
+        if (!nextValidated.ok) {
+          for (const resolve of queued.resolvers) resolve({ ok: false, error: nextValidated.error });
+          continue;
+        }
+        const nextToken = coordinator.beginSave('save');
+        if (nextToken) {
+          void drainAppearanceWriteLoop(
+            host,
+            nextValidated.config,
+            nextToken,
+            queued.optimistic,
+            queued.allowLocalFallback,
+            queued.resolvers
+          );
+          break;
+        }
+        for (const resolve of queued.resolvers) resolve({ ok: true });
+      }
+    }
+  }
+}
+
+export async function executeAppearanceSave(
+  host: AppearanceSyncHost,
+  nextInput: AppearanceSaveInput,
+  options?: AppearanceSaveOptions
+): Promise<AppearanceSaveResult> {
+  const candidate = resolveAppearanceSaveInput(nextInput, host.getCurrentState().config);
+  const validated = validateAppearanceConfigInput(candidate);
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+  const cleanConfig = validated.config;
+  const optimistic = options?.optimistic !== false;
+  const allowLocalFallback = options?.allowLocalFallback !== false;
+  const { coordinator } = host;
+
+  // Apply optimistic UI + localStorage state immediately (0ms perceived latency) unless explicitly deferred
+  if (optimistic) {
+    host.commitOptimistic?.(cleanConfig);
+  }
+
+  const saveToken = coordinator.beginSave('save');
+  if (!saveToken) {
+    return coordinator.enqueueSave(
+      typeof nextInput === 'function' ? nextInput : cleanConfig,
+      optimistic,
+      allowLocalFallback
+    );
+  }
+  return drainAppearanceWriteLoop(host, cleanConfig, saveToken, optimistic, allowLocalFallback);
 }
