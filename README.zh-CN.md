@@ -30,20 +30,30 @@
 
 <table>
   <tr>
-    <td align="center" width="28%">
+    <td align="center" width="24%">
       <img src="docs/assets/mobile-permission.png" alt="移动端 PWA 与实时权限审批" width="100%" />
       <br />
       <sub><strong>移动端 PWA 与实时审批</strong></sub>
     </td>
-    <td align="center" width="36%">
-      <img src="docs/assets/file-drawer.png" alt="侧滑文件预览抽屉与行号高亮" width="100%" />
+    <td align="center" width="76%">
+      <img src="docs/assets/appearance-studio.png" alt="三层渐进式外观与主题工作台（视觉风格、工作区色标、切换动效与自定义 CSS）" width="100%" />
       <br />
-      <sub><strong>文件预览抽屉（<code>file://</code> 与相对链接）</strong></sub>
+      <sub><strong>外观与主题工作台（风格、色标、切换动效与自定义 CSS）</strong></sub>
     </td>
-    <td align="center" width="36%">
-      <img src="docs/assets/updates-modal.png" alt="统一更新中心与 GitHub Release Note" width="100%" />
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/file-drawer.png" alt="侧滑文件预览抽屉与逐行语法高亮" width="100%" />
       <br />
-      <sub><strong>更新中心与 GitHub 更新日志</strong></sub>
+      <sub><strong>文件预览抽屉（语法高亮、<code>file://</code> 与相对链接）</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/updates-modal.png" alt="信息与更新中心（MCP/插件管理与 GitHub Release Note）" width="100%" />
+      <br />
+      <sub><strong>信息与更新中心（MCP、插件与 GitHub 更新日志）</strong></sub>
     </td>
   </tr>
 </table>
@@ -82,7 +92,7 @@ flowchart LR
 - **结构化信息中心、MCP/插件控制与更新中心**：
   - `Permissions`、`Skills`、`Agents`、`Plugins`、`Hooks`、`Config` 支持可搜索结构化卡片与原文回退视图，内置行内二次确认的 **MCP 服务器与插件启停开关**（敏感凭据自动脱敏）；
   - 点击侧边栏版本号（或 `/update`）手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases；确认后执行更新（CLI 更新排空进程后再替换；可选开启 `ENABLE_SELF_UPDATE=true` 在隔离 `git worktree` 中构建并通过 `--self-check` 与失败回滚保障）。
-- **三层渐进式外观与主题工作台**：内置 5 套视觉风格（经典现代 / 暖纸阅读 / 极客终端 / OLED 极黑 / 柔光玻璃）× 6 种强调色、本机明暗模式（跟随系统 / 浅色 / 深色）与字号/宽屏、气泡/文档流布局、工作区专属色标、主题包 JSON 导入导出，以及经解码安全校验的自定义 CSS（支持 10 秒未确认自动回滚与 `?safe-theme=1` 逃生模式）。
+- **三层渐进式外观工作台与切换动效引擎**：内置 5 套视觉风格（经典现代 / 暖纸阅读 / 极客终端 / OLED 极黑 / 柔光玻璃）× 6 种强调色、本机明暗模式（跟随系统 / 浅色 / 深色）与字号/宽屏、气泡/文档流布局、工作区专属强调色（直接着色侧栏工作区图标，切换工作区自动进入新草稿态）、6 套本机工作区/会话切换动效预设与自定义时长（`150–2000ms`，统一覆盖跨工作区/同工作区切会话与新建会话，遵循减弱动态与弹层互斥保护）、主题包 JSON 导入导出，以及经解码安全校验的自定义 CSS（支持 10 秒未确认自动回滚与 `?safe-theme=1` 逃生模式）。
 - **大会话性能、额度可视化与移动端 PWA**：首屏自适应分页与工具详情懒加载，实时展示 `agy` 版本、上下文进度条（`tokens / 1M`）、**Gemini & 3P 模型 5H / 7D 额度与倒计时**、AI Credits 余额、Git Diff 审查抽屉，以及手机 PWA 切后台/断网自动恢复。
 
 ---

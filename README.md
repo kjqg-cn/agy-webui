@@ -32,20 +32,30 @@ Control your local `agy` coding agent from your phone, tablet, or desktop browse
 
 <table>
   <tr>
-    <td align="center" width="28%">
+    <td align="center" width="24%">
       <img src="docs/assets/mobile-permission.png" alt="Mobile PWA & Real-Time Permission Approval" width="100%" />
       <br />
       <sub><strong>Mobile PWA &amp; Live Approval</strong></sub>
     </td>
-    <td align="center" width="36%">
-      <img src="docs/assets/file-drawer.png" alt="Slide-Over File Preview Drawer with Line Highlighting" width="100%" />
+    <td align="center" width="76%">
+      <img src="docs/assets/appearance-studio.png" alt="3-Tier Appearance Studio with Presets, Workspace Accents & Switch Transitions" width="100%" />
       <br />
-      <sub><strong>File Preview Drawer (<code>file://</code> &amp; Relative Links)</strong></sub>
+      <sub><strong>Appearance Studio (Themes, Accents, Switch Motion &amp; Custom CSS)</strong></sub>
     </td>
-    <td align="center" width="36%">
-      <img src="docs/assets/updates-modal.png" alt="Unified Updates Center with GitHub Releases Notes" width="100%" />
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/file-drawer.png" alt="Slide-Over File Preview Drawer with Syntax & Line Highlighting" width="100%" />
       <br />
-      <sub><strong>Updates Center &amp; GitHub Release Notes</strong></sub>
+      <sub><strong>File Preview Drawer (Syntax Highlighting &amp; <code>file://</code> Links)</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/updates-modal.png" alt="Unified Info & Updates Center with MCP Controls and GitHub Release Notes" width="100%" />
+      <br />
+      <sub><strong>Info &amp; Updates Center (MCP, Plugins &amp; Release Notes)</strong></sub>
     </td>
   </tr>
 </table>
@@ -84,7 +94,7 @@ flowchart LR
 - **Structured Info Center, MCP/Plugin Controls & Updates Center**:
   - Searchable structured cards for `Permissions`, `Skills`, `Agents`, `Plugins`, `Hooks`, and `Config` (with raw-text fallback), plus inline-confirmed **MCP server & Plugin enable/disable** toggles with credential redaction;
   - Click the sidebar version badge (or run `/update`) to manually check WebUI Git updates and official `google-antigravity/antigravity-cli` GitHub Releases with collapsible Release Notes; opt-in `ENABLE_SELF_UPDATE=true` builds in an isolated `git worktree` with `--self-check` probing and rollback protection.
-- **3-Tier Appearance Studio**: 5 built-in visual personas (`Classic`, `Paper`, `Terminal`, `OLED`, `Aura`) × 6 accents, device-local color mode (`System` / `Light` / `Dark`) + font size + content width, bubble/document-stream chat layouts, per-workspace accent bindings, JSON Theme Pack import/export, and security-validated custom CSS with a 10-second auto-rollback preview safeguard and `?safe-theme=1` escape mode.
+- **3-Tier Appearance Studio & Smooth Switch Transitions**: 5 built-in visual personas (`Classic`, `Paper`, `Terminal`, `OLED`, `Aura`) × 6 accents, device-local color mode (`System` / `Light` / `Dark`) + font size + content width, bubble/document-stream chat layouts, per-workspace accent colors tinted on sidebar workspace icons (auto-entering a fresh draft session on workspace switch), 6 local switch transition presets (`zoom`, `slide`, `curtain`, `ripple`, `fade`, `none`) with customizable duration (`150–2000ms`) unified across workspace, session, and draft switches (with reduced-motion & overlay protection), JSON Theme Pack import/export, and security-validated custom CSS with a 10-second auto-rollback preview safeguard and `?safe-theme=1` escape mode.
 - **Large-Session Performance & Quota Visibility**: Adaptive viewport pagination, lazy tool-detail fetching, context-window meter (`tokens / 1M`), **Gemini & 3P 5H / 7D model quotas + reset countdown**, AI Credits balance, Git Diff drawer, and resilient mobile PWA reconnect recovery.
 
 ---
