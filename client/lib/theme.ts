@@ -25,16 +25,62 @@ export const SYNCED_APPEARANCE_STORAGE_KEY = 'agy_webui_appearance_v1';
 const CUSTOM_TOKENS_STYLE_ID = 'agy-custom-tokens';
 const CUSTOM_CSS_STYLE_ID = 'agy-custom-css';
 
+export type WorkspaceTransitionStyle = 'zoom' | 'slide' | 'curtain' | 'ripple' | 'fade' | 'none';
+export type WorkspaceTransitionDirection = 'forward' | 'backward';
+
+export const MIN_WORKSPACE_TRANSITION_MS = 150;
+export const MAX_WORKSPACE_TRANSITION_MS = 2000;
+export const DEFAULT_WORKSPACE_TRANSITION_MS = 650;
+export const WORKSPACE_TRANSITION_STEP_MS = 50;
+
+export interface WorkspaceTransitionPresetMeta {
+  id: WorkspaceTransitionStyle;
+  label: string;
+  description: string;
+}
+
+export const WORKSPACE_TRANSITION_PRESETS: readonly WorkspaceTransitionPresetMeta[] = [
+  { id: 'zoom', label: '景深收放', description: '旧会话微缩柔焦收起，新工作区轻盈落位' },
+  { id: 'slide', label: '空间滑移', description: '按列表方向左右平移切换，空间层次分明' },
+  { id: 'curtain', label: '色标流光', description: '目标工作区强调色轻透扫幕并浮现内容' },
+  { id: 'ripple', label: '圆形水波纹', description: '从点击位置圆形扩散揭示新工作区与色标' },
+  { id: 'fade', label: '柔和淡化', description: '无位移纯净交叉淡入淡出，高频切换耐看' },
+  { id: 'none', label: '关闭动效', description: '立即瞬切，无额外转场动画' },
+];
+
+export const WORKSPACE_TRANSITION_DURATION_PRESETS = [
+  { label: '敏捷', ms: 350 },
+  { label: '舒适', ms: 650 },
+  { label: '舒缓', ms: 1250 },
+] as const;
+
+const WORKSPACE_TRANSITION_STYLE_SET = new Set<string>(
+  WORKSPACE_TRANSITION_PRESETS.map((p) => p.id)
+);
+
+export function clampWorkspaceTransitionDurationMs(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isFinite(num)) return DEFAULT_WORKSPACE_TRANSITION_MS;
+  return Math.max(
+    MIN_WORKSPACE_TRANSITION_MS,
+    Math.min(MAX_WORKSPACE_TRANSITION_MS, Math.round(num))
+  );
+}
+
 export interface LocalAppearancePrefs {
   colorMode: ColorModePreference;
   fontSize: AppearanceFontSize;
   contentWidth: AppearanceContentWidth;
+  workspaceTransitionStyle: WorkspaceTransitionStyle;
+  workspaceTransitionDurationMs: number;
 }
 
 export const DEFAULT_LOCAL_APPEARANCE_PREFS: LocalAppearancePrefs = {
   colorMode: 'dark',
   fontSize: 'normal',
   contentWidth: 'standard',
+  workspaceTransitionStyle: 'zoom',
+  workspaceTransitionDurationMs: DEFAULT_WORKSPACE_TRANSITION_MS,
 };
 
 export interface CachedAppearanceState {
@@ -440,6 +486,17 @@ export function parseLocalAppearancePrefs(
     if (parsed.contentWidth === 'standard' || parsed.contentWidth === 'wide') {
       base.contentWidth = parsed.contentWidth;
     }
+    if (
+      typeof parsed.workspaceTransitionStyle === 'string' &&
+      WORKSPACE_TRANSITION_STYLE_SET.has(parsed.workspaceTransitionStyle)
+    ) {
+      base.workspaceTransitionStyle = parsed.workspaceTransitionStyle as WorkspaceTransitionStyle;
+    }
+    if (parsed.workspaceTransitionDurationMs !== undefined) {
+      base.workspaceTransitionDurationMs = clampWorkspaceTransitionDurationMs(
+        parsed.workspaceTransitionDurationMs
+      );
+    }
     return base;
   } catch {
     return base;
@@ -710,6 +767,9 @@ export function applyAppearanceToDocument(input: ApplyAppearanceInput): void {
   root.dataset.contentWidth = local.contentWidth;
   root.dataset.chatLayout = config.chatLayout;
   root.dataset.ambientGlow = config.ambientGlow ? '1' : '0';
+  const wsDurationMs = clampWorkspaceTransitionDurationMs(local.workspaceTransitionDurationMs);
+  root.dataset.wsTransition = local.workspaceTransitionStyle;
+  root.style.setProperty('--agy-ws-duration', `${wsDurationMs}ms`);
 
   const cleanWs = ((activeWorkspace?.name ?? activeWorkspaceName) || '').trim().slice(0, 80);
   if (cleanWs) {
@@ -815,6 +875,133 @@ export function getMermaidPaletteForDocument(): {
   };
 }
 
+let activeViewTransitionSeq = 0;
+
+interface ViewTransitionLike {
+  ready: Promise<void>;
+  finished?: Promise<void>;
+  skipTransition?: () => void;
+}
+
+let activeWorkspaceTransition: ViewTransitionLike | null = null;
+let activeWorkspaceTransitionClear: (() => void) | null = null;
+let activeWorkspaceTransitionSeq = 0;
+const activeChatOverlayTokens = new Set<symbol>();
+
+/**
+ * Cancels any in-flight workspace/session View Transition snapshot animation while preserving
+ * already-committed (or pending) DOM state. Used when a mobile sidebar or modal/drawer/popover
+ * opens mid-transition so top-layer chat snapshots never paint over the newly opened overlay.
+ */
+export function cancelActiveWorkspaceTransition(): void {
+  const tr = activeWorkspaceTransition;
+  const clear = activeWorkspaceTransitionClear;
+  activeWorkspaceTransition = null;
+  activeWorkspaceTransitionClear = null;
+  activeWorkspaceTransitionSeq = 0;
+  try {
+    tr?.skipTransition?.();
+  } catch {
+    // ignore already-finished transition
+  }
+  clear?.();
+}
+
+/**
+ * Registers an active floating overlay (modal, drawer, popover, dropdown, or mobile sidebar)
+ * that visually overlaps `.agy-chat-stage`. Immediately dismisses any in-flight chat snapshot
+ * and suppresses new chat View Transitions until the returned disposer is called.
+ */
+export function acquireChatOverlayLock(): () => void {
+  const token = Symbol('agy-chat-overlay');
+  activeChatOverlayTokens.add(token);
+  cancelActiveWorkspaceTransition();
+  return () => {
+    activeChatOverlayTokens.delete(token);
+  };
+}
+
+export function hasActiveChatOverlay(): boolean {
+  return activeChatOverlayTokens.size > 0;
+}
+
+function readCurrentWsDurationMs(root: HTMLElement | null): number {
+  const rawDur = root?.style.getPropertyValue('--agy-ws-duration') || '';
+  const parsed = Number.parseFloat(rawDur);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_WORKSPACE_TRANSITION_MS;
+}
+
+function attachMotionDoneListener(el: HTMLElement | SVGElement): void {
+  if (typeof el.addEventListener !== 'function') return;
+  const onEnd = (e: Event) => {
+    if (e.target !== el) return;
+    el.dataset.motionDone = '1';
+    el.removeEventListener('animationend', onEnd);
+    el.removeEventListener('animationcancel', onEnd);
+  };
+  el.addEventListener('animationend', onEnd);
+  el.addEventListener('animationcancel', onEnd);
+}
+
+/**
+ * Locks a `.agy-chrome-in` element's entrance style and duration once on initial DOM mount,
+ * and retires the animation on `animationend`/`animationcancel`. Because neither `animation-name`
+ * nor `animation-duration` is ever rewritten by later global preset/duration/wsMorph toggles,
+ * already-visible labels never rewind or replay when switching presets (e.g. `zoom` -> `fade`).
+ */
+export function lockChromeEnterPace(el: (HTMLElement | SVGElement) | null): void {
+  if (!el || el.dataset.chromePace) return;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const wsStyle = root?.dataset.wsTransition;
+  if (wsStyle === 'none') {
+    el.dataset.chromePace = 'none';
+    el.dataset.motionAnim = 'none';
+    return;
+  }
+  const isSwitch = root?.dataset.wsMorph === '1';
+  el.dataset.chromePace = isSwitch ? 'switch' : 'quick';
+  el.dataset.motionAnim = wsStyle === 'fade' ? 'fade' : 'slide';
+  if (isSwitch) {
+    el.style.setProperty('--agy-chrome-dur', `${Math.round(readCurrentWsDurationMs(root) * 0.9)}ms`);
+  }
+  attachMotionDoneListener(el);
+}
+
+export function lockControlEnterPace(el: (HTMLElement | SVGElement) | null): void {
+  if (!el || el.dataset.motionAnim) return;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const wsStyle = root?.dataset.wsTransition;
+  el.dataset.motionAnim = wsStyle === 'none' ? 'none' : wsStyle === 'fade' ? 'fade' : 'slide';
+  if (wsStyle !== 'none') attachMotionDoneListener(el);
+}
+
+export function lockItemEnterPace(el: (HTMLElement | SVGElement) | null): void {
+  if (!el || el.dataset.motionAnim) return;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const wsStyle = root?.dataset.wsTransition;
+  if (wsStyle === 'none') {
+    el.dataset.motionAnim = 'none';
+    return;
+  }
+  el.dataset.motionAnim = wsStyle === 'fade' ? 'fade' : 'slide';
+  el.style.setProperty('--agy-item-dur', `${Math.round(readCurrentWsDurationMs(root) * 0.85)}ms`);
+  attachMotionDoneListener(el);
+}
+
+export function lockIconPopPace(el: (HTMLElement | SVGElement) | null): void {
+  if (!el || el.dataset.motionAnim) return;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const wsStyle = root?.dataset.wsTransition;
+  if (wsStyle === 'none' || wsStyle === 'fade') {
+    el.dataset.motionAnim = 'none';
+    return;
+  }
+  const clamped = Math.max(240, Math.min(900, Math.round(readCurrentWsDurationMs(root) * 0.65)));
+  el.dataset.motionAnim = 'pop';
+  el.style.setProperty('--agy-icon-dur', `${clamped}ms`);
+  attachMotionDoneListener(el);
+}
+
 /**
  * Runs a theme mutation inside the browser View Transitions API with a circular ripple
  * expanding from the clicked coordinates (gracefully falls back to immediate apply).
@@ -822,7 +1009,9 @@ export function getMermaidPaletteForDocument(): {
 export function runWithThemeTransition(
   applyMutation: () => void,
   origin?: { x: number; y: number } | null,
-  enabled = true
+  enabled = true,
+  durationMs = 380,
+  onFinished?: () => void
 ): void {
   if (typeof document === 'undefined' || typeof window === 'undefined' || !enabled) {
     applyMutation();
@@ -831,11 +1020,20 @@ export function runWithThemeTransition(
   const prefersReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   const startViewTransition = (
     document as Document & {
-      startViewTransition?: (cb: () => void) => { ready: Promise<void> };
+      startViewTransition?: (cb: () => void) => ViewTransitionLike;
     }
   ).startViewTransition;
 
   if (prefersReduced || typeof startViewTransition !== 'function') {
+    if (!prefersReduced) {
+      const morphSeq = ++activeViewTransitionSeq;
+      document.documentElement.dataset.wsMorph = '1';
+      window.setTimeout(() => {
+        if (activeViewTransitionSeq === morphSeq) {
+          delete document.documentElement.dataset.wsMorph;
+        }
+      }, durationMs + 80);
+    }
     applyMutation();
     return;
   }
@@ -854,6 +1052,30 @@ export function runWithThemeTransition(
     applyMutation();
   };
 
+  // Clear any in-flight workspace/session transition overlays & wsMorph before taking over root VT
+  const prevWsClear = activeWorkspaceTransitionClear;
+  activeWorkspaceTransition = null;
+  activeWorkspaceTransitionClear = null;
+  activeWorkspaceTransitionSeq = 0;
+  prevWsClear?.();
+
+  const seq = ++activeViewTransitionSeq;
+  delete document.documentElement.dataset.wsMorph;
+  document.documentElement.dataset.vtKind = 'ripple';
+  delete document.documentElement.dataset.vtStyle;
+  let finishedCalled = false;
+  const clearVtKind = () => {
+    if (!finishedCalled) {
+      finishedCalled = true;
+      onFinished?.();
+    }
+    if (activeViewTransitionSeq === seq) {
+      delete document.documentElement.dataset.vtKind;
+      delete document.documentElement.dataset.vtStyle;
+      delete document.documentElement.dataset.wsMorph;
+    }
+  };
+
   try {
     const transition = startViewTransition.call(document, runOnce);
     void transition.ready
@@ -863,7 +1085,7 @@ export function runWithThemeTransition(
             clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${Math.ceil(endRadius)}px at ${x}px ${y}px)`],
           },
           {
-            duration: 380,
+            duration: durationMs,
             easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
             pseudoElement: '::view-transition-new(root)',
           }
@@ -871,9 +1093,159 @@ export function runWithThemeTransition(
       })
       .catch(() => {
         runOnce();
+        clearVtKind();
       });
+    if (transition.finished) {
+      void transition.finished.then(clearVtKind, clearVtKind);
+    } else {
+      window.setTimeout(clearVtKind, durationMs + 60);
+    }
   } catch {
     runOnce();
+    clearVtKind();
+  }
+}
+
+/**
+ * Runs a workspace or session switch mutation inside View Transitions using one of the 6 presets:
+ * `zoom` | `slide` | `curtain` | `ripple` | `fade` | `none`, scaled to `durationMs` (150-2000ms).
+ * Always executes `applyMutation` synchronously on `none`, fallback browsers, or `prefers-reduced-motion`.
+ */
+export function runWithWorkspaceTransition(
+  applyMutation: () => boolean | void,
+  options: {
+    style: WorkspaceTransitionStyle;
+    durationMs?: number;
+    direction?: WorkspaceTransitionDirection;
+    origin?: { x: number; y: number } | null;
+    enabled?: boolean;
+    onFinished?: () => void;
+  }
+): void {
+  const {
+    style,
+    durationMs = DEFAULT_WORKSPACE_TRANSITION_MS,
+    direction = 'forward',
+    origin,
+    enabled = true,
+    onFinished,
+  } = options;
+  const safeDuration = clampWorkspaceTransitionDurationMs(durationMs);
+
+  if (
+    style === 'none' ||
+    !enabled ||
+    hasActiveChatOverlay() ||
+    typeof document === 'undefined' ||
+    typeof window === 'undefined'
+  ) {
+    applyMutation();
+    return;
+  }
+
+  document.documentElement.style.setProperty('--agy-ws-duration', `${safeDuration}ms`);
+
+  const prefersReduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const startViewTransition = (
+    document as Document & {
+      startViewTransition?: (cb: () => void) => ViewTransitionLike;
+    }
+  ).startViewTransition;
+
+  if (prefersReduced || typeof startViewTransition !== 'function') {
+    if (!prefersReduced) {
+      const morphSeq = ++activeViewTransitionSeq;
+      document.documentElement.dataset.wsMorph = '1';
+      window.setTimeout(() => {
+        if (activeViewTransitionSeq === morphSeq) {
+          delete document.documentElement.dataset.wsMorph;
+        }
+      }, safeDuration + 80);
+    }
+    applyMutation();
+    return;
+  }
+
+  const seq = ++activeViewTransitionSeq;
+  const isRipple = style === 'ripple';
+  const vtStyle =
+    style === 'slide' ? (direction === 'backward' ? 'slide-backward' : 'slide-forward') : style;
+  const x = origin?.x ?? window.innerWidth / 2;
+  const y = origin?.y ?? window.innerHeight / 2;
+  const endRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  );
+  if (isRipple) {
+    const stageEl = document.querySelector('.agy-chat-stage');
+    const rect = stageEl?.getBoundingClientRect();
+    const localX = rect ? x - rect.left : x;
+    const localY = rect ? y - rect.top : y;
+    document.documentElement.style.setProperty('--agy-ripple-x', `${localX}px`);
+    document.documentElement.style.setProperty('--agy-ripple-y', `${localY}px`);
+    document.documentElement.style.setProperty('--agy-ripple-end', `${Math.ceil(endRadius) + 2}px`);
+  }
+  document.documentElement.dataset.vtKind = isRipple ? 'workspace-ripple' : 'workspace';
+  document.documentElement.dataset.wsMorph = '1';
+  if (isRipple) {
+    delete document.documentElement.dataset.vtStyle;
+  } else {
+    document.documentElement.dataset.vtStyle = vtStyle;
+  }
+
+  let finishedCalled = false;
+  const clearVtState = () => {
+    if (!finishedCalled) {
+      finishedCalled = true;
+      onFinished?.();
+    }
+    if (activeWorkspaceTransitionSeq === seq) {
+      activeWorkspaceTransition = null;
+      activeWorkspaceTransitionClear = null;
+      activeWorkspaceTransitionSeq = 0;
+    }
+    if (activeViewTransitionSeq === seq) {
+      delete document.documentElement.dataset.vtKind;
+      delete document.documentElement.dataset.vtStyle;
+      delete document.documentElement.dataset.wsMorph;
+    }
+  };
+
+  let invoked = false;
+  let aborted = false;
+  let transition: ViewTransitionLike | null = null;
+  const runOnce = () => {
+    if (invoked) return;
+    invoked = true;
+    if (applyMutation() === false) {
+      aborted = true;
+      transition?.skipTransition?.();
+      clearVtState();
+    }
+  };
+
+  try {
+    transition = startViewTransition.call(document, runOnce);
+    if (aborted) {
+      transition?.skipTransition?.();
+      clearVtState();
+      return;
+    }
+    activeWorkspaceTransition = transition;
+    activeWorkspaceTransitionClear = clearVtState;
+    activeWorkspaceTransitionSeq = seq;
+    void transition.ready.catch(() => {
+      runOnce();
+      clearVtState();
+    });
+    if (transition.finished) {
+      void transition.finished.then(clearVtState, clearVtState);
+    } else {
+      window.setTimeout(clearVtState, safeDuration + 120);
+    }
+  } catch {
+    runOnce();
+    clearVtState();
   }
 }
 

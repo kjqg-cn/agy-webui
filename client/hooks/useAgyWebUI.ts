@@ -251,11 +251,18 @@ export function useAgyWebUI() {
   );
   const [activeSession, setActiveSession] = useState<ClientSessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
+  const [sessionBlockingLoad, setSessionBlockingLoad] = useState(false);
+  const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
   const sessionLoadingRef = useRef(false);
-  const setSessionLoadingSync = useCallback((loading: boolean) => {
-    sessionLoadingRef.current = loading;
-    setSessionLoading(loading);
-  }, []);
+  const setSessionLoadingSync = useCallback(
+    (loading: boolean, blocking = false, nextPendingSessionId: string | null = null) => {
+      sessionLoadingRef.current = loading;
+      setSessionLoading(loading);
+      setSessionBlockingLoad(loading ? blocking : false);
+      setPendingSessionId(loading ? nextPendingSessionId : null);
+    },
+    []
+  );
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [loadingNewerMessages, setLoadingNewerMessages] = useState(false);
   const [pinBottomSeq, setPinBottomSeq] = useState(0);
@@ -568,6 +575,9 @@ export function useAgyWebUI() {
       draftWorkspaceEpochRef.current += 1;
       sessionsReqIdRef.current += 1;
       gitStatusReqIdRef.current += 1;
+      if (!resolved || !prev || !isSameWorkspacePath(resolved, prev)) {
+        setGitStatus(null);
+      }
       // Clear stale workspace sessions immediately in single-workspace mode so pending/failed loads
       // never leave another workspace's clickable entries in Sidebar or draft Recent Sessions (P2-01).
       if (!showAllWorkspacesRef.current && (!resolved || !prev || !isSameWorkspacePath(resolved, prev))) {
@@ -859,7 +869,7 @@ export function useAgyWebUI() {
     const initialHashSid = !activeSessionIdRef.current ? readSessionIdFromHash() : null;
     const bootstrapReqId = initialHashSid ? ++openRequestIdRef.current : null;
     if (initialHashSid) {
-      setSessionLoadingSync(true);
+      setSessionLoadingSync(true, true);
     }
     try {
       const wsEpochBefore = wsBootEpochRef.current;
@@ -898,7 +908,7 @@ export function useAgyWebUI() {
         }
         const reqId = bootstrapReqId ?? ++openRequestIdRef.current;
         if (bootstrapReqId === null) {
-          setSessionLoadingSync(true);
+          setSessionLoadingSync(true, true);
         }
         try {
           const snap = await api.loadSession(
@@ -1636,7 +1646,15 @@ export function useAgyWebUI() {
   );
 
   const openSession = useCallback(
-    async (sessionId: string, cwd?: string, forceReload = false) => {
+    async (
+      sessionId: string,
+      cwd?: string,
+      forceReload = false,
+      options?: {
+        wrapWorkspaceCommit?: (targetCwd: string, commit: () => boolean) => void;
+        wrapSessionCommit?: (commit: () => boolean) => void;
+      }
+    ) => {
       if (!forceReload && activeSessionIdRef.current === sessionId) {
         openRequestIdRef.current += 1;
         setSessionLoadingSync(false);
@@ -1647,7 +1665,9 @@ export function useAgyWebUI() {
       }
       const reqId = ++openRequestIdRef.current;
       invalidateOlderMessagesLoad();
-      setSessionLoadingSync(true);
+      const targetPendingId = activeSessionIdRef.current !== sessionId ? sessionId : null;
+      setSessionLoadingSync(true, false, targetPendingId);
+      let deferredCommit = false;
       try {
         let snap = await api.loadSession(
           sessionId,
@@ -1681,33 +1701,52 @@ export function useAgyWebUI() {
           snap = retrySnap;
         }
         const prevId = activeSessionIdRef.current;
-        if (prevId && prevId !== snap.sessionId) {
-          wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
-          pendingPromptAttemptRef.current = null;
-        }
-        setActiveSessionSync(snap);
-        syncPendingFromSnapshot(snap);
-        prevRunningRef.current = snap.isRunning;
-        writeSessionIdToHash(snap.sessionId);
-        const workspaceChanged = Boolean(snap.cwd && snap.cwd !== selectedWorkspaceRef.current);
-        if (workspaceChanged) {
-          setSelectedWorkspaceSync(snap.cwd);
-        }
-        // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
-        wsRef.current?.send({
-          type: 'subscribe',
-          sessionId: snap.sessionId,
-          messageLimit: getAdaptiveMessageLimit(),
-        });
-        if (!workspaceChanged) {
-          void refreshGitStatus(snap.cwd);
+        const prevSelected = selectedWorkspaceRef.current;
+        const workspaceChanged = Boolean(
+          snap.cwd && (!prevSelected || !isSameWorkspacePath(snap.cwd, prevSelected))
+        );
+        const sessionChanged = prevId !== snap.sessionId;
+        const commitLoadedSession = (): boolean => {
+          if (openRequestIdRef.current !== reqId) return false;
+          if (prevId && prevId !== snap.sessionId) {
+            wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
+            pendingPromptAttemptRef.current = null;
+          }
+          setActiveSessionSync(snap);
+          syncPendingFromSnapshot(snap);
+          prevRunningRef.current = snap.isRunning;
+          writeSessionIdToHash(snap.sessionId);
+          if (workspaceChanged) {
+            setSelectedWorkspaceSync(snap.cwd);
+          }
+          setSessionLoadingSync(false);
+          // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
+          wsRef.current?.send({
+            type: 'subscribe',
+            sessionId: snap.sessionId,
+            messageLimit: getAdaptiveMessageLimit(),
+          });
+          if (!workspaceChanged) {
+            void refreshGitStatus(snap.cwd);
+          }
+          return true;
+        };
+
+        if (workspaceChanged && options?.wrapWorkspaceCommit && snap.cwd) {
+          deferredCommit = true;
+          options.wrapWorkspaceCommit(snap.cwd, commitLoadedSession);
+        } else if (sessionChanged && options?.wrapSessionCommit) {
+          deferredCommit = true;
+          options.wrapSessionCommit(commitLoadedSession);
+        } else {
+          commitLoadedSession();
         }
       } catch (err) {
         if (openRequestIdRef.current === reqId) {
           showError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (openRequestIdRef.current === reqId) {
+        if (!deferredCommit && openRequestIdRef.current === reqId) {
           setSessionLoadingSync(false);
         }
       }
@@ -2690,6 +2729,8 @@ export function useAgyWebUI() {
     unreadBySession: sessionActivity.unreadBySession,
     activeSession,
     sessionLoading,
+    sessionBlockingLoad,
+    pendingSessionId,
     loadingOlderMessages,
     loadingNewerMessages,
     pinBottomSeq,

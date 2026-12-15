@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
+import { lockChromeEnterPace } from '../lib/theme';
 
 export interface CustomSelectOption {
   value: string;
@@ -40,6 +42,7 @@ export function CustomSelect({
   triggerClassName = '',
 }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
+  useChatOverlayGuard(open);
   const [activeIdx, setActiveIdx] = useState(-1);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -114,7 +117,13 @@ export function CustomSelect({
             {prefix}
           </span>
         )}
-        <span className="min-w-0 truncate">{current?.label || placeholder}</span>
+        <span
+          key={current?.value ?? value ?? '__empty'}
+          ref={lockChromeEnterPace}
+          className="agy-chrome-in min-w-0 truncate"
+        >
+          {current?.label || placeholder}
+        </span>
         <ChevronDown
           className={`h-3 w-3 shrink-0 text-slate-400 transition-transform duration-150 ${
             open ? 'rotate-180 text-indigo-500' : ''

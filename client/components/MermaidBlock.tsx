@@ -11,6 +11,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import { copyText } from '../lib/clipboard';
 import { shouldRenderMermaid } from '../lib/highlightMeta';
 import { renderMermaidDiagram } from '../lib/mermaidRenderer';
@@ -128,6 +129,13 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
   const [renderFailed, setRenderFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const fullscreenVisible = fullscreenOpen && Boolean(svg);
+  useChatOverlayGuard(fullscreenVisible);
+  useEffect(() => {
+    if (!svg && fullscreenOpen) {
+      setFullscreenOpen(false);
+    }
+  }, [svg, fullscreenOpen]);
   const [zoom, setZoom] = useState(1);
 
   const inlineHostRef = useRef<HTMLDivElement | null>(null);
@@ -302,8 +310,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
         )}
       </div>
 
-      {fullscreenOpen &&
-        svg &&
+      {fullscreenVisible &&
         typeof document !== 'undefined' &&
         createPortal(
           <div

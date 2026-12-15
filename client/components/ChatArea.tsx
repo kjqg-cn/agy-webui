@@ -39,6 +39,7 @@ import {
 } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
+import { lockItemEnterPace } from '../lib/theme';
 import { extractTurnChangedFiles, type TurnChangedFile } from '../lib/turnChanges';
 import {
   formatDuration,
@@ -271,15 +272,20 @@ export interface ChatJumpTarget {
 interface ChatAreaProps {
   session: SessionSnapshot | null;
   sessionLoading: boolean;
+  sessionBlockingLoad?: boolean;
+  pendingSessionId?: string | null;
+  sessionsLoading?: boolean;
   loadingOlderMessages: boolean;
   loadingNewerMessages?: boolean;
   clockOffsetMs: number;
   selectedWorkspaceName: string;
+  selectedWorkspacePath?: string;
   recentSessions: SessionSummary[];
+  draftEnteredViaVt?: boolean;
   jumpTarget?: ChatJumpTarget | null;
   pinBottomSeq?: number;
   onFocusComposer: () => void;
-  onOpenSession: (sessionId: string, cwd: string) => void;
+  onOpenSession: (sessionId: string, cwd: string, origin?: { x: number; y: number }) => void;
   onLoadOlderMessages: () => Promise<boolean> | void;
   onLoadNewerMessages?: () => Promise<boolean> | void;
   onReturnToLatest?: () => Promise<boolean> | void;
@@ -292,11 +298,16 @@ interface ChatAreaProps {
 export function ChatArea({
   session,
   sessionLoading,
+  sessionBlockingLoad = false,
+  pendingSessionId = null,
+  sessionsLoading = false,
   loadingOlderMessages,
   loadingNewerMessages = false,
   clockOffsetMs,
   selectedWorkspaceName,
+  selectedWorkspacePath = '',
   recentSessions,
+  draftEnteredViaVt = false,
   jumpTarget = null,
   pinBottomSeq = 0,
   onFocusComposer,
@@ -346,7 +357,22 @@ export function ChatArea({
     isRunningRef.current = Boolean(session?.isRunning);
   }, [session?.isRunning]);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
-  const hasSessionContainer = !sessionLoading && Boolean(session);
+  const showBlockingSessionLoader = sessionLoading && sessionBlockingLoad;
+  const isNonBlockingSwitch = sessionLoading && !sessionBlockingLoad;
+  const [showDelayedSwitchPill, setShowDelayedSwitchPill] = useState(false);
+  useEffect(() => {
+    if (!isNonBlockingSwitch) {
+      setShowDelayedSwitchPill(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowDelayedSwitchPill(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [isNonBlockingSwitch]);
+  const showSwitchPill = isNonBlockingSwitch && showDelayedSwitchPill;
+  const hasSessionContainer = !showBlockingSessionLoader && Boolean(session);
+  const supportsViewTransition =
+    typeof document !== 'undefined' &&
+    typeof (document as Document & { startViewTransition?: unknown }).startViewTransition === 'function';
 
   const findMessageElement = useCallback((messageId: string): HTMLElement | null => {
     const contentEl = contentRef.current;
@@ -687,7 +713,7 @@ export function ChatArea({
       ro.observe(contentRef.current);
     }
     return () => ro.disconnect();
-  }, [hasSessionContainer, pinScrollToBottom]);
+  }, [hasSessionContainer, session?.sessionId, pinScrollToBottom]);
 
   // Jump to bottom synchronously before paint when switching sessions or remounting the scroll container
   useLayoutEffect(() => {
@@ -939,7 +965,39 @@ export function ChatArea({
     measureMessageOffsetInContent,
   ]);
 
-  if (sessionLoading) {
+  // Avoid double-fading draft "recent sessions" cards ONLY when this draft entry is actually
+  // presented by a stage View Transition (e.g. desktop "+ 新建会话"); when VT is skipped
+  // (mobile open sidebar, active overlay, or unsupported browser) or cards load asynchronously
+  // after an empty/skeleton state, let the cards animate in cleanly via CSS.
+  const draftRecentReadyKey = !session ? selectedWorkspacePath || selectedWorkspaceName || 'draft' : null;
+  const [draftRecentReveal, setDraftRecentReveal] = useState<{
+    key: string | null;
+    animateCards: boolean;
+  }>(() => ({
+    key: draftRecentReadyKey,
+    animateCards: Boolean(draftRecentReadyKey && recentSessions.length === 0),
+  }));
+  const isNewDraftKey = draftRecentReveal.key !== draftRecentReadyKey;
+  const nextAnimateCards = isNewDraftKey
+    ? Boolean(draftRecentReadyKey && recentSessions.length === 0)
+    : draftRecentReveal.animateCards || Boolean(draftRecentReadyKey && recentSessions.length === 0);
+  if (isNewDraftKey || nextAnimateCards !== draftRecentReveal.animateCards) {
+    setDraftRecentReveal({ key: draftRecentReadyKey, animateCards: nextAnimateCards });
+  }
+  const animateDraftRecentCards = !draftEnteredViaVt || nextAnimateCards;
+
+  const switchLoadingPill = showSwitchPill ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="agy-fade-in pointer-events-none absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200/90 bg-white/92 px-3 py-1 text-xs font-medium text-slate-600 shadow-sm backdrop-blur-xs dark:border-slate-700/80 dark:bg-slate-900/92 dark:text-slate-300"
+    >
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+      <span>正在切换会话...</span>
+    </div>
+  ) : null;
+
+  if (showBlockingSessionLoader) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 text-slate-400">
         <Loader2 className="h-7 w-7 animate-spin text-indigo-500" />
@@ -949,71 +1007,138 @@ export function ChatArea({
   }
 
   if (!session) {
+    const showRecentBlock = recentSessions.length > 0 || sessionsLoading;
+    const showRecentSkeleton = sessionsLoading && recentSessions.length === 0;
     return (
-      <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 py-6 sm:py-8">
-        <div className="my-auto w-full max-w-lg space-y-5 text-center sm:space-y-6">
-          <img
-            src="/icon.svg"
-            alt="AGY"
-            className="mx-auto h-14 w-14 rounded-2xl shadow-lg shadow-indigo-500/15 ring-1 ring-slate-900/10 dark:ring-indigo-500/30"
-          />
-          <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              工作空间：{selectedWorkspaceName || '未选择'}
-            </h2>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              可直接先在下方选好模型、思考强度与执行模式，发送首条消息时才会正式创建会话（不会产生空会话）
-            </p>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {switchLoadingPill}
+        <div
+          className="flex flex-1 flex-col items-center overflow-y-auto px-4 pt-[clamp(2rem,14vh,7.5rem)] pb-8"
+          style={{ scrollbarGutter: 'stable both-edges' }}
+        >
+          <div
+            key={selectedWorkspacePath || selectedWorkspaceName || 'draft'}
+            className={`${supportsViewTransition ? '' : 'agy-stage-enter '}w-full max-w-lg text-center`}
+          >
+          {/* Fixed top-anchored welcome header: 0px vertical shift regardless of recentSessions height */}
+          <div className="space-y-5 sm:space-y-6">
+            <img
+              src="/icon.svg"
+              alt="AGY"
+              className="mx-auto h-14 w-14 rounded-2xl shadow-lg shadow-indigo-500/15 ring-1 ring-slate-900/10 dark:ring-indigo-500/30"
+            />
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                工作空间：{selectedWorkspaceName || '未选择'}
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                可直接先在下方选好模型、思考强度与执行模式，发送首条消息时才会正式创建会话（不会产生空会话）
+              </p>
+            </div>
+
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={onFocusComposer}
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98]"
+              >
+                <MessageSquarePlus className="h-4 w-4" />
+                在 {selectedWorkspaceName || '当前目录'} 开始对话
+              </button>
+            </div>
           </div>
 
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={onFocusComposer}
-              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98]"
-            >
-              <MessageSquarePlus className="h-4 w-4" />
-              在 {selectedWorkspaceName || '当前目录'} 开始对话
-            </button>
-          </div>
-
-          {recentSessions.length > 0 && (
-            <div className="space-y-2 text-left">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                最近会话
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {recentSessions.slice(0, 4).map((s) => (
-                  <a
-                    key={s.sessionId}
-                    href={`#s=${encodeURIComponent(s.sessionId)}`}
-                    onClick={(e) => {
-                      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                      e.preventDefault();
-                      onOpenSession(s.sessionId, s.cwd);
-                    }}
-                    className="block rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-900/70"
-                  >
-                    <div className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-100">
-                      {s.title}
+          <div
+            className="agy-collapse-grid text-left"
+            data-open={showRecentBlock ? 'true' : 'false'}
+            aria-hidden={!showRecentBlock}
+          >
+            <div>
+              <div className="pt-6">
+                {showRecentSkeleton ? (
+                  <div className="space-y-2" role="status" aria-label="正在加载最近会话">
+                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      最近会话
                     </div>
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
-                      <span className="min-w-0 truncate">{s.workspaceName}</span>
-                      <span className="flex shrink-0 items-center gap-1 font-mono">
-                        {s.size && (
-                          <>
-                            <span className="text-slate-400/90 dark:text-slate-500">{s.size}</span>
-                            <span className="opacity-50">·</span>
-                          </>
-                        )}
-                        <span>{formatRelativeTime(s.updatedAt)}</span>
-                      </span>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {[78, 66, 84, 70].map((w, idx) => (
+                        <div
+                          key={idx}
+                          className="flex min-h-[72px] animate-pulse flex-col justify-between rounded-xl border border-slate-200/80 bg-white/80 p-3 dark:border-slate-800/80 dark:bg-slate-900/60"
+                          style={{ animationDelay: `${idx * 70}ms` }}
+                        >
+                          <div
+                            className="h-3.5 rounded bg-slate-200/85 dark:bg-slate-800/90"
+                            style={{ width: `${w}%` }}
+                          />
+                          <div className="mt-2 flex items-center justify-between gap-2">
+                            <div className="h-2.5 w-14 rounded bg-slate-200/65 dark:bg-slate-800/70" />
+                            <div className="h-2.5 w-12 rounded bg-slate-200/55 dark:bg-slate-800/60" />
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  </a>
-                ))}
+                  </div>
+                ) : recentSessions.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      最近会话
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {recentSessions.slice(0, 4).map((s, idx) => {
+                        const isPendingCard = Boolean(pendingSessionId && pendingSessionId === s.sessionId);
+                        return (
+                          <a
+                            key={s.sessionId}
+                            ref={animateDraftRecentCards ? lockItemEnterPace : undefined}
+                            href={`#s=${encodeURIComponent(s.sessionId)}`}
+                            aria-busy={isPendingCard || undefined}
+                            style={
+                              animateDraftRecentCards
+                                ? ({ '--agy-stagger': `${idx * 30}ms` } as React.CSSProperties)
+                                : undefined
+                            }
+                            onClick={(e) => {
+                              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                              e.preventDefault();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const origin =
+                                e.clientX || e.clientY
+                                  ? { x: e.clientX, y: e.clientY }
+                                  : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                              onOpenSession(s.sessionId, s.cwd, origin);
+                            }}
+                            className={`${animateDraftRecentCards ? 'agy-item-in ' : ''}flex min-h-[72px] flex-col justify-between rounded-xl border p-3 text-left transition ${
+                              isPendingCard
+                                ? 'border-indigo-500/70 bg-indigo-500/8 ring-1 ring-indigo-500/25 dark:border-indigo-400/70 dark:bg-indigo-500/12'
+                                : 'border-slate-200 bg-white hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-900/70'
+                            }`}
+                          >
+                            <div className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+                              {s.title}
+                            </div>
+                            <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                              <span className="min-w-0 truncate">{s.workspaceName}</span>
+                              <span className="flex shrink-0 items-center gap-1 font-mono">
+                                {s.size && (
+                                  <>
+                                    <span className="text-slate-400/90 dark:text-slate-500">{s.size}</span>
+                                    <span className="opacity-50">·</span>
+                                  </>
+                                )}
+                                <span>{formatRelativeTime(s.updatedAt)}</span>
+                              </span>
+                            </div>
+                          </a>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </div>
-          )}
+          </div>
+          </div>
         </div>
       </div>
     );
@@ -1021,6 +1146,7 @@ export function ChatArea({
 
   return (
     <div className="relative flex-1 overflow-hidden">
+      {switchLoadingPill}
       <div
         ref={containerRef}
         onScroll={handleScroll}
@@ -1029,7 +1155,11 @@ export function ChatArea({
         style={{ overflowAnchor: 'none' }}
         className="agy-chat h-full overflow-y-auto px-3 py-4 sm:px-6"
       >
-        <div ref={contentRef} className="agy-chat-column mx-auto max-w-4xl space-y-5 pb-6">
+        <div
+          ref={contentRef}
+          key={supportsViewTransition ? undefined : session.sessionId}
+          className={`${supportsViewTransition ? '' : 'agy-stage-enter '}agy-chat-column mx-auto max-w-4xl space-y-5 pb-6`}
+        >
           {session.messages.length > 0 && session.hasMoreMessages && (
             <div className="flex justify-center">
               <button

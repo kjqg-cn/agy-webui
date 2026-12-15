@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { AlertCircle, CheckCircle2, Loader2, ShieldAlert, X } from 'lucide-react';
 import {
   type AppearanceConfig,
@@ -23,13 +23,17 @@ import { SessionOutlineDrawer } from './components/SessionOutlineDrawer';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
+import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
+import { isSameWorkspacePath } from './lib/sessionActivity';
 import {
   applyAppearanceToDocument,
   buildCssPreviewConfirmSaveInput,
+  cancelActiveWorkspaceTransition,
   createNextCssPreviewState,
   getSystemPrefersDark,
+  hasActiveChatOverlay,
   isSafeThemeMode,
   migrateLegacyWorkspaceAccents,
   readLocalAppearancePrefs,
@@ -37,12 +41,15 @@ import {
   resolveEffectiveAccent,
   resolveEffectiveDark,
   runWithThemeTransition,
+  runWithWorkspaceTransition,
   shouldAutoMigrateLegacyWorkspaceAccents,
+  THEME_ACCENTS,
   writeLocalAppearancePrefs,
   type AppearanceSaveInput,
   type LocalAppearancePrefs,
   type PendingCssPreviewState,
   type WorkspaceAccentTarget,
+  type WorkspaceTransitionDirection,
 } from './lib/theme';
 
 function isElementClippedOutsideView(el: HTMLElement): boolean {
@@ -263,7 +270,59 @@ export default function App() {
   }, []);
   const [localAppearance, setLocalAppearance] = useState<LocalAppearancePrefs>(readLocalAppearancePrefs);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
+  const [wsCurtainFx, setWsCurtainFx] = useState<{
+    id: number;
+    color: string;
+    durationMs: number;
+    vtCaptured: boolean;
+  } | null>(null);
+  const [wsRippleFx, setWsRippleFx] = useState<{
+    id: number;
+    x: number;
+    y: number;
+    diameter: number;
+    color: string;
+    durationMs: number;
+    vtCaptured: boolean;
+  } | null>(null);
+  const [draftEnteredViaVt, setDraftEnteredViaVt] = useState(false);
+  const wsFxSeqRef = useRef(0);
+  const wsFxTimerRef = useRef<number | null>(null);
   const dark = resolveEffectiveDark(localAppearance.colorMode, systemPrefersDark);
+
+  useEffect(() => {
+    return () => {
+      if (wsFxTimerRef.current !== null) {
+        window.clearTimeout(wsFxTimerRef.current);
+      }
+      cancelActiveWorkspaceTransition();
+    };
+  }, []);
+
+  // Dismiss any active top-layer chat View Transition snapshot synchronously before a mobile sidebar
+  // or modal/drawer paints, and hold an overlay lock so delayed session loads commit directly without
+  // painting chat snapshots / wave overlays over the visible dialog or drawer.
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const hasBlockingOverlayOpen =
+    (sidebarOpen && isMobileViewport) ||
+    (outlineDrawerOpen && Boolean(ui.activeSession) && isMobileViewport) ||
+    appearanceModalOpen ||
+    Boolean(ui.infoModalTab) ||
+    snippetsModalOpen ||
+    Boolean(filePreviewReq) ||
+    Boolean(previewImage) ||
+    gitDrawerOpen;
+  useChatOverlayGuard(hasBlockingOverlayOpen);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -752,6 +811,240 @@ export default function App() {
     [activeRecentUserPrompts, activeSessionMessages, activeHasNewerMessages]
   );
 
+  const selectUiWorkspace = ui.selectWorkspace;
+  const openUiSession = ui.openSession;
+  const startDraftUiSession = ui.startDraftSession;
+  const activeSessionCwd = ui.activeSession?.cwd || '';
+  const wsTransitionCtxRef = useRef({
+    selectedWorkspace: ui.selectedWorkspace,
+    authenticated: ui.authenticated,
+    workspaces,
+    sessions: ui.sessions,
+    activeAppearanceConfig,
+    sidebarOpen,
+    localAppearance,
+    dark,
+    safeThemeMode,
+    pendingCssPreview,
+  });
+  useEffect(() => {
+    wsTransitionCtxRef.current = {
+      selectedWorkspace: ui.selectedWorkspace,
+      authenticated: ui.authenticated,
+      workspaces,
+      sessions: ui.sessions,
+      activeAppearanceConfig,
+      sidebarOpen,
+      localAppearance,
+      dark,
+      safeThemeMode,
+      pendingCssPreview,
+    };
+  }, [
+    ui.selectedWorkspace,
+    ui.authenticated,
+    workspaces,
+    ui.sessions,
+    activeAppearanceConfig,
+    sidebarOpen,
+    localAppearance,
+    dark,
+    safeThemeMode,
+    pendingCssPreview,
+  ]);
+
+  const runWorkspaceVisualTransition = React.useCallback(
+    (
+      nextPath: string,
+      commitState: () => boolean | void,
+      options?: { origin?: { x: number; y: number }; direction?: WorkspaceTransitionDirection }
+    ) => {
+      const origin = options?.origin;
+      const ctx = wsTransitionCtxRef.current;
+      const prevIdx = ctx.workspaces.findIndex(
+        (w) =>
+          isSameWorkspacePath(w.path, ctx.selectedWorkspace) ||
+          isSameWorkspacePath(w.normalizedPath, ctx.selectedWorkspace)
+      );
+      const nextIdx = ctx.workspaces.findIndex(
+        (w) => isSameWorkspacePath(w.path, nextPath) || isSameWorkspacePath(w.normalizedPath, nextPath)
+      );
+      const direction: WorkspaceTransitionDirection =
+        options?.direction ?? (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx ? 'backward' : 'forward');
+      const nextWsInfo = nextIdx >= 0 ? ctx.workspaces[nextIdx] : null;
+      const nextWsName = nextWsInfo?.name || nextPath;
+      const nextTarget: WorkspaceAccentTarget = nextWsInfo
+        ? { id: nextWsInfo.id, name: nextWsInfo.name, path: nextWsInfo.path }
+        : { name: nextPath, path: nextPath };
+      const nextAccent = resolveEffectiveAccent(ctx.activeAppearanceConfig, nextTarget, ctx.workspaces);
+      const nextAccentMeta = THEME_ACCENTS.find((a) => a.id === nextAccent) ?? THEME_ACCENTS[0];
+      const style = ctx.localAppearance.workspaceTransitionStyle;
+      const durationMs = ctx.localAppearance.workspaceTransitionDurationMs;
+      const isMobileOverlayOpen =
+        ctx.sidebarOpen && typeof window !== 'undefined' && window.innerWidth < 1024;
+      const overlayBlocking = isMobileOverlayOpen || hasActiveChatOverlay();
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+      const vtEnabled = style !== 'none' && !overlayBlocking;
+      const willUseVt =
+        vtEnabled &&
+        !prefersReduced &&
+        typeof document !== 'undefined' &&
+        typeof (document as Document & { startViewTransition?: unknown }).startViewTransition === 'function';
+
+      let activeFxId: number | null = null;
+      const clearOverlayFx = () => {
+        if (activeFxId === null) return;
+        const targetId = activeFxId;
+        activeFxId = null;
+        if (wsFxTimerRef.current !== null) {
+          window.clearTimeout(wsFxTimerRef.current);
+          wsFxTimerRef.current = null;
+        }
+        setWsCurtainFx((curr) => (curr?.id === targetId ? null : curr));
+        setWsRippleFx((curr) => (curr?.id === targetId ? null : curr));
+      };
+      const stageOverlayFx = () => {
+        const liveMobileOverlayOpen =
+          wsTransitionCtxRef.current.sidebarOpen &&
+          typeof window !== 'undefined' &&
+          window.innerWidth < 1024;
+        if (
+          prefersReduced ||
+          style === 'none' ||
+          overlayBlocking ||
+          liveMobileOverlayOpen ||
+          hasActiveChatOverlay()
+        ) {
+          return;
+        }
+        if (wsFxTimerRef.current !== null) {
+          window.clearTimeout(wsFxTimerRef.current);
+          wsFxTimerRef.current = null;
+        }
+        const fxId = ++wsFxSeqRef.current;
+        activeFxId = fxId;
+        if (style === 'curtain') {
+          setWsRippleFx(null);
+          setWsCurtainFx({ id: fxId, color: nextAccentMeta.swatch, durationMs, vtCaptured: willUseVt });
+          wsFxTimerRef.current = window.setTimeout(clearOverlayFx, durationMs + 110);
+        } else if (style === 'ripple' && typeof window !== 'undefined') {
+          const rx = origin?.x ?? window.innerWidth / 2;
+          const ry = origin?.y ?? window.innerHeight / 2;
+          const radius = Math.hypot(
+            Math.max(rx, window.innerWidth - rx),
+            Math.max(ry, window.innerHeight - ry)
+          );
+          setWsCurtainFx(null);
+          setWsRippleFx({
+            id: fxId,
+            x: rx,
+            y: ry,
+            diameter: Math.ceil(radius * 2),
+            color: nextAccentMeta.swatch,
+            durationMs,
+            vtCaptured: willUseVt,
+          });
+          wsFxTimerRef.current = window.setTimeout(clearOverlayFx, durationMs + 110);
+        } else {
+          activeFxId = null;
+          setWsCurtainFx(null);
+          setWsRippleFx(null);
+        }
+      };
+
+      runWithWorkspaceTransition(
+        () => {
+          let committed = true;
+          flushSync(() => {
+            if (commitState() === false) {
+              committed = false;
+              return;
+            }
+            setDraftEnteredViaVt(willUseVt);
+            stageOverlayFx();
+          });
+          if (!committed) return false;
+          applyAppearanceToDocument({
+            config: ctx.activeAppearanceConfig,
+            local: ctx.localAppearance,
+            isDark: ctx.dark,
+            activeWorkspaceName: ctx.authenticated ? nextWsName : '',
+            activeWorkspace: ctx.authenticated ? nextTarget : null,
+            workspaces: ctx.authenticated ? ctx.workspaces : null,
+            safeMode: ctx.safeThemeMode,
+            previewCustomCss:
+              ctx.pendingCssPreview && ctx.pendingCssPreview.config.customCssEnabled
+                ? ctx.pendingCssPreview.config.customCss
+                : undefined,
+          });
+          return true;
+        },
+        {
+          style,
+          durationMs,
+          direction,
+          origin,
+          enabled: vtEnabled,
+          onFinished: clearOverlayFx,
+        }
+      );
+    },
+    []
+  );
+
+  const handleSelectWorkspace = React.useCallback(
+    (nextPath: string, origin?: { x: number; y: number }) => {
+      if (!nextPath) return;
+      const wsChanged = !ui.selectedWorkspace || !isSameWorkspacePath(nextPath, ui.selectedWorkspace);
+      const activeDiffers = Boolean(activeSessionCwd && !isSameWorkspacePath(activeSessionCwd, nextPath));
+      if (!wsChanged && !activeDiffers) {
+        selectUiWorkspace(nextPath);
+        return;
+      }
+      runWorkspaceVisualTransition(nextPath, () => selectUiWorkspace(nextPath), { origin });
+    },
+    [ui.selectedWorkspace, activeSessionCwd, selectUiWorkspace, runWorkspaceVisualTransition]
+  );
+
+  const handleOpenSession = React.useCallback(
+    (sessionId: string, cwd?: string, origin?: { x: number; y: number }) => {
+      void openUiSession(sessionId, cwd, false, {
+        wrapWorkspaceCommit: (targetCwd, commit) => {
+          runWorkspaceVisualTransition(targetCwd, commit, { origin });
+        },
+        wrapSessionCommit: (commit) => {
+          const ctx = wsTransitionCtxRef.current;
+          const prevSid = activeSessionIdRef.current;
+          const prevIdx = prevSid ? ctx.sessions.findIndex((s) => s.sessionId === prevSid) : -1;
+          const nextIdx = ctx.sessions.findIndex((s) => s.sessionId === sessionId);
+          const direction: WorkspaceTransitionDirection =
+            prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx ? 'backward' : 'forward';
+          runWorkspaceVisualTransition(cwd || ctx.selectedWorkspace, commit, { origin, direction });
+        },
+      });
+    },
+    [openUiSession, runWorkspaceVisualTransition]
+  );
+
+  const handleCreateSession = React.useCallback(
+    (origin?: { x: number; y: number }) => {
+      if (activeSessionIdRef.current) {
+        runWorkspaceVisualTransition(
+          wsTransitionCtxRef.current.selectedWorkspace,
+          () => startDraftUiSession(),
+          { origin, direction: 'backward' }
+        );
+      } else {
+        startDraftUiSession();
+      }
+      window.setTimeout(() => composerInputRef.current?.focus(), 180);
+    },
+    [runWorkspaceVisualTransition, startDraftUiSession]
+  );
+
   if (!ui.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
@@ -803,7 +1096,7 @@ export default function App() {
         workspaces={workspaces}
         selectedWorkspace={ui.selectedWorkspace}
         workspaceAccents={activeAppearanceConfig.workspaceAccents}
-        onSelectWorkspace={ui.selectWorkspace}
+        onSelectWorkspace={handleSelectWorkspace}
         showAllWorkspacesSessions={ui.showAllWorkspacesSessions}
         onToggleShowAll={ui.setShowAllWorkspacesSessions}
         sessions={ui.sessions}
@@ -811,12 +1104,10 @@ export default function App() {
         runningSessionIds={ui.runningSessionIds}
         unreadBySession={ui.unreadBySession}
         activeSessionId={activeSessionId}
+        pendingSessionId={ui.pendingSessionId}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
-        onCreateSession={() => {
-          ui.startDraftSession();
-          window.setTimeout(() => composerInputRef.current?.focus(), 180);
-        }}
-        onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
+        onCreateSession={handleCreateSession}
+        onOpenSession={handleOpenSession}
         usage={displayUsageState.usage}
         usageLoading={ui.usageLoading}
         onRefreshUsage={() => void ui.refreshUsage(true)}
@@ -933,10 +1224,15 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
                 const target = ui.backgroundNotice;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const origin =
+                  e.clientX || e.clientY
+                    ? { x: e.clientX, y: e.clientY }
+                    : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
                 ui.dismissBackgroundNotice();
-                if (target) void ui.openSession(target.sessionId, target.cwd);
+                if (target) handleOpenSession(target.sessionId, target.cwd, origin);
               }}
               className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white transition active:scale-95 ${
                 ui.backgroundNotice.status === 'failed'
@@ -959,19 +1255,38 @@ export default function App() {
 
         <div className="flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="agy-chat-stage relative flex min-h-0 flex-1 flex-col overflow-hidden">
+              {wsCurtainFx && (
+                <div
+                  key={wsCurtainFx.id}
+                  aria-hidden="true"
+                  data-vt-captured={wsCurtainFx.vtCaptured ? 'true' : 'false'}
+                  className="agy-ws-curtain-sweep"
+                  style={
+                    {
+                      '--agy-ws-sweep-color': wsCurtainFx.color,
+                      '--agy-ws-duration': `${wsCurtainFx.durationMs}ms`,
+                    } as React.CSSProperties
+                  }
+                />
+              )}
               <ChatArea
                 session={ui.activeSession}
                 sessionLoading={ui.sessionLoading}
+                sessionBlockingLoad={ui.sessionBlockingLoad}
+                pendingSessionId={ui.pendingSessionId}
+                sessionsLoading={ui.sessionsLoading}
                 loadingOlderMessages={ui.loadingOlderMessages}
                 loadingNewerMessages={ui.loadingNewerMessages}
                 clockOffsetMs={ui.clockOffsetMs}
                 selectedWorkspaceName={selectedWorkspaceName}
+                selectedWorkspacePath={activeCwd}
                 recentSessions={ui.sessions}
+                draftEnteredViaVt={draftEnteredViaVt}
                 jumpTarget={chatJumpTarget}
                 pinBottomSeq={ui.pinBottomSeq}
                 onFocusComposer={handleFocusComposer}
-                onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
+                onOpenSession={handleOpenSession}
                 onLoadOlderMessages={ui.loadOlderMessages}
                 onLoadNewerMessages={ui.loadNewerMessages}
                 onReturnToLatest={handleReturnToLatest}
@@ -980,21 +1295,21 @@ export default function App() {
                 isGitRepo={Boolean(ui.gitStatus?.isRepo)}
                 onOpenGitDiff={openGitDrawer}
               />
-
-              <PermissionBar
-                currentSessionId={ui.activeSession?.sessionId || null}
-                allPermissions={ui.globalPermissions}
-                onRespond={ui.respondPermission}
-                onJumpToSession={(sid) => void ui.openSession(sid)}
-              />
-
-              <ElicitationBar
-                currentSessionId={ui.activeSession?.sessionId || null}
-                allElicitations={ui.globalElicitations}
-                onRespond={ui.respondElicitation}
-                onJumpToSession={(sid) => void ui.openSession(sid)}
-              />
             </div>
+
+            <PermissionBar
+              currentSessionId={ui.activeSession?.sessionId || null}
+              allPermissions={ui.globalPermissions}
+              onRespond={ui.respondPermission}
+              onJumpToSession={(sid) => handleOpenSession(sid)}
+            />
+
+            <ElicitationBar
+              currentSessionId={ui.activeSession?.sessionId || null}
+              allElicitations={ui.globalElicitations}
+              onRespond={ui.respondElicitation}
+              onJumpToSession={(sid) => handleOpenSession(sid)}
+            />
 
             <Composer
               sessionId={ui.activeSession?.sessionId || null}
@@ -1164,6 +1479,26 @@ export default function App() {
               </button>
             </div>
           </div>,
+          document.body
+        )}
+      {wsRippleFx &&
+        createPortal(
+          <div
+            key={wsRippleFx.id}
+            aria-hidden="true"
+            data-vt-captured={wsRippleFx.vtCaptured ? 'true' : 'false'}
+            className="agy-ws-ripple-ring"
+            style={
+              {
+                left: `${wsRippleFx.x}px`,
+                top: `${wsRippleFx.y}px`,
+                width: `${wsRippleFx.diameter}px`,
+                height: `${wsRippleFx.diameter}px`,
+                '--agy-ws-sweep-color': wsRippleFx.color,
+                '--agy-ws-duration': `${wsRippleFx.durationMs}ms`,
+              } as React.CSSProperties
+            }
+          />,
           document.body
         )}
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />

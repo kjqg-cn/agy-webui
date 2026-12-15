@@ -30,6 +30,7 @@ import type {
   ThemePresetId,
   UsageSummary,
 } from '@shared/protocol';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import { copyText } from '../lib/clipboard';
 import {
   contextBarClass,
@@ -39,7 +40,7 @@ import {
   quotaColorClass,
   type NotificationVolume,
 } from '../lib/format';
-import { THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
+import { lockChromeEnterPace, THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
 const VOLUME_OPTIONS: ReadonlyArray<{ value: NotificationVolume; label: string }> = [
@@ -148,6 +149,11 @@ export function TopBar({
     readNotificationPermission()
   );
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
+  const hasContextUsage = Boolean(contextUsage && contextUsage.size > 0);
+  const ctxPopoverVisible = ctxPopoverOpen && hasContextUsage;
+  useChatOverlayGuard(
+    infoPopoverOpen || soundPopoverOpen || ctxPopoverVisible || themePopoverOpen || logoutModalOpen
+  );
   const [logoutSubmittingScope, setLogoutSubmittingScope] = useState<'current' | 'all' | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const logoutAbortRef = useRef<AbortController | null>(null);
@@ -158,6 +164,10 @@ export function TopBar({
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const soundButtonRef = useRef<HTMLButtonElement | null>(null);
   const ctxButtonRef = useRef<HTMLButtonElement | null>(null);
+  const setCtxButtonRef = useCallback((el: HTMLButtonElement | null) => {
+    ctxButtonRef.current = el;
+    lockChromeEnterPace(el);
+  }, []);
   const themeButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
@@ -310,7 +320,19 @@ export function TopBar({
   }, [soundPopoverOpen, computeSoundPopoverPos, closeSoundPopover]);
 
   useEffect(() => {
-    if (!ctxPopoverOpen) return;
+    setCtxPopoverOpen(false);
+    setCtxPopoverPos(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!hasContextUsage && ctxPopoverOpen) {
+      setCtxPopoverOpen(false);
+      setCtxPopoverPos(null);
+    }
+  }, [hasContextUsage, ctxPopoverOpen]);
+
+  useEffect(() => {
+    if (!ctxPopoverVisible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeCtxPopover();
     };
@@ -323,7 +345,7 @@ export function TopBar({
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', onResize);
     };
-  }, [ctxPopoverOpen, computeCtxPopoverPos, closeCtxPopover]);
+  }, [ctxPopoverVisible, computeCtxPopoverPos, closeCtxPopover]);
 
   useEffect(() => {
     if (!themePopoverOpen) return;
@@ -487,7 +509,13 @@ export function TopBar({
               }`}
               title="点击查看完整会话名称、ID 与工作空间路径"
             >
-              {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+              <span
+                key={sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+                ref={lockChromeEnterPace}
+                className="agy-chrome-in block truncate"
+              >
+                {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+              </span>
             </button>
           </div>
         </div>
@@ -497,16 +525,17 @@ export function TopBar({
           {/* Context Window Indicator */}
           {contextUsage && contextUsage.size > 0 && (
             <button
-              ref={ctxButtonRef}
+              key={sessionId || 'ctx'}
+              ref={setCtxButtonRef}
               type="button"
               onClick={toggleCtxPopover}
-              className={`hidden items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition md:flex ${
-                ctxPopoverOpen
+              className={`agy-chrome-in hidden items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition md:flex ${
+                ctxPopoverVisible
                   ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/15 dark:text-sky-200'
                   : 'border-slate-200 bg-slate-50 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
               }`}
               title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`}
-              aria-expanded={ctxPopoverOpen}
+              aria-expanded={ctxPopoverVisible}
             >
               <span className="text-slate-500 dark:text-slate-400">CTX</span>
               <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -559,9 +588,11 @@ export function TopBar({
           {/* Git Status / Diff Drawer Button */}
           {gitStatus?.isRepo && (
             <button
+              key={selectedWorkspacePath || gitStatus.branch || 'git'}
+              ref={lockChromeEnterPace}
               type="button"
               onClick={onOpenGitDrawer}
-              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+              className="agy-chrome-in flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
               title="查看 Git 状态与代码 Diff"
             >
               <GitBranch className="h-3.5 w-3.5 text-sky-500" />
@@ -577,6 +608,7 @@ export function TopBar({
           {/* Session Turn Outline & Cross-page Search Drawer Button */}
           {sessionId && onToggleOutlineDrawer && (
             <button
+              ref={lockChromeEnterPace}
               type="button"
               onClick={() => {
                 closeInfoPopover();
@@ -585,7 +617,7 @@ export function TopBar({
                 closeThemePopover();
                 onToggleOutlineDrawer();
               }}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+              className={`agy-chrome-in flex h-8 w-8 items-center justify-center rounded-lg transition ${
                 outlineDrawerOpen
                   ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
                   : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
@@ -676,7 +708,9 @@ export function TopBar({
         >
           <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-400" />
           <span
-            className={`truncate font-medium ${
+            key={selectedWorkspaceName || 'ws'}
+            ref={lockChromeEnterPace}
+            className={`agy-chrome-in truncate font-medium ${
               infoPopoverOpen
                 ? 'text-indigo-700 dark:text-sky-200'
                 : 'text-slate-700 dark:text-slate-300'
@@ -688,15 +722,17 @@ export function TopBar({
         <div className="flex shrink-0 items-center gap-2">
           {contextUsage && contextUsage.size > 0 && (
             <button
+              key={sessionId || 'm-ctx'}
+              ref={lockChromeEnterPace}
               type="button"
               onClick={toggleCtxPopover}
-              className={`rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
-                ctxPopoverOpen
+              className={`agy-chrome-in rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
+                ctxPopoverVisible
                   ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
                   : 'text-sky-500 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800'
               }`}
               aria-label="查看上下文精确用量"
-              aria-expanded={ctxPopoverOpen}
+              aria-expanded={ctxPopoverVisible}
             >
               CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
             </button>
@@ -825,9 +861,8 @@ export function TopBar({
         )}
 
       {/* Portal-rendered Context Window Detail Popover (mobile tap + desktop click) */}
-      {ctxPopoverOpen &&
+      {ctxPopoverVisible &&
         contextUsage &&
-        contextUsage.size > 0 &&
         createPortal(
           <div className="agy-fade-in fixed inset-0 z-50" onClick={closeCtxPopover}>
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />

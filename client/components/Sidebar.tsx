@@ -24,7 +24,13 @@ import {
   quotaBarClass,
   quotaColorClass,
 } from '../lib/format';
-import { resolveWorkspaceAccentBindingKey, THEME_ACCENTS } from '../lib/theme';
+import {
+  lockChromeEnterPace,
+  lockIconPopPace,
+  lockItemEnterPace,
+  resolveWorkspaceAccentBindingKey,
+  THEME_ACCENTS,
+} from '../lib/theme';
 import type { UnreadFinishStatus } from '../lib/sessionActivity';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
@@ -50,7 +56,7 @@ interface SidebarProps {
   workspaces: WorkspaceInfo[];
   selectedWorkspace: string;
   workspaceAccents?: Record<string, ThemeAccentId>;
-  onSelectWorkspace: (path: string) => void;
+  onSelectWorkspace: (path: string, origin?: { x: number; y: number }) => void;
   showAllWorkspacesSessions: boolean;
   onToggleShowAll: (all: boolean) => void;
   sessions: SessionSummary[];
@@ -58,9 +64,10 @@ interface SidebarProps {
   runningSessionIds: Record<string, true>;
   unreadBySession: Record<string, UnreadFinishStatus>;
   activeSessionId: string | null;
+  pendingSessionId?: string | null;
   onRefreshSessions: () => void;
-  onCreateSession: () => void;
-  onOpenSession: (sessionId: string, cwd: string) => void;
+  onCreateSession: (origin?: { x: number; y: number }) => void;
+  onOpenSession: (sessionId: string, cwd: string, origin?: { x: number; y: number }) => void;
   usage: UsageSummary | null;
   usageLoading: boolean;
   onRefreshUsage: () => void;
@@ -101,6 +108,7 @@ export function Sidebar({
   runningSessionIds,
   unreadBySession,
   activeSessionId,
+  pendingSessionId = null,
   onRefreshSessions,
   onCreateSession,
   onOpenSession,
@@ -282,13 +290,21 @@ export function Sidebar({
             }`}
           >
             <div
-              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${activeWsIconProps.className}`}
+              className={`agy-ws-accent-swatch flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors duration-300 ${activeWsIconProps.className}`}
               style={activeWsIconProps.style}
               title={activeWsAccentMeta ? `专属色标：${activeWsAccentMeta.label}` : undefined}
             >
-              <FolderGit2 className="h-4 w-4" />
+              <FolderGit2
+                key={activeWs?.id || selectedWorkspace || 'none'}
+                ref={lockIconPopPace}
+                className="agy-icon-pop h-4 w-4"
+              />
             </div>
-            <div className="min-w-0 flex-1">
+            <div
+              key={`ws-meta-${activeWs?.id || selectedWorkspace || 'none'}`}
+              ref={lockChromeEnterPace}
+              className="agy-chrome-in min-w-0 flex-1"
+            >
               <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
                 {activeWs?.name || '选择工作空间'}
               </div>
@@ -321,9 +337,14 @@ export function Sidebar({
                     role="option"
                     aria-selected={isSelected}
                     disabled={!ws.exists}
-                    onClick={() => {
-                      onSelectWorkspace(ws.path);
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const origin =
+                        e.clientX || e.clientY
+                          ? { x: e.clientX, y: e.clientY }
+                          : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
                       setWsDropdownOpen(false);
+                      onSelectWorkspace(ws.path, origin);
                     }}
                     className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition ${
                       !ws.exists
@@ -362,8 +383,13 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={() => {
-            onCreateSession();
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const origin =
+              e.clientX || e.clientY
+                ? { x: e.clientX, y: e.clientY }
+                : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            onCreateSession(origin);
             onClose();
           }}
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.99]"
@@ -444,33 +470,67 @@ export function Sidebar({
       {/* Session List */}
       <div className="flex-1 overflow-y-auto p-2">
         {sessionsLoading && sessions.length === 0 ? (
-          <div className="flex items-center justify-center py-8 text-xs text-slate-400">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            加载历史会话...
+          <div className="agy-fade-in space-y-1.5 px-1 py-1" role="status" aria-label="正在加载历史会话">
+            {[78, 62, 86, 68, 56].map((titleWidth, idx) => (
+              <div
+                key={idx}
+                className="animate-pulse rounded-xl px-2.5 py-2"
+                style={{ animationDelay: `${idx * 65}ms` }}
+              >
+                <div
+                  className="h-3 rounded-md bg-slate-200/85 dark:bg-slate-800/90"
+                  style={{ width: `${titleWidth}%` }}
+                />
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <div className="h-2.5 w-16 rounded bg-slate-200/65 dark:bg-slate-800/70" />
+                  <div className="h-2.5 w-10 rounded bg-slate-200/55 dark:bg-slate-800/60" />
+                </div>
+              </div>
+            ))}
           </div>
         ) : filteredSessions.length === 0 ? (
-          <div className="py-8 text-center text-xs text-slate-400">
+          <div className="agy-fade-in py-8 text-center text-xs text-slate-400">
             暂无匹配的历史会话
           </div>
         ) : (
-          <div className="space-y-1">
-            {filteredSessions.map((s) => {
-              const isActive = s.sessionId === activeSessionId;
+          <div
+            key={showAllWorkspacesSessions ? 'all-workspaces' : selectedWorkspace || 'none'}
+            className="space-y-1"
+          >
+            {filteredSessions.map((s, idx) => {
+              const effectiveActiveId = pendingSessionId ?? activeSessionId;
+              const isActive = s.sessionId === effectiveActiveId;
+              const isCommittedActive = s.sessionId === activeSessionId;
+              const isSwitchingTo = Boolean(pendingSessionId && s.sessionId === pendingSessionId);
               const isRunning = Boolean(runningSessionIds[s.sessionId] ?? s.isRunning);
               const pendingCount = (s.pendingPermissionCount || 0) + (s.pendingElicitationCount || 0);
               const unreadStatus = !isActive && !isRunning ? unreadBySession[s.sessionId] : undefined;
+              const staggerStyle =
+                idx < 8
+                  ? ({ '--agy-stagger': `${idx * 26}ms` } as React.CSSProperties)
+                  : undefined;
               return (
                 <a
                   key={s.sessionId}
+                  ref={idx < 8 ? lockItemEnterPace : undefined}
                   href={`#s=${encodeURIComponent(s.sessionId)}`}
-                  aria-current={isActive ? 'page' : undefined}
+                  aria-current={isCommittedActive ? 'page' : undefined}
+                  aria-busy={isSwitchingTo || undefined}
+                  style={staggerStyle}
                   onClick={(e) => {
                     if (!isPlainLeftClick(e)) return;
                     e.preventDefault();
-                    onOpenSession(s.sessionId, s.cwd);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const origin =
+                      e.clientX || e.clientY
+                        ? { x: e.clientX, y: e.clientY }
+                        : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                    onOpenSession(s.sessionId, s.cwd, origin);
                     onClose();
                   }}
-                  className={`group block w-full rounded-xl px-2.5 py-2 text-left transition ${
+                  className={`agy-sidebar-session group block w-full rounded-xl px-2.5 py-2 text-left transition ${
+                    idx < 8 ? 'agy-item-in' : ''
+                  } ${
                     isActive
                       ? 'bg-indigo-600/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-200'
                       : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/80'

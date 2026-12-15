@@ -22,6 +22,17 @@
   }
 }
 
+@property --agy-ripple-r {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes agy-ripple-reveal-r {
+  from { --agy-ripple-r: 0px; }
+  to { --agy-ripple-r: var(--agy-ripple-end, 1600px); }
+}
+
 /* Smooth GPU micro-animations */
 @keyframes agy-fade-in {
   from { opacity: 0; }
@@ -46,6 +57,96 @@
 @keyframes agy-slide-up {
   from { opacity: 0; transform: translateY(12px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes agy-stage-out {
+  from { opacity: 1; transform: translateY(0) scale(1); filter: blur(0px); }
+  to { opacity: 0; transform: translateY(-14px) scale(0.935); filter: blur(3px); }
+}
+
+@keyframes agy-stage-in {
+  from { opacity: 0; transform: translateY(18px) scale(1.035); filter: blur(2.5px); }
+  to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0px); }
+}
+
+@keyframes agy-slide-out-left {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(-36px); }
+}
+
+@keyframes agy-slide-in-right {
+  from { opacity: 0; transform: translateX(36px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes agy-slide-out-right {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(36px); }
+}
+
+@keyframes agy-slide-in-left {
+  from { opacity: 0; transform: translateX(-36px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes agy-curtain-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.975); }
+}
+
+@keyframes agy-curtain-in {
+  from { opacity: 0.35; clip-path: inset(0 100% 0 0); }
+  to { opacity: 1; clip-path: inset(0 0% 0 0); }
+}
+
+@keyframes agy-curtain-sweep {
+  0% { opacity: 0; transform: translateX(-100%); }
+  20% { opacity: 1; }
+  80% { opacity: 0.9; }
+  100% { opacity: 0; transform: translateX(100%); }
+}
+
+@keyframes agy-ripple-ring {
+  0% { opacity: 0.85; transform: translate(-50%, -50%) scale(0.02); }
+  65% { opacity: 0.4; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1); }
+}
+
+@keyframes agy-vt-ripple-ring {
+  0% { opacity: 0.85; transform: scale(0.02); }
+  65% { opacity: 0.4; }
+  100% { opacity: 0; transform: scale(1); }
+}
+
+@keyframes agy-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes agy-icon-pop {
+  0% { transform: scale(0.84); }
+  65% { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+
+@keyframes agy-item-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes agy-chrome-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes agy-control-in {
+  from { opacity: 0.45; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes agy-control-fade-in {
+  from { opacity: 0.45; }
+  to { opacity: 1; }
 }
 
 @keyframes agy-return-flash {
@@ -88,6 +189,173 @@
   animation: agy-slide-up 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+.agy-stage-enter {
+  animation: agy-stage-in var(--agy-ws-duration, 650ms) cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+html[data-ws-transition="fade"] .agy-stage-enter {
+  animation: agy-fade-in var(--agy-ws-duration, 650ms) ease-out both;
+}
+
+html[data-ws-transition="none"] .agy-stage-enter,
+html[data-ws-transition="none"] .agy-chrome-in,
+html[data-ws-transition="none"] .agy-control-in,
+html[data-ws-transition="none"] .agy-icon-pop,
+html[data-ws-transition="none"] .agy-item-in,
+[data-motion-anim="none"],
+[data-motion-done="1"] {
+  animation: none !important;
+}
+
+html[data-ws-transition="none"] .agy-collapse-grid,
+html[data-ws-transition="none"] .agy-ws-accent-swatch,
+html[data-ws-transition="none"] .agy-sidebar-session {
+  transition: none !important;
+}
+
+.agy-ws-curtain-sweep {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  background: linear-gradient(
+    108deg,
+    transparent 0%,
+    color-mix(in srgb, var(--agy-ws-sweep-color, var(--agy-accent, #4f46e5)) 14%, transparent) 34%,
+    color-mix(in srgb, var(--agy-ws-sweep-color, var(--agy-accent, #4f46e5)) 32%, transparent) 50%,
+    color-mix(in srgb, var(--agy-ws-sweep-color, var(--agy-accent, #4f46e5)) 12%, transparent) 66%,
+    transparent 100%
+  );
+}
+
+.agy-ws-curtain-sweep[data-vt-captured="false"] {
+  animation: agy-curtain-sweep var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.agy-ws-curtain-sweep[data-vt-captured="true"] {
+  opacity: 0;
+}
+
+html[data-vt-style="curtain"] .agy-ws-curtain-sweep[data-vt-captured="true"] {
+  opacity: 1;
+  view-transition-name: agy-ws-curtain;
+}
+
+.agy-ws-ripple-ring {
+  pointer-events: none;
+  position: fixed;
+  z-index: 9998;
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle,
+    transparent 56%,
+    color-mix(in srgb, var(--agy-ws-sweep-color, var(--agy-accent, #4f46e5)) 26%, transparent) 84%,
+    color-mix(in srgb, var(--agy-ws-sweep-color, var(--agy-accent, #4f46e5)) 52%, transparent) 96%,
+    transparent 100%
+  );
+}
+
+.agy-ws-ripple-ring[data-vt-captured="false"] {
+  animation: agy-ripple-ring var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.agy-ws-ripple-ring[data-vt-captured="true"] {
+  opacity: 0;
+  transform: translate(-50%, -50%);
+}
+
+html[data-vt-kind="ripple"] .agy-ws-ripple-ring[data-vt-captured="true"],
+html[data-vt-kind="workspace-ripple"] .agy-ws-ripple-ring[data-vt-captured="true"] {
+  opacity: 1;
+  view-transition-name: agy-ws-ripple;
+}
+
+.agy-chrome-in {
+  animation: agy-chrome-in var(--agy-chrome-dur, 180ms) ease-out both;
+}
+
+.agy-chrome-in[data-motion-anim="fade"] {
+  animation-name: agy-fade-in;
+}
+
+.agy-control-in {
+  animation: agy-control-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.agy-control-in[data-motion-anim="fade"] {
+  animation-name: agy-control-fade-in;
+  animation-timing-function: ease-out;
+}
+
+.agy-icon-pop {
+  animation: agy-icon-pop var(--agy-icon-dur, 420ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.agy-item-in {
+  animation: agy-item-in var(--agy-item-dur, 550ms) cubic-bezier(0.25, 0.8, 0.25, 1) both;
+  animation-delay: var(--agy-stagger, 0ms);
+}
+
+.agy-item-in[data-motion-anim="fade"] {
+  animation-name: agy-fade-in;
+  animation-timing-function: ease-out;
+}
+
+.agy-sidebar-session {
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Smooth accent morph across Sidebar/TopBar/Composer (including quota icon, control pills & workspace swatch) while root stays live and clickable */
+html[data-ws-morph="1"] .agy-sidebar button,
+html[data-ws-morph="1"] .agy-sidebar a,
+html[data-ws-morph="1"] .agy-sidebar span,
+html[data-ws-morph="1"] .agy-sidebar svg,
+html[data-ws-morph="1"] .agy-sidebar input,
+html[data-ws-morph="1"] .agy-sidebar .agy-ws-accent-swatch,
+html[data-ws-morph="1"] .agy-topbar button,
+html[data-ws-morph="1"] .agy-topbar span,
+html[data-ws-morph="1"] .agy-topbar svg,
+html[data-ws-morph="1"] .agy-composer button,
+html[data-ws-morph="1"] .agy-composer span,
+html[data-ws-morph="1"] .agy-composer svg,
+html[data-ws-morph="1"] .agy-composer-box {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform, border-radius !important;
+  transition-duration:
+    calc(var(--agy-ws-duration, 650ms) * 0.96),
+    calc(var(--agy-ws-duration, 650ms) * 0.96),
+    calc(var(--agy-ws-duration, 650ms) * 0.96),
+    calc(var(--agy-ws-duration, 650ms) * 0.96),
+    150ms,
+    160ms,
+    160ms !important;
+  transition-timing-function:
+    ease-in-out,
+    ease-in-out,
+    ease-in-out,
+    ease-in-out,
+    cubic-bezier(0.22, 1, 0.36, 1),
+    cubic-bezier(0.22, 1, 0.36, 1),
+    cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.agy-collapse-grid {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 220ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease;
+}
+
+.agy-collapse-grid[data-open="false"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.agy-collapse-grid > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
 .agy-return-flash {
   animation: agy-return-flash 1500ms ease-out;
 }
@@ -97,8 +365,36 @@
   .agy-pop-down,
   .agy-pop-up,
   .agy-modal-in,
-  .agy-slide-up {
+  .agy-slide-up,
+  .agy-stage-enter,
+  .agy-chrome-in,
+  .agy-control-in,
+  .agy-icon-pop,
+  .agy-item-in,
+  .agy-ws-curtain-sweep,
+  .agy-ws-ripple-ring,
+  .agy-ws-preview-stage,
+  .agy-ws-preview-stage * {
     animation: none !important;
+  }
+
+  .agy-collapse-grid,
+  .agy-ws-accent-swatch,
+  .agy-sidebar-session,
+  html[data-ws-morph="1"] .agy-sidebar button,
+  html[data-ws-morph="1"] .agy-sidebar a,
+  html[data-ws-morph="1"] .agy-sidebar span,
+  html[data-ws-morph="1"] .agy-sidebar svg,
+  html[data-ws-morph="1"] .agy-sidebar input,
+  html[data-ws-morph="1"] .agy-sidebar .agy-ws-accent-swatch,
+  html[data-ws-morph="1"] .agy-topbar button,
+  html[data-ws-morph="1"] .agy-topbar span,
+  html[data-ws-morph="1"] .agy-topbar svg,
+  html[data-ws-morph="1"] .agy-composer button,
+  html[data-ws-morph="1"] .agy-composer span,
+  html[data-ws-morph="1"] .agy-composer svg,
+  html[data-ws-morph="1"] .agy-composer-box {
+    transition: none !important;
   }
 
   .agy-return-flash {
@@ -815,7 +1111,16 @@ html[data-ambient-glow="1"][data-pending-permission="true"] .agy-composer-box {
     linear-gradient(to bottom, #000 0%, #000 calc(100% - 18px), transparent 100%);
 }
 
-/* --- View Transitions API Circular Theme Reveal --- */
+/* --- View Transitions API Circular Theme Reveal & Scoped Workspace Switch --- */
+/* Never block pointer events from any View Transition pseudo-layer */
+::view-transition,
+::view-transition-group(*),
+::view-transition-image-pair(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  pointer-events: none;
+}
+
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation: none;
@@ -823,4 +1128,124 @@ html[data-ambient-glow="1"][data-pending-permission="true"] .agy-composer-box {
 }
 ::view-transition-new(root) {
   z-index: 9999;
+}
+
+/* Workspace & session transitions opt html out of root capture so Sidebar, TopBar, Composer,
+   and approval bars remain 100% live and clickable throughout the entire animation (even at 2000ms),
+   while data-ws-morph="1" smoothly transitions chrome accents in sync. */
+html[data-vt-kind="workspace"],
+html[data-vt-kind="workspace-ripple"] {
+  view-transition-name: none;
+}
+
+html[data-vt-kind="workspace"] .agy-chat-stage,
+html[data-vt-kind="workspace-ripple"] .agy-chat-stage {
+  view-transition-name: agy-chat-stage;
+}
+
+::view-transition-group(agy-chat-stage) {
+  overflow: clip;
+  z-index: 2;
+}
+
+/* Preset 1: zoom (default) */
+::view-transition-old(agy-chat-stage) {
+  animation: agy-stage-out calc(var(--agy-ws-duration, 650ms) * 0.72) cubic-bezier(0.4, 0, 1, 1) both;
+  transform-origin: center top;
+}
+
+::view-transition-new(agy-chat-stage) {
+  animation: agy-stage-in var(--agy-ws-duration, 650ms) cubic-bezier(0.16, 1, 0.3, 1) calc(var(--agy-ws-duration, 650ms) * 0.1) both;
+  transform-origin: center top;
+}
+
+/* Workspace/session ripple: carve an expanding circular hole out of the old snapshot in exact lockstep
+   with the new snapshot's circular clip-path so transparent chat backgrounds / aura gradients never
+   bleed old messages through the revealed area. */
+html[data-vt-kind="workspace-ripple"]::view-transition-old(agy-chat-stage) {
+  animation: agy-ripple-reveal-r var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+  opacity: 1;
+  mix-blend-mode: normal;
+  z-index: 1;
+  -webkit-mask-image: radial-gradient(
+    circle at var(--agy-ripple-x, 50%) var(--agy-ripple-y, 50%),
+    transparent calc(var(--agy-ripple-r) - 0.5px),
+    #000 var(--agy-ripple-r)
+  );
+  mask-image: radial-gradient(
+    circle at var(--agy-ripple-x, 50%) var(--agy-ripple-y, 50%),
+    transparent calc(var(--agy-ripple-r) - 0.5px),
+    #000 var(--agy-ripple-r)
+  );
+}
+html[data-vt-kind="workspace-ripple"]::view-transition-new(agy-chat-stage) {
+  animation: agy-ripple-reveal-r var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+  clip-path: circle(var(--agy-ripple-r) at var(--agy-ripple-x, 50%) var(--agy-ripple-y, 50%));
+  mix-blend-mode: normal;
+  z-index: 2;
+}
+
+/* Preset 2: slide (forward / backward) */
+html[data-vt-style="slide-forward"]::view-transition-old(agy-chat-stage) {
+  animation: agy-slide-out-left calc(var(--agy-ws-duration, 650ms) * 0.78) cubic-bezier(0.4, 0, 1, 1) both;
+}
+html[data-vt-style="slide-forward"]::view-transition-new(agy-chat-stage) {
+  animation: agy-slide-in-right var(--agy-ws-duration, 650ms) cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+html[data-vt-style="slide-backward"]::view-transition-old(agy-chat-stage) {
+  animation: agy-slide-out-right calc(var(--agy-ws-duration, 650ms) * 0.78) cubic-bezier(0.4, 0, 1, 1) both;
+}
+html[data-vt-style="slide-backward"]::view-transition-new(agy-chat-stage) {
+  animation: agy-slide-in-left var(--agy-ws-duration, 650ms) cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Preset 3: curtain (horizontal wipe + top-layer luminous accent beam) */
+html[data-vt-style="curtain"]::view-transition-old(agy-chat-stage) {
+  animation: agy-curtain-out calc(var(--agy-ws-duration, 650ms) * 0.72) cubic-bezier(0.4, 0, 1, 1) both;
+}
+html[data-vt-style="curtain"]::view-transition-new(agy-chat-stage) {
+  animation: agy-curtain-in var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+::view-transition-group(agy-ws-curtain) {
+  overflow: clip;
+  z-index: 10000;
+}
+::view-transition-old(agy-ws-curtain) {
+  display: none;
+  animation: none;
+}
+::view-transition-new(agy-ws-curtain) {
+  animation: agy-curtain-sweep var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Preset 4: ripple accent frontier ring above circular root reveal */
+::view-transition-group(agy-ws-ripple) {
+  z-index: 10001;
+  pointer-events: none;
+}
+::view-transition-old(agy-ws-ripple) {
+  display: none;
+  animation: none;
+}
+::view-transition-new(agy-ws-ripple) {
+  animation: agy-vt-ripple-ring var(--agy-ws-duration, 650ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Preset 5: fade (pure cross-fade, zero displacement) */
+html[data-vt-style="fade"]::view-transition-old(agy-chat-stage) {
+  animation: agy-fade-out calc(var(--agy-ws-duration, 650ms) * 0.78) ease-out both;
+}
+html[data-vt-style="fade"]::view-transition-new(agy-chat-stage) {
+  animation: agy-fade-in var(--agy-ws-duration, 650ms) ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root),
+  ::view-transition-old(agy-chat-stage),
+  ::view-transition-new(agy-chat-stage),
+  ::view-transition-new(agy-ws-curtain),
+  ::view-transition-new(agy-ws-ripple) {
+    animation: none !important;
+  }
 }

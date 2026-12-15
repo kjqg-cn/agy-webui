@@ -14,6 +14,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Play,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -41,15 +42,22 @@ import {
   APPEARANCE_CSS_HOOKS_REFERENCE,
   applyWorkspaceAccentBinding,
   buildRemoveWorkspaceAccentUpdater,
+  clampWorkspaceTransitionDurationMs,
   formatWorkspaceAccentDisplay,
+  MAX_WORKSPACE_TRANSITION_MS,
+  MIN_WORKSPACE_TRANSITION_MS,
   parseAppearanceThemePack,
   resolveWorkspaceAccentBindingKey,
   serializeAppearanceThemePack,
   THEME_ACCENTS,
   THEME_PRESETS,
+  WORKSPACE_TRANSITION_DURATION_PRESETS,
+  WORKSPACE_TRANSITION_PRESETS,
+  WORKSPACE_TRANSITION_STEP_MS,
   type AppearanceSaveInput,
   type LocalAppearancePrefs,
   type WorkspaceAccentTarget,
+  type WorkspaceTransitionStyle,
 } from '../lib/theme';
 
 type AppearanceModalTab = 'presets' | 'pack' | 'css';
@@ -157,7 +165,80 @@ export function AppearanceModal({
   const [hooksRefOpen, setHooksRefOpen] = useState(false);
   const [copiedHooks, setCopiedHooks] = useState(false);
   const cssFileInputRef = useRef<HTMLInputElement | null>(null);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(false);
+
+  // Live preview state for workspace switch motion presets
+  const [wsPreview, setWsPreview] = useState<{
+    step: 0 | 1;
+    seq: number;
+    playing: boolean;
+    style: WorkspaceTransitionStyle;
+    durationMs: number;
+  }>({
+    step: 0,
+    seq: 0,
+    playing: false,
+    style: localPrefs.workspaceTransitionStyle,
+    durationMs: localPrefs.workspaceTransitionDurationMs,
+  });
+  const wsPreviewTimerRef = useRef<number | null>(null);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const syncReduced = (matches: boolean) => {
+      setPrefersReducedMotion(matches);
+      if (matches) {
+        if (wsPreviewTimerRef.current !== null) {
+          window.clearTimeout(wsPreviewTimerRef.current);
+          wsPreviewTimerRef.current = null;
+        }
+        setWsPreview((curr) => (curr.playing ? { ...curr, playing: false } : curr));
+      }
+    };
+    syncReduced(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => syncReduced(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const triggerWsTransitionPreview = (
+    nextStyle = localPrefs.workspaceTransitionStyle,
+    nextDurationMs = localPrefs.workspaceTransitionDurationMs
+  ) => {
+    const safeDur = clampWorkspaceTransitionDurationMs(nextDurationMs);
+    const reduced =
+      prefersReducedMotion ||
+      Boolean(
+        typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      );
+    const shouldPlay = nextStyle !== 'none' && !reduced;
+    if (wsPreviewTimerRef.current !== null) {
+      window.clearTimeout(wsPreviewTimerRef.current);
+      wsPreviewTimerRef.current = null;
+    }
+    setWsPreview((curr) => ({
+      step: curr.step === 0 ? 1 : 0,
+      seq: curr.seq + 1,
+      playing: shouldPlay,
+      style: nextStyle,
+      durationMs: safeDur,
+    }));
+    if (shouldPlay) {
+      wsPreviewTimerRef.current = window.setTimeout(() => {
+        wsPreviewTimerRef.current = null;
+        setWsPreview((curr) => ({ ...curr, playing: false }));
+      }, safeDur + 120);
+    }
+  };
 
   const flashHeaderStatus = (text: string) => {
     setHeaderStatus(text);
@@ -173,6 +254,9 @@ export function AppearanceModal({
       if (statusTimerRef.current !== null) {
         window.clearTimeout(statusTimerRef.current);
       }
+      if (wsPreviewTimerRef.current !== null) {
+        window.clearTimeout(wsPreviewTimerRef.current);
+      }
     };
   }, []);
 
@@ -184,6 +268,7 @@ export function AppearanceModal({
       setAlertNotice(null);
       setHeaderStatus(null);
       setResetConfirmOpen(false);
+      if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
     }
   }, [open, config.customCss]);
 
@@ -444,17 +529,17 @@ export function AppearanceModal({
         aria-modal="true"
         aria-label="外观与主题工作台"
         onClick={(e) => e.stopPropagation()}
-        className="agy-modal-in flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+        className="agy-modal-in flex h-[min(760px,85dvh)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-nowrap items-center gap-2">
             <Palette className="h-4 w-4 shrink-0 text-indigo-500" />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="shrink-0 whitespace-nowrap text-sm font-semibold text-slate-900 dark:text-slate-100">
               外观与主题工作台
             </h2>
             <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+              className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${
                 safeMode
                   ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                   : synced
@@ -465,9 +550,9 @@ export function AppearanceModal({
               {safeMode ? '安全模式' : synced ? '跨端同步' : '本地缓存'}
             </span>
             {headerStatus && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="inline-flex min-w-0 items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                 <CheckCircle2 className="h-3 w-3 shrink-0" />
-                <span>{headerStatus}</span>
+                <span className="truncate">{headerStatus}</span>
               </span>
             )}
           </div>
@@ -475,7 +560,7 @@ export function AppearanceModal({
             type="button"
             disabled={saving}
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className="shrink-0 rounded-lg p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-slate-200"
             aria-label="关闭外观弹窗"
           >
             <X className="h-4 w-4" />
@@ -483,7 +568,7 @@ export function AppearanceModal({
         </div>
 
         {/* Tabs */}
-        <div className="flex shrink-0 items-center gap-1 border-b border-slate-200 bg-slate-50/70 px-4 py-2 dark:border-slate-800 dark:bg-slate-950/40">
+        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-4 py-2 dark:border-slate-800 dark:bg-slate-950/40">
           {[
             { id: 'presets' as const, label: '预设与排版', icon: Sparkles },
             { id: 'pack' as const, label: '主题包 JSON', icon: FileJson },
@@ -495,8 +580,9 @@ export function AppearanceModal({
               onClick={() => {
                 setTab(id);
                 setAlertNotice(null);
+                if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 tab === id
                   ? 'bg-indigo-600 text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
@@ -512,9 +598,14 @@ export function AppearanceModal({
         </div>
 
         {/* Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        <div
+          ref={bodyScrollRef}
+          style={{ scrollbarGutter: 'stable' }}
+          className="min-h-0 flex-1 overflow-y-auto p-4"
+        >
+          <div className={`flex min-h-full flex-col ${tab === 'presets' ? 'gap-4' : 'gap-3'}`}>
           {safeMode && (
-            <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <div className="flex shrink-0 items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
                 当前 URL 启用了外观安全模式（<code>?safe-theme=1</code>），已暂时跳过自定义 Token 与 CSS。你可以先停用或清空异常 CSS 后再移除 URL 参数。
@@ -766,6 +857,261 @@ export function AppearanceModal({
                 </button>
               </section>
 
+              {/* Workspace Switch Motion Presets & Custom Duration (Device-local) */}
+              <section className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/60 p-3 dark:border-slate-800 dark:bg-slate-950/40">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      切换动效
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      切换工作空间、历史会话与新建会话时的画布过渡样式
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-slate-400">仅本机生效</span>
+                    <button
+                      type="button"
+                      onClick={() => triggerWsTransitionPreview()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:border-indigo-400/60 hover:text-indigo-600 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:text-indigo-300"
+                    >
+                      <Play className="h-3 w-3" />
+                      试播
+                    </button>
+                  </div>
+                </div>
+
+                {/* 6 preset cards */}
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {WORKSPACE_TRANSITION_PRESETS.map((preset) => {
+                    const active = localPrefs.workspaceTransitionStyle === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          onUpdateLocalPrefs({ workspaceTransitionStyle: preset.id });
+                          triggerWsTransitionPreview(preset.id, localPrefs.workspaceTransitionDurationMs);
+                        }}
+                        className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                          active
+                            ? 'border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/25 dark:border-indigo-400 dark:bg-indigo-500/15'
+                            : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900/80 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-100">
+                            {preset.label}
+                          </span>
+                          {active && <Check className="h-3 w-3 shrink-0 text-indigo-600 dark:text-indigo-400" />}
+                        </div>
+                        <div className="mt-0.5 line-clamp-1 text-[10px] text-slate-500 dark:text-slate-400">
+                          {preset.description}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Duration slider + quick speed chips */}
+                <div className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-2 dark:border-slate-800/80 dark:bg-slate-900/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                      <span className="font-medium">动效时长</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-indigo-600 dark:bg-slate-800 dark:text-indigo-300">
+                        {localPrefs.workspaceTransitionStyle === 'none'
+                          ? '已关闭'
+                          : `${localPrefs.workspaceTransitionDurationMs}ms`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {WORKSPACE_TRANSITION_DURATION_PRESETS.map((chip) => {
+                        const active =
+                          localPrefs.workspaceTransitionStyle !== 'none' &&
+                          localPrefs.workspaceTransitionDurationMs === chip.ms;
+                        return (
+                          <button
+                            key={chip.ms}
+                            type="button"
+                            disabled={localPrefs.workspaceTransitionStyle === 'none'}
+                            onClick={() => {
+                              onUpdateLocalPrefs({ workspaceTransitionDurationMs: chip.ms });
+                              triggerWsTransitionPreview(localPrefs.workspaceTransitionStyle, chip.ms);
+                            }}
+                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                              active
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                            }`}
+                          >
+                            {chip.label} {chip.ms}ms
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[10px] text-slate-400">{MIN_WORKSPACE_TRANSITION_MS}ms</span>
+                    <input
+                      type="range"
+                      min={MIN_WORKSPACE_TRANSITION_MS}
+                      max={MAX_WORKSPACE_TRANSITION_MS}
+                      step={WORKSPACE_TRANSITION_STEP_MS}
+                      disabled={localPrefs.workspaceTransitionStyle === 'none'}
+                      value={localPrefs.workspaceTransitionDurationMs}
+                      onChange={(e) => {
+                        const nextMs = clampWorkspaceTransitionDurationMs(Number(e.target.value));
+                        onUpdateLocalPrefs({ workspaceTransitionDurationMs: nextMs });
+                      }}
+                      onPointerUp={() => triggerWsTransitionPreview()}
+                      onKeyUp={() => triggerWsTransitionPreview()}
+                      aria-label="切换动效时长（毫秒）"
+                      className="h-1.5 flex-1 cursor-pointer accent-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+                    />
+                    <span className="font-mono text-[10px] text-slate-400">{MAX_WORKSPACE_TRANSITION_MS}ms</span>
+                  </div>
+                </div>
+
+                {/* Live Mini Preview Stage */}
+                {(() => {
+                  const samples = [
+                    { name: 'agy-webui', swatch: '#4f46e5', subtitle: '最近会话 · 4 条' },
+                    { name: 'ai-test', swatch: '#d97706', subtitle: '最近会话 · 2 条' },
+                  ] as const;
+                  const currSample = samples[wsPreview.step];
+                  const prevSample = samples[wsPreview.step === 0 ? 1 : 0];
+                  const pStyle = wsPreview.style;
+                  const pDur = wsPreview.durationMs;
+                  const animatePreview = wsPreview.playing && !prefersReducedMotion && pStyle !== 'none';
+                  const enterAnim =
+                    !animatePreview
+                      ? undefined
+                      : pStyle === 'zoom'
+                        ? `agy-stage-in ${pDur}ms cubic-bezier(0.16, 1, 0.3, 1) ${Math.round(pDur * 0.1)}ms both`
+                        : pStyle === 'slide'
+                          ? `${wsPreview.step === 1 ? 'agy-slide-in-right' : 'agy-slide-in-left'} ${pDur}ms cubic-bezier(0.16, 1, 0.3, 1) both`
+                          : pStyle === 'curtain'
+                            ? `agy-curtain-in ${pDur}ms cubic-bezier(0.16, 1, 0.3, 1) ${Math.round(pDur * 0.14)}ms both`
+                            : pStyle === 'fade'
+                              ? `agy-fade-in ${pDur}ms ease-out both`
+                              : `agy-fade-in ${Math.round(pDur * 0.85)}ms ease-out both`;
+                  const exitAnim =
+                    !animatePreview
+                      ? undefined
+                      : pStyle === 'zoom'
+                        ? `agy-stage-out ${Math.round(pDur * 0.72)}ms cubic-bezier(0.4, 0, 1, 1) both`
+                        : pStyle === 'slide'
+                          ? `${wsPreview.step === 1 ? 'agy-slide-out-left' : 'agy-slide-out-right'} ${Math.round(pDur * 0.78)}ms cubic-bezier(0.4, 0, 1, 1) both`
+                          : pStyle === 'curtain'
+                            ? `agy-curtain-out ${Math.round(pDur * 0.7)}ms cubic-bezier(0.4, 0, 1, 1) both`
+                            : `agy-fade-out ${Math.round(pDur * 0.78)}ms ease-out both`;
+
+                  return (
+                    <div
+                      className="agy-ws-preview-stage relative h-[68px] overflow-hidden rounded-lg border border-slate-200/90 bg-white dark:border-slate-800 dark:bg-slate-950/90"
+                      aria-label="切换动效实时预览区"
+                    >
+                      {animatePreview && (
+                        <div
+                          key={`exit-${wsPreview.seq}`}
+                          style={{ animation: exitAnim }}
+                          className="pointer-events-none absolute inset-0 flex items-center justify-between px-3"
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-bold"
+                              style={{
+                                color: prevSample.swatch,
+                                backgroundColor: `${prevSample.swatch}1f`,
+                              }}
+                            >
+                              W
+                            </span>
+                            <div>
+                              <div className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">
+                                工作空间：{prevSample.name}
+                              </div>
+                              <div className="text-[10px] text-slate-400">{prevSample.subtitle}</div>
+                            </div>
+                          </div>
+                          <span
+                            className="rounded-md px-2 py-1 text-[10px] font-medium text-white"
+                            style={{ backgroundColor: prevSample.swatch }}
+                          >
+                            开始对话
+                          </span>
+                        </div>
+                      )}
+
+                      <div
+                        key={`enter-${wsPreview.seq}`}
+                        style={{ animation: enterAnim }}
+                        className="absolute inset-0 flex items-center justify-between px-3"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className="flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-bold"
+                            style={{
+                              color: currSample.swatch,
+                              backgroundColor: `${currSample.swatch}1f`,
+                            }}
+                          >
+                            W
+                          </span>
+                          <div>
+                            <div className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">
+                              工作空间：{currSample.name}
+                            </div>
+                            <div className="text-[10px] text-slate-400">{currSample.subtitle}</div>
+                          </div>
+                        </div>
+                        <span
+                          className="rounded-md px-2 py-1 text-[10px] font-medium text-white"
+                          style={{ backgroundColor: currSample.swatch }}
+                        >
+                          开始对话
+                        </span>
+                      </div>
+
+                      {animatePreview && pStyle === 'curtain' && (
+                        <div
+                          key={`sweep-${wsPreview.seq}`}
+                          aria-hidden="true"
+                          data-vt-captured="false"
+                          className="agy-ws-curtain-sweep"
+                          style={
+                            {
+                              '--agy-ws-sweep-color': currSample.swatch,
+                              '--agy-ws-duration': `${pDur}ms`,
+                            } as React.CSSProperties
+                          }
+                        />
+                      )}
+
+                      {animatePreview && pStyle === 'ripple' && (
+                        <div
+                          key={`ripple-${wsPreview.seq}`}
+                          aria-hidden="true"
+                          style={
+                            {
+                              position: 'absolute',
+                              left: '26px',
+                              top: '50%',
+                              width: '540px',
+                              height: '540px',
+                              borderRadius: '9999px',
+                              pointerEvents: 'none',
+                              background: `radial-gradient(circle, transparent 56%, ${currSample.swatch}3d 84%, ${currSample.swatch}7a 96%, transparent 100%)`,
+                              animation: `agy-ripple-ring ${pDur}ms cubic-bezier(0.22, 1, 0.36, 1) both`,
+                            } as React.CSSProperties
+                          }
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
+              </section>
+
               {/* Workspace-specific accent bindings */}
               {activeWsDisplay && (
                 <section className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3 dark:border-slate-800 dark:bg-slate-950/40">
@@ -888,8 +1234,8 @@ export function AppearanceModal({
           )}
 
           {tab === 'pack' && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <>
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-slate-600 dark:text-slate-300">
                   可导出当前外观配置，或粘贴/上传标准 JSON 主题包（可直接让 AI 按示例格式生成配色）。
                 </div>
@@ -934,15 +1280,15 @@ export function AppearanceModal({
               </div>
 
               <textarea
-                rows={10}
+                key="pack-editor"
                 spellCheck={false}
                 value={packText}
                 onChange={(e) => setPackText(e.target.value)}
                 placeholder="在此粘贴主题包 JSON，或点击下方「填入示例模板」查看结构..."
-                className="agy-code-scroll w-full resize-y rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                className="agy-code-scroll min-h-[240px] w-full flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -975,12 +1321,12 @@ export function AppearanceModal({
                   <span>{cssConfirming ? '等待样式确认完成...' : '校验并应用主题包'}</span>
                 </button>
               </div>
-            </div>
+            </>
           )}
 
           {tab === 'css' && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40">
+            <>
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
                   <span className="text-slate-700 dark:text-slate-200">
@@ -999,7 +1345,7 @@ export function AppearanceModal({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                   大小：{(cssDraftBytes / 1024).toFixed(1)} / {Math.round(MAX_CUSTOM_CSS_BYTES / 1024)} KB
                   {!cssDraftCheck.ok && (
@@ -1040,16 +1386,16 @@ export function AppearanceModal({
               </div>
 
               <textarea
-                rows={9}
+                key="css-editor"
                 spellCheck={false}
                 value={cssDraft}
                 onChange={(e) => setCssDraft(e.target.value)}
                 placeholder={'/* 示例：仅在 Agent 运行时改变顶栏底边颜色 */\nhtml[data-agent-running="true"] .agy-topbar {\n  border-bottom-color: var(--agy-accent);\n}'}
-                className="agy-code-scroll w-full resize-y rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                className="agy-code-scroll min-h-[180px] w-full flex-1 resize-none rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
               />
 
               {/* Collapsible CSS Hooks Reference */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/40">
+              <div className="shrink-0 rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/40">
                 <div className="flex items-center justify-between px-3 py-2">
                   <button
                     type="button"
@@ -1082,7 +1428,7 @@ export function AppearanceModal({
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
+              <div className="flex shrink-0 items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   disabled={saving || cssConfirming || !cssDraftCheck.ok}
@@ -1099,8 +1445,9 @@ export function AppearanceModal({
                   </span>
                 </button>
               </div>
-            </div>
+            </>
           )}
+          </div>
         </div>
 
         {/* Non-jumping footer error/warning bar (only shown on actual errors/warnings, never pushes cards above) */}

@@ -27,6 +27,8 @@ import type {
   PromptSnippet,
 } from '@shared/protocol';
 import type { PromptSendStage } from '../hooks/useAgyWebUI';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
+import { lockControlEnterPace } from '../lib/theme';
 import { api } from '../lib/api';
 import { computeComposerPopoverMaxHeight } from '../lib/chatScroll';
 import {
@@ -458,6 +460,7 @@ export function Composer({
     quickMenuOpen ||
     matchedCommands.length > 0 ||
     Boolean(activeMention && fileSuggestions.length > 0);
+  useChatOverlayGuard(attachMenuOpen || anyUpwardPopoverOpen);
 
   // Measure real visible space above Composer (`@` / `/` stay above the full input block so typing remains visible)
   // and directly above the `⚡` trigger button for the quick-commands popover (just like the `📎` attachment menu,
@@ -1677,9 +1680,10 @@ export function Composer({
             )}
             {isRunning && !submitDisabled && (
               <button
+                ref={lockControlEnterPace}
                 type="button"
                 onClick={onCancel}
-                className="flex h-8 items-center gap-1 rounded-full bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500"
+                className="agy-control-in flex h-8 items-center gap-1 rounded-full bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500"
                 title="中断当前任务"
               >
                 <Square className="h-3 w-3 fill-current" />
@@ -1727,7 +1731,13 @@ export function Composer({
               ) : (
                 <>
                   <Send className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{isRunning ? '插话' : '发送'}</span>
+                  <span
+                    key={isRunning ? 'steer' : 'send'}
+                    ref={lockControlEnterPace}
+                    className="agy-control-in hidden sm:inline"
+                  >
+                    {isRunning ? '插话' : '发送'}
+                  </span>
                 </>
               )}
             </button>

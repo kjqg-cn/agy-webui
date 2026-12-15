@@ -137,15 +137,26 @@ import {
 import {
   AppearanceSyncCoordinator,
   applyWorkspaceAccentBinding,
+  acquireChatOverlayLock,
   buildCssPreviewConfirmSaveInput,
   buildCustomTokensCss,
   buildRemoveWorkspaceAccentUpdater,
+  cancelActiveWorkspaceTransition,
+  clampWorkspaceTransitionDurationMs,
   createNextCssPreviewState,
+  DEFAULT_WORKSPACE_TRANSITION_MS,
   executeAppearanceRefresh,
   executeAppearanceSave,
   formatWorkspaceAccentDisplay,
+  hasActiveChatOverlay,
   isSafeThemeMode,
+  lockChromeEnterPace,
+  lockControlEnterPace,
+  lockIconPopPace,
+  lockItemEnterPace,
+  MAX_WORKSPACE_TRANSITION_MS,
   migrateLegacyWorkspaceAccents,
+  MIN_WORKSPACE_TRANSITION_MS,
   parseAppearanceThemePack,
   parseLocalAppearancePrefs,
   readCachedAppearanceState,
@@ -154,8 +165,12 @@ import {
   resolveEffectiveDark,
   resolveWorkspaceAccentBindingKey,
   resolveWorkspaceAccentRemovalTarget,
+  runWithThemeTransition,
+  runWithWorkspaceTransition,
   serializeAppearanceThemePack,
   shouldAutoMigrateLegacyWorkspaceAccents,
+  WORKSPACE_TRANSITION_DURATION_PRESETS,
+  WORKSPACE_TRANSITION_PRESETS,
   writeCachedAppearanceConfig,
   type AppearanceSyncHost,
 } from '../client/lib/theme.js';
@@ -6096,7 +6111,48 @@ test('P2-5: appearance validation, CSS security sanitizer, token compiler, theme
     colorMode: 'light',
     fontSize: 'normal',
     contentWidth: 'standard',
+    workspaceTransitionStyle: 'zoom',
+    workspaceTransitionDurationMs: DEFAULT_WORKSPACE_TRANSITION_MS,
   });
+  assert.deepEqual(
+    parseLocalAppearancePrefs(
+      JSON.stringify({
+        colorMode: 'system',
+        fontSize: 'large',
+        contentWidth: 'wide',
+        workspaceTransitionStyle: 'curtain',
+        workspaceTransitionDurationMs: 550,
+      })
+    ),
+    {
+      colorMode: 'system',
+      fontSize: 'large',
+      contentWidth: 'wide',
+      workspaceTransitionStyle: 'curtain',
+      workspaceTransitionDurationMs: 550,
+    }
+  );
+  // Invalid style falls back to 'zoom' and out-of-range duration clamps cleanly to [150, 2000]
+  assert.equal(
+    parseLocalAppearancePrefs(JSON.stringify({ workspaceTransitionStyle: 'bogus', workspaceTransitionDurationMs: 50 }))
+      .workspaceTransitionStyle,
+    'zoom'
+  );
+  assert.equal(clampWorkspaceTransitionDurationMs(40), MIN_WORKSPACE_TRANSITION_MS);
+  assert.equal(clampWorkspaceTransitionDurationMs(1800), 1800);
+  assert.equal(clampWorkspaceTransitionDurationMs(3500), MAX_WORKSPACE_TRANSITION_MS);
+  assert.equal(MAX_WORKSPACE_TRANSITION_MS, 2000);
+  assert.equal(DEFAULT_WORKSPACE_TRANSITION_MS, 650);
+  assert.deepEqual(
+    WORKSPACE_TRANSITION_DURATION_PRESETS.map((p) => [p.label, p.ms]),
+    [
+      ['敏捷', 350],
+      ['舒适', 650],
+      ['舒缓', 1250],
+    ]
+  );
+  assert.equal(clampWorkspaceTransitionDurationMs('invalid'), DEFAULT_WORKSPACE_TRANSITION_MS);
+  assert.equal(WORKSPACE_TRANSITION_PRESETS.length, 6);
   assert.equal(resolveEffectiveDark('system', true), true);
   assert.equal(resolveEffectiveDark('system', false), false);
   assert.equal(
@@ -8026,9 +8082,414 @@ test('useAgyWebUI keeps activeSessionRef / workspace refs strictly synchronous (
   assert.ok(selectWsSlice.includes('setSelectedWorkspaceSync(nextPath)'));
   assert.ok(selectWsSlice.includes('startDraftSession()'));
   assert.ok(appSource.includes('workspaceAccents={activeAppearanceConfig.workspaceAccents}'));
-  assert.ok(appSource.includes('onSelectWorkspace={ui.selectWorkspace}'));
+  assert.ok(appSource.includes('onSelectWorkspace={handleSelectWorkspace}'));
+  assert.ok(appSource.includes('onOpenSession={handleOpenSession}'));
+  assert.ok(appSource.includes('wrapWorkspaceCommit:'));
+  assert.ok(appSource.includes('wrapSessionCommit:'));
+  assert.ok(appSource.includes('onCreateSession={handleCreateSession}'));
+  assert.ok(appSource.includes('sessionBlockingLoad={ui.sessionBlockingLoad}'));
+  assert.ok(appSource.includes('pendingSessionId={ui.pendingSessionId}'));
+  assert.ok(appSource.includes('runWithWorkspaceTransition('));
+  // runWithWorkspaceTransition executes cleanly across all 6 presets in non-DOM fallback environments
+  let wsTransitionCalls = 0;
+  for (const preset of WORKSPACE_TRANSITION_PRESETS) {
+    runWithWorkspaceTransition(
+      () => {
+        wsTransitionCalls += 1;
+      },
+      { style: preset.id, durationMs: 400, direction: 'backward', origin: { x: 100, y: 120 } }
+    );
+  }
+  assert.equal(wsTransitionCalls, WORKSPACE_TRANSITION_PRESETS.length);
+
+  // REVIEW_20261214_08 & REVIEW_20261214_09:
+  // 1) Controlled DOM View Transition tests covering:
+  //    - workspace-ripple maps click origin into .agy-chat-stage local coords (--agy-ripple-x/y/end)
+  //    - invalidated deferred commit returning false calls skipTransition() & cleans up immediately
+  //    - cancelActiveWorkspaceTransition() dismisses top-layer snapshots (mobile sidebar / overlay reopen)
+  //    - runWithThemeTransition interrupting runWithWorkspaceTransition clears wsMorph without leak
+  const prevGlobalDoc = (globalThis as { document?: unknown }).document;
+  const prevGlobalWin = (globalThis as { window?: unknown }).window;
+  try {
+    const dataset: Record<string, string> = {};
+    const props = new Map<string, string>();
+    const animateCalls: Array<{ keyframes: unknown; options: { pseudoElement?: string; duration?: number } }> = [];
+    const vtQueue: Array<{
+      cb: () => void;
+      resolveReady: () => void;
+      resolveFinished: () => void;
+      skipped: boolean;
+    }> = [];
+
+    const fakeDoc = {
+      documentElement: {
+        dataset,
+        style: {
+          setProperty: (k: string, v: string) => props.set(k, v),
+          getPropertyValue: (k: string) => props.get(k) || '',
+        },
+        animate: (keyframes: unknown, options: { pseudoElement?: string; duration?: number }) => {
+          animateCalls.push({ keyframes, options });
+        },
+      },
+      querySelector: (selector: string) =>
+        selector === '.agy-chat-stage'
+          ? { getBoundingClientRect: () => ({ left: 260, top: 48, width: 1000, height: 800 }) }
+          : null,
+      startViewTransition: (cb: () => void) => {
+        const entry = {
+          cb,
+          resolveReady: () => {},
+          resolveFinished: () => {},
+          skipped: false,
+        };
+        const ready = new Promise<void>((r) => {
+          entry.resolveReady = r;
+        });
+        const finished = new Promise<void>((r) => {
+          entry.resolveFinished = r;
+        });
+        vtQueue.push(entry);
+        return {
+          ready,
+          finished,
+          skipTransition: () => {
+            entry.skipped = true;
+          },
+        };
+      },
+    };
+    const fakeWin = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      matchMedia: () => ({ matches: false }),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+    };
+    (globalThis as { document?: unknown }).document = fakeDoc;
+    (globalThis as { window?: unknown }).window = fakeWin;
+
+    // P2-01 (R08 & R09): ripple uses workspace-ripple + local coords (-160px, 152px) + --agy-ripple-end
+    let finishedCount = 0;
+    runWithWorkspaceTransition(() => true, {
+      style: 'ripple',
+      durationMs: 650,
+      origin: { x: 100, y: 200 },
+      onFinished: () => {
+        finishedCount += 1;
+      },
+    });
+    assert.equal(dataset.vtKind, 'workspace-ripple');
+    assert.equal(dataset.wsMorph, '1');
+    assert.equal(props.get('--agy-ws-duration'), '650ms');
+    assert.equal(props.get('--agy-ripple-x'), '-160px');
+    assert.equal(props.get('--agy-ripple-y'), '152px');
+    assert.ok(Number.parseInt(props.get('--agy-ripple-end') || '0', 10) >= 1500);
+    const rippleVt = vtQueue.pop()!;
+    rippleVt.cb();
+    rippleVt.resolveReady();
+    rippleVt.resolveFinished();
+    await Promise.resolve();
+    assert.equal(finishedCount, 1);
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+
+    // P2-02 (R08): invalidated deferred commit returns false -> skips transition & cleans up immediately
+    let abortedFinishedCount = 0;
+    runWithWorkspaceTransition(() => false, {
+      style: 'ripple',
+      durationMs: 650,
+      origin: { x: 100, y: 200 },
+      onFinished: () => {
+        abortedFinishedCount += 1;
+      },
+    });
+    const abortedVt = vtQueue.pop()!;
+    abortedVt.cb();
+    abortedVt.resolveReady();
+    await Promise.resolve();
+    assert.equal(abortedVt.skipped, true);
+    assert.equal(abortedFinishedCount, 1);
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+
+    // P2-02 (R09): cancelActiveWorkspaceTransition() skips active snapshot & clears attributes immediately
+    let canceledFinishedCount = 0;
+    runWithWorkspaceTransition(() => true, {
+      style: 'zoom',
+      durationMs: 2000,
+      onFinished: () => {
+        canceledFinishedCount += 1;
+      },
+    });
+    const activeZoomVt = vtQueue.pop()!;
+    activeZoomVt.cb();
+    assert.equal(dataset.vtKind, 'workspace');
+    assert.equal(dataset.wsMorph, '1');
+    cancelActiveWorkspaceTransition();
+    assert.equal(activeZoomVt.skipped, true);
+    assert.equal(canceledFinishedCount, 1);
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+
+    // P2-01 (20261215_01): unified overlay lock handles both orders:
+    // Order A: overlay already open when delayed session commits -> commit runs directly, VT skipped
+    assert.equal(hasActiveChatOverlay(), false);
+    const releaseOverlayA = acquireChatOverlayLock();
+    const releaseOverlayB = acquireChatOverlayLock();
+    assert.equal(hasActiveChatOverlay(), true);
+    const vtCountBeforeOverlay = vtQueue.length;
+    let directOverlayCommitCalls = 0;
+    runWithWorkspaceTransition(
+      () => {
+        directOverlayCommitCalls += 1;
+        return true;
+      },
+      { style: 'zoom', durationMs: 650 }
+    );
+    assert.equal(directOverlayCommitCalls, 1);
+    assert.equal(vtQueue.length, vtCountBeforeOverlay);
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+    // Releasing one lock (or calling it twice) keeps guard active until all overlays close
+    releaseOverlayA();
+    releaseOverlayA();
+    assert.equal(hasActiveChatOverlay(), true);
+    releaseOverlayB();
+    assert.equal(hasActiveChatOverlay(), false);
+
+    // Order B: overlay (e.g. TopBar theme popover) opens mid-transition -> cancels active VT immediately
+    let popoverCanceledCleanups = 0;
+    runWithWorkspaceTransition(() => true, {
+      style: 'zoom',
+      durationMs: 2000,
+      onFinished: () => {
+        popoverCanceledCleanups += 1;
+      },
+    });
+    const midZoomVt = vtQueue.pop()!;
+    midZoomVt.cb();
+    assert.equal(dataset.vtKind, 'workspace');
+    const releasePopover = acquireChatOverlayLock();
+    assert.equal(midZoomVt.skipped, true);
+    assert.equal(popoverCanceledCleanups, 1);
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+    releasePopover();
+    assert.equal(hasActiveChatOverlay(), false);
+
+    // P3-01 (R09): theme transition interrupting workspace transition MUST clear wsMorph cleanly
+    let wsInterruptedCleanups = 0;
+    runWithWorkspaceTransition(() => true, {
+      style: 'zoom',
+      durationMs: 2000,
+      onFinished: () => {
+        wsInterruptedCleanups += 1;
+      },
+    });
+    const wsVt = vtQueue.pop()!;
+    wsVt.cb();
+    assert.equal(dataset.vtKind, 'workspace');
+    assert.equal(dataset.wsMorph, '1');
+
+    animateCalls.length = 0;
+    let themeFinished = 0;
+    runWithThemeTransition(
+      () => {},
+      { x: 1300, y: 24 },
+      true,
+      380,
+      () => {
+        themeFinished += 1;
+      }
+    );
+    assert.equal(wsInterruptedCleanups, 1);
+    assert.equal(dataset.vtKind, 'ripple');
+    assert.equal(dataset.wsMorph, undefined);
+    const themeVt = vtQueue.pop()!;
+    // Previous workspace VT finishing late must NOT clobber active theme VT
+    wsVt.resolveFinished();
+    await Promise.resolve();
+    assert.equal(dataset.vtKind, 'ripple');
+    themeVt.cb();
+    themeVt.resolveReady();
+    themeVt.resolveFinished();
+    await Promise.resolve();
+    assert.equal(themeFinished, 1);
+    assert.equal(animateCalls.length, 1);
+    assert.equal(animateCalls[0].options.pseudoElement, '::view-transition-new(root)');
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.vtStyle, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+
+    // Reverse interruption: workspace transition interrupting theme transition cleans up cleanly when done
+    runWithThemeTransition(() => {}, { x: 1300, y: 24 }, true, 380);
+    const themeVt2 = vtQueue.pop()!;
+    runWithWorkspaceTransition(() => true, { style: 'zoom', durationMs: 650 });
+    const wsVt2 = vtQueue.pop()!;
+    themeVt2.resolveFinished();
+    await Promise.resolve();
+    assert.equal(dataset.vtKind, 'workspace');
+    assert.equal(dataset.wsMorph, '1');
+    wsVt2.cb();
+    wsVt2.resolveFinished();
+    await Promise.resolve();
+    assert.equal(dataset.vtKind, undefined);
+    assert.equal(dataset.wsMorph, undefined);
+
+    // P3-01 (20261215_05 & 20261215_06): mount-locked entrance style/duration + animationend retirement
+    const makeFakeEl = () => {
+      const elProps = new Map<string, string>();
+      const listeners = new Map<string, Set<(e: Event) => void>>();
+      const el = {
+        dataset: {} as Record<string, string>,
+        style: {
+          setProperty: (k: string, v: string) => elProps.set(k, v),
+          getPropertyValue: (k: string) => elProps.get(k) || '',
+        },
+        addEventListener: (ev: string, fn: (e: Event) => void) => {
+          if (!listeners.has(ev)) listeners.set(ev, new Set());
+          listeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: (e: Event) => void) => {
+          listeners.get(ev)?.delete(fn);
+        },
+        emit: (ev: string, target?: unknown) => {
+          const eventTarget = target === undefined ? el : target;
+          for (const fn of [...(listeners.get(ev) || [])]) {
+            fn({ target: eventTarget } as unknown as Event);
+          }
+        },
+        _props: elProps,
+        _listeners: listeners,
+      };
+      return el;
+    };
+    dataset.wsTransition = 'zoom';
+    const quickNode = makeFakeEl();
+    lockChromeEnterPace(quickNode as unknown as HTMLElement);
+    assert.equal(quickNode.dataset.chromePace, 'quick');
+    assert.equal(quickNode.dataset.motionAnim, 'slide');
+    assert.equal(quickNode._props.get('--agy-chrome-dur'), undefined);
+    // Child bubbling animationend must not prematurely retire parent node
+    quickNode.emit('animationend', {});
+    assert.equal(quickNode.dataset.motionDone, undefined);
+    quickNode.emit('animationend');
+    assert.equal(quickNode.dataset.motionDone, '1');
+    // Later switch turns on wsMorph=1 with 2000ms -> existing quickNode stays frozen
+    dataset.wsMorph = '1';
+    props.set('--agy-ws-duration', '2000ms');
+    lockChromeEnterPace(quickNode as unknown as HTMLElement);
+    assert.equal(quickNode.dataset.chromePace, 'quick');
+    assert.equal(quickNode._props.get('--agy-chrome-dur'), undefined);
+    // Brand-new node mounted during active switch freezes 90% of 2000ms = 1800ms & slide mode
+    const switchNode = makeFakeEl();
+    lockChromeEnterPace(switchNode as unknown as HTMLElement);
+    assert.equal(switchNode.dataset.chromePace, 'switch');
+    assert.equal(switchNode.dataset.motionAnim, 'slide');
+    assert.equal(switchNode._props.get('--agy-chrome-dur'), '1800ms');
+    // Changing preset to fade and duration to 350ms later must not mutate switchNode
+    dataset.wsTransition = 'fade';
+    props.set('--agy-ws-duration', '350ms');
+    lockChromeEnterPace(switchNode as unknown as HTMLElement);
+    assert.equal(switchNode.dataset.motionAnim, 'slide');
+    assert.equal(switchNode._props.get('--agy-chrome-dur'), '1800ms');
+    // New node mounted under fade + 350ms freezes fade mode & 315ms
+    const fadeSwitchNode = makeFakeEl();
+    lockChromeEnterPace(fadeSwitchNode as unknown as HTMLElement);
+    assert.equal(fadeSwitchNode.dataset.motionAnim, 'fade');
+    assert.equal(fadeSwitchNode._props.get('--agy-chrome-dur'), '315ms');
+    // Control, item, and icon-pop helpers also lock per-mount fade/none semantics
+    const fadeControl = makeFakeEl();
+    lockControlEnterPace(fadeControl as unknown as HTMLElement);
+    assert.equal(fadeControl.dataset.motionAnim, 'fade');
+    const fadeItem = makeFakeEl();
+    lockItemEnterPace(fadeItem as unknown as HTMLElement);
+    assert.equal(fadeItem.dataset.motionAnim, 'fade');
+    assert.equal(fadeItem._props.get('--agy-item-dur'), '298ms');
+    const fadeIcon = makeFakeEl();
+    lockIconPopPace(fadeIcon as unknown as SVGElement);
+    assert.equal(fadeIcon.dataset.motionAnim, 'none');
+    dataset.wsTransition = 'none';
+    const noneChrome = makeFakeEl();
+    lockChromeEnterPace(noneChrome as unknown as HTMLElement);
+    assert.equal(noneChrome.dataset.chromePace, 'none');
+    assert.equal(noneChrome.dataset.motionAnim, 'none');
+    delete dataset.wsMorph;
+    delete dataset.wsTransition;
+  } finally {
+    if (prevGlobalDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevGlobalDoc;
+    if (prevGlobalWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevGlobalWin;
+  }
+
+  // 2) CSS & component guards for R08 & R09
+  const cssSource = (await fs.readFile(path.resolve('client/index.css'), 'utf8')).replace(/\r\n/g, '\n');
+  const normModalSource = modalSource.replace(/\r\n/g, '\n');
+  assert.ok(cssSource.includes('pointer-events: none;'));
+  assert.ok(cssSource.includes('@property --agy-ripple-r'));
+  assert.ok(cssSource.includes('@keyframes agy-ripple-reveal-r'));
+  assert.ok(cssSource.includes('transparent calc(var(--agy-ripple-r) - 0.5px)'));
+  assert.ok(cssSource.includes('clip-path: circle(var(--agy-ripple-r) at var(--agy-ripple-x, 50%) var(--agy-ripple-y, 50%));'));
+  assert.ok(cssSource.includes('html[data-vt-kind="workspace"],\nhtml[data-vt-kind="workspace-ripple"] {\n  view-transition-name: none;\n}'));
+  assert.ok(cssSource.includes('html[data-ws-transition="fade"] .agy-stage-enter'));
+  assert.ok(cssSource.includes('.agy-ws-preview-stage *'));
+  assert.ok(appSource.includes("const vtEnabled = style !== 'none' && !overlayBlocking;"));
+  assert.ok(appSource.includes('useChatOverlayGuard(hasBlockingOverlayOpen);'));
+  assert.ok(appSource.includes('hasActiveChatOverlay()'));
+  const overlayTopBarSource = await fs.readFile(path.resolve('client/components/TopBar.tsx'), 'utf8');
+  assert.ok(overlayTopBarSource.includes('const hasContextUsage = Boolean(contextUsage && contextUsage.size > 0);'));
+  assert.ok(overlayTopBarSource.includes('const ctxPopoverVisible = ctxPopoverOpen && hasContextUsage;'));
+  assert.ok(overlayTopBarSource.includes('infoPopoverOpen || soundPopoverOpen || ctxPopoverVisible || themePopoverOpen || logoutModalOpen'));
+  assert.ok(overlayTopBarSource.includes('{ctxPopoverVisible &&'));
+  assert.ok(overlayTopBarSource.includes('setCtxPopoverOpen(false);\n    setCtxPopoverPos(null);\n  }, [sessionId]);') || overlayTopBarSource.replace(/\r\n/g, '\n').includes('setCtxPopoverOpen(false);\n    setCtxPopoverPos(null);\n  }, [sessionId]);'));
+  const overlayComposerSource = await fs.readFile(path.resolve('client/components/Composer.tsx'), 'utf8');
+  assert.ok(overlayComposerSource.includes('useChatOverlayGuard('));
+  const overlayCustomSelectSource = await fs.readFile(path.resolve('client/components/CustomSelect.tsx'), 'utf8');
+  assert.ok(overlayCustomSelectSource.includes('useChatOverlayGuard(open)'));
+  const overlayMermaidSource = await fs.readFile(path.resolve('client/components/MermaidBlock.tsx'), 'utf8');
+  assert.ok(overlayMermaidSource.includes('const fullscreenVisible = fullscreenOpen && Boolean(svg);'));
+  assert.ok(overlayMermaidSource.includes('useChatOverlayGuard(fullscreenVisible)'));
+  assert.ok(appSource.includes('if (commitState() === false) {'));
+  assert.ok(appSource.includes('if (!committed) return false;'));
+  assert.ok(hookSource.includes('if (openRequestIdRef.current !== reqId) return false;'));
+  assert.ok(normModalSource.includes('const animatePreview = wsPreview.playing && !prefersReducedMotion'));
+  assert.ok(normModalSource.includes('data-vt-captured="false"\n                          className="agy-ws-curtain-sweep"'));
+
   const sidebarSource = await fs.readFile(path.resolve('client/components/Sidebar.tsx'), 'utf8');
+  assert.ok(sidebarSource.includes('const effectiveActiveId = pendingSessionId ?? activeSessionId;'));
   assert.ok(sidebarSource.includes('resolveWorkspaceAccentBindingKey(workspaceAccents, ws, workspaces)'));
+  // Restored smooth live-DOM chrome transitions (TopBar / Composer / Sidebar) while html stays opted out of root VT
+  assert.ok(cssSource.includes('.agy-chrome-in {\n  animation: agy-chrome-in var(--agy-chrome-dur, 180ms) ease-out both;\n}'));
+  assert.ok(cssSource.includes('.agy-chrome-in[data-motion-anim="fade"] {\n  animation-name: agy-fade-in;\n}'));
+  assert.ok(!cssSource.includes('html[data-ws-morph="1"] .agy-chrome-in'));
+  assert.ok(!cssSource.includes('html[data-ws-transition="fade"] .agy-chrome-in'));
+  assert.ok(!cssSource.includes('html[data-ws-transition="fade"] .agy-item-in'));
+  assert.ok(cssSource.includes('[data-motion-anim="none"],\n[data-motion-done="1"] {\n  animation: none !important;\n}'));
+  assert.ok(cssSource.includes('.agy-control-in {\n  animation: agy-control-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;\n}'));
+  assert.ok(cssSource.includes('.agy-control-in[data-motion-anim="fade"] {'));
+  assert.ok(cssSource.includes('html[data-ws-transition="none"] .agy-chrome-in,'));
+  assert.ok(cssSource.includes('html[data-ws-transition="none"] .agy-control-in,'));
+  assert.ok(cssSource.includes('html[data-ws-morph="1"] .agy-sidebar svg,'));
+  assert.ok(cssSource.includes('html[data-ws-morph="1"] .agy-sidebar .agy-ws-accent-swatch,'));
+  assert.ok(cssSource.includes('html[data-ws-morph="1"] .agy-composer button,'));
+  assert.ok(cssSource.includes('transition-property: color, background-color, border-color, box-shadow, opacity, transform, border-radius !important;'));
+  assert.ok(cssSource.includes('150ms,\n    160ms,\n    160ms !important;'));
+  assert.ok(cssSource.includes('::view-transition-old(agy-ws-curtain) {\n  display: none;'));
+  assert.ok(cssSource.includes('::view-transition-old(agy-ws-ripple) {\n  display: none;'));
+  assert.ok(!overlayTopBarSource.includes('supportsViewTransition'));
+  assert.ok(overlayTopBarSource.includes('ref={lockChromeEnterPace}'));
+  assert.ok(overlayTopBarSource.includes('className="agy-chrome-in block truncate"'));
+  assert.ok(!sidebarSource.includes('supportsViewTransition'));
+  assert.ok(sidebarSource.includes('ref={lockChromeEnterPace}'));
+  assert.ok(sidebarSource.includes('agy-ws-accent-swatch'));
+  assert.ok(sidebarSource.includes('className="agy-icon-pop h-4 w-4"'));
+  assert.ok(overlayCustomSelectSource.includes('ref={lockChromeEnterPace}'));
+  assert.ok(overlayCustomSelectSource.includes('className="agy-chrome-in min-w-0 truncate"'));
+  assert.ok(overlayComposerSource.includes('className="agy-control-in flex h-8 items-center gap-1 rounded-full bg-rose-600'));
+  assert.ok(appSource.includes('setDraftEnteredViaVt(willUseVt);'));
+  const chatAreaSource = await fs.readFile(path.resolve('client/components/ChatArea.tsx'), 'utf8');
+  assert.ok(chatAreaSource.includes('const animateDraftRecentCards = !draftEnteredViaVt || nextAnimateCards;'));
   assert.ok(sidebarSource.includes('专属色标：'));
 
   // P2-01 (20261214_06): Workspace switch in「当前项目」MUST clear stale sessions & guard visibleSessions
