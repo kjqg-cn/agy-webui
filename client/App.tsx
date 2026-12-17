@@ -13,13 +13,15 @@ import { ChatArea, type ChatJumpTarget } from './components/ChatArea';
 import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
-import { GitDrawer, type GitDrawerTargetFile } from './components/GitDrawer';
+import type { GitDrawerTargetFile } from './components/GitDrawer';
 import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightbox';
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
 import { PromptSnippetsModal } from './components/PromptSnippetsModal';
-import { SessionOutlineDrawer } from './components/SessionOutlineDrawer';
+import { RightWorkspacePanel } from './components/RightWorkspacePanel';
+import type { SessionNavigatorModeRequest } from './components/SessionOutlineDrawer';
+import type { WorkspaceFileQueryRequest } from './components/WorkspaceFileTreePane';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
@@ -27,6 +29,13 @@ import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
+import {
+  readStoredWorkspacePanelTab,
+  readStoredWorkspacePanelWide,
+  writeStoredWorkspacePanelTab,
+  writeStoredWorkspacePanelWide,
+  type WorkspacePanelTab,
+} from './lib/workspacePanel';
 import {
   applyAppearanceToDocument,
   buildCssPreviewConfirmSaveInput,
@@ -106,11 +115,16 @@ function isElementClippedOutsideView(el: HTMLElement): boolean {
 export default function App() {
   const ui = useAgyWebUI();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
-  const [gitDrawerMounted, setGitDrawerMounted] = useState(false);
+  const [workspacePanelOpen, setWorkspacePanelOpen] = useState(false);
+  const [workspacePanelTab, setWorkspacePanelTab] = useState<WorkspacePanelTab>(readStoredWorkspacePanelTab);
+  const [workspacePanelWide, setWorkspacePanelWide] = useState<boolean>(readStoredWorkspacePanelWide);
   const [gitTargetFile, setGitTargetFile] = useState<GitDrawerTargetFile | null>(null);
   const gitTargetSeqRef = useRef(0);
-  const [outlineDrawerOpen, setOutlineDrawerOpen] = useState(false);
+  const [outlineModeReq, setOutlineModeReq] = useState<SessionNavigatorModeRequest | null>(null);
+  const outlineModeSeqRef = useRef(0);
+  const [fileQueryReq, setFileQueryReq] = useState<WorkspaceFileQueryRequest | null>(null);
+  const fileQuerySeqRef = useRef(0);
+  const workspacePanelStateRef = useRef({ open: false, tab: workspacePanelTab });
   const [chatJumpTarget, setChatJumpTarget] = useState<ChatJumpTarget | null>(null);
   const [activeJumpMessageId, setActiveJumpMessageId] = useState<string | null>(null);
   const [jumpingMessageId, setJumpingMessageId] = useState<string | null>(null);
@@ -158,7 +172,6 @@ export default function App() {
   const openFilePreview = React.useCallback(
     (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
       clearFileReturnFlash();
-      setOutlineDrawerOpen(false);
       fileReturnTargetRef.current = sourceEl ?? null;
       setFileDrawerMounted(true);
       setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
@@ -166,33 +179,89 @@ export default function App() {
     [clearFileReturnFlash]
   );
   const refreshGitStatus = ui.refreshGitStatus;
+  const setWorkspacePanelSync = React.useCallback((open: boolean, tab?: WorkspacePanelTab) => {
+    const nextTab = tab ?? workspacePanelStateRef.current.tab;
+    workspacePanelStateRef.current = { open, tab: nextTab };
+    setWorkspacePanelOpen(open);
+    if (tab !== undefined) {
+      setWorkspacePanelTab(tab);
+      writeStoredWorkspacePanelTab(tab);
+    }
+  }, []);
+
+  const selectWorkspacePanelTab = React.useCallback(
+    (tab: WorkspacePanelTab) => {
+      setWorkspacePanelSync(workspacePanelStateRef.current.open, tab);
+      if (tab === 'git') {
+        const cwd = activeCwdRef.current;
+        if (cwd) void refreshGitStatus(cwd);
+      }
+    },
+    [refreshGitStatus, setWorkspacePanelSync]
+  );
+
+  const openWorkspacePanel = React.useCallback(
+    (tab: WorkspacePanelTab, opts?: { outlineMode?: 'outline' | 'search'; query?: string }) => {
+      setJumpError(null);
+      if (tab === 'files' && opts?.query !== undefined) {
+        fileQuerySeqRef.current += 1;
+        setFileQueryReq({ query: opts.query, seq: fileQuerySeqRef.current });
+      }
+      if (tab === 'outline' && (opts?.outlineMode || opts?.query !== undefined)) {
+        outlineModeSeqRef.current += 1;
+        setOutlineModeReq({
+          mode: opts?.outlineMode || 'outline',
+          query: opts?.query,
+          seq: outlineModeSeqRef.current,
+        });
+      }
+      if (tab === 'git') {
+        const cwd = activeCwdRef.current;
+        if (cwd) void refreshGitStatus(cwd);
+      }
+      setWorkspacePanelSync(true, tab);
+    },
+    [refreshGitStatus, setWorkspacePanelSync]
+  );
+
   const openGitDrawer = React.useCallback(
     (filePath?: string) => {
       const cwd = activeCwdRef.current;
+      // Clicking the TopBar Git branch button while Git tab is already open toggles the panel closed
+      if (!filePath && workspacePanelStateRef.current.open && workspacePanelStateRef.current.tab === 'git') {
+        setWorkspacePanelSync(false);
+        return;
+      }
       if (cwd) void refreshGitStatus(cwd);
-      setOutlineDrawerOpen(false);
       gitTargetSeqRef.current += 1;
       setGitTargetFile({ path: filePath || null, seq: gitTargetSeqRef.current });
-      setGitDrawerMounted(true);
-      setGitDrawerOpen(true);
+      setWorkspacePanelSync(true, 'git');
     },
-    [refreshGitStatus]
+    [refreshGitStatus, setWorkspacePanelSync]
   );
-  const closeGitDrawer = React.useCallback(() => {
-    setGitDrawerOpen(false);
-  }, []);
-  const toggleOutlineDrawer = React.useCallback(() => {
-    setOutlineDrawerOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        setGitDrawerOpen(false);
-        setJumpError(null);
+
+  const toggleWorkspacePanel = React.useCallback(() => {
+    const nextOpen = !workspacePanelStateRef.current.open;
+    if (nextOpen) {
+      setJumpError(null);
+      if (workspacePanelStateRef.current.tab === 'git') {
+        const cwd = activeCwdRef.current;
+        if (cwd) void refreshGitStatus(cwd);
       }
+    }
+    setWorkspacePanelSync(nextOpen);
+  }, [refreshGitStatus, setWorkspacePanelSync]);
+
+  const closeWorkspacePanel = React.useCallback(() => {
+    setWorkspacePanelSync(false);
+  }, [setWorkspacePanelSync]);
+
+  const toggleWorkspacePanelWide = React.useCallback(() => {
+    setWorkspacePanelWide((prev) => {
+      const next = !prev;
+      writeStoredWorkspacePanelWide(next);
       return next;
     });
-  }, []);
-  const closeOutlineDrawer = React.useCallback(() => {
-    setOutlineDrawerOpen(false);
   }, []);
   const loadMessagesUntil = ui.loadMessagesUntil;
   const returnToLatest = ui.returnToLatest;
@@ -236,10 +305,10 @@ export default function App() {
       }
       // Mobile (< lg): auto-close drawer so jumped message is immediately visible; desktop stays open for rapid browsing
       if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-        setOutlineDrawerOpen(false);
+        setWorkspacePanelSync(false);
       }
     },
-    [loadMessagesUntil]
+    [loadMessagesUntil, setWorkspacePanelSync]
   );
   const closeFilePreview = React.useCallback(() => {
     setFilePreviewReq(null);
@@ -313,15 +382,16 @@ export default function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
-  const hasBlockingOverlayOpen =
-    (sidebarOpen && isMobileViewport) ||
-    (outlineDrawerOpen && Boolean(ui.activeSession) && isMobileViewport) ||
+  const hasTopOverlayOverPanel =
     appearanceModalOpen ||
     Boolean(ui.infoModalTab) ||
     snippetsModalOpen ||
     Boolean(filePreviewReq) ||
-    Boolean(previewImage) ||
-    gitDrawerOpen;
+    Boolean(previewImage);
+  const hasBlockingOverlayOpen =
+    (sidebarOpen && isMobileViewport) ||
+    (workspacePanelOpen && isMobileViewport) ||
+    hasTopOverlayOverPanel;
   useChatOverlayGuard(hasBlockingOverlayOpen);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -762,8 +832,9 @@ export default function App() {
   useEffect(() => {
     if (!ui.authenticated) {
       setSnippetsModalOpen(false);
+      setWorkspacePanelSync(false);
     }
-  }, [ui.authenticated]);
+  }, [ui.authenticated, setWorkspacePanelSync]);
 
   const activeSessionId = ui.activeSession?.sessionId || null;
   const activeSessionMessages = ui.activeSession?.messages;
@@ -781,9 +852,6 @@ export default function App() {
     setActiveJumpMessageId(null);
     setJumpingMessageId(null);
     setJumpError(null);
-    if (!activeSessionId) {
-      setOutlineDrawerOpen(false);
-    }
   }, [activeSessionId]);
 
   const sidebarBadgeCounts = useMemo(() => {
@@ -1138,7 +1206,8 @@ export default function App() {
           backgroundRunningCount={sidebarBadgeCounts.backgroundRunningCount}
           unreadCompletedCount={sidebarBadgeCounts.unreadCompletedCount}
           unreadFailedCount={sidebarBadgeCounts.unreadFailedCount}
-          outlineDrawerOpen={outlineDrawerOpen}
+          workspacePanelOpen={workspacePanelOpen}
+          workspacePanelTab={workspacePanelTab}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onChangeColorMode={handleQuickChangeColorMode}
           onChangeThemePreset={handleQuickChangePreset}
@@ -1150,7 +1219,7 @@ export default function App() {
           onChangeSoundVolume={ui.setSoundVolume}
           onChangeDesktopNotificationsEnabled={ui.setDesktopNotificationsEnabled}
           onOpenGitDrawer={() => openGitDrawer()}
-          onToggleOutlineDrawer={toggleOutlineDrawer}
+          onToggleWorkspacePanel={toggleWorkspacePanel}
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
@@ -1332,6 +1401,7 @@ export default function App() {
               onSetConfig={ui.setConfigOption}
               onSetMode={ui.setMode}
               onOpenResume={handleOpenResume}
+              onOpenWorkspacePanel={openWorkspacePanel}
               onPreviewImage={setPreviewImage}
               onOpenFile={openFilePreview}
               onError={ui.showError}
@@ -1339,33 +1409,37 @@ export default function App() {
             />
           </div>
 
-          <SessionOutlineDrawer
-            open={outlineDrawerOpen && Boolean(activeSessionId)}
-            sessionId={activeSessionId}
+          <RightWorkspacePanel
+            open={workspacePanelOpen}
+            activeTab={workspacePanelTab}
+            wide={workspacePanelWide}
+            isMobileOverlay={isMobileViewport}
+            hasTopOverlay={hasTopOverlayOverPanel}
             cwd={activeCwd}
+            workspaceName={selectedWorkspaceName}
+            sessionId={activeSessionId}
             totalMessages={ui.activeSession?.totalMessages ?? ui.activeSession?.messages.length ?? 0}
             loadedMessageIds={loadedMessageIds}
             activeJumpMessageId={activeJumpMessageId}
             jumpingMessageId={jumpingMessageId}
             jumpError={jumpError}
+            outlineModeReq={outlineModeReq}
+            fileQueryReq={fileQueryReq}
+            gitStatus={ui.gitStatus}
+            gitTargetFile={gitTargetFile}
+            onSelectTab={selectWorkspacePanelTab}
+            onToggleWide={toggleWorkspacePanelWide}
             onJumpToMessage={(msgId) => void handleJumpToMessage(msgId)}
-            onClose={closeOutlineDrawer}
+            onRefreshGitStatus={() => {
+              if (activeCwd) void ui.refreshGitStatus(activeCwd);
+            }}
+            onOpenFile={openFilePreview}
+            onPreviewImage={setPreviewImage}
+            onOpenGitDiff={openGitDrawer}
+            onClose={closeWorkspacePanel}
           />
         </div>
       </main>
-
-      {gitDrawerMounted && (
-        <GitDrawer
-          open={gitDrawerOpen}
-          cwd={activeCwd}
-          gitStatus={ui.gitStatus}
-          targetFile={gitTargetFile}
-          onRefreshStatus={() => {
-            if (activeCwd) void ui.refreshGitStatus(activeCwd);
-          }}
-          onClose={closeGitDrawer}
-        />
-      )}
 
       {fileDrawerMounted && (
         <FileViewerDrawer

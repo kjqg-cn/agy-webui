@@ -25,6 +25,7 @@ import type {
   UpdateJobStatus,
   UpdateStartResponse,
   UsageSummary,
+  WorkspaceTreeResponse,
 } from '@shared/protocol';
 
 export class ApiError extends Error {
@@ -498,9 +499,27 @@ export const api = {
     if (file) params.set('file', file);
     return fetchJson<{ diff: string; stagedDiff: string }>(`/api/workspaces/git/diff?${params.toString()}`);
   },
-  searchFiles: (cwd: string, q: string) => {
+  searchFiles: (cwd: string, q: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ cwd, q });
-    return fetchJson<{ files: string[] }>(`/api/workspaces/files?${params.toString()}`);
+    return fetchJson<{ files: string[] }>(
+      `/api/workspaces/files?${params.toString()}`,
+      signal ? { signal } : undefined
+    );
+  },
+  getWorkspaceTree: (
+    cwd: string,
+    dir = '',
+    opts?: { limit?: number; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams({ cwd });
+    if (dir) params.set('dir', dir);
+    if (typeof opts?.limit === 'number' && opts.limit > 0) {
+      params.set('limit', String(opts.limit));
+    }
+    return fetchJson<WorkspaceTreeResponse>(
+      `/api/workspaces/tree?${params.toString()}`,
+      opts?.signal ? { signal: opts.signal } : undefined
+    );
   },
   getFilePreview: (filePath: string, cwd?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ path: filePath });

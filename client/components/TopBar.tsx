@@ -7,13 +7,13 @@ import {
   Copy,
   FolderGit2,
   GitBranch,
-  ListTree,
   Loader2,
   LogOut,
   Menu,
   Monitor,
   Moon,
   Palette,
+  PanelRight,
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
@@ -41,6 +41,7 @@ import {
   type NotificationVolume,
 } from '../lib/format';
 import { lockChromeEnterPace, THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
+import type { WorkspacePanelTab } from '../lib/workspacePanel';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
 const VOLUME_OPTIONS: ReadonlyArray<{ value: NotificationVolume; label: string }> = [
@@ -84,7 +85,8 @@ interface TopBarProps {
   backgroundRunningCount?: number;
   unreadCompletedCount?: number;
   unreadFailedCount?: number;
-  outlineDrawerOpen?: boolean;
+  workspacePanelOpen?: boolean;
+  workspacePanelTab?: WorkspacePanelTab;
   onToggleSidebar: () => void;
   onChangeColorMode: (mode: ColorModePreference, origin?: { x: number; y: number }) => void;
   onChangeThemePreset: (preset: ThemePresetId, origin?: { x: number; y: number }) => void;
@@ -93,7 +95,7 @@ interface TopBarProps {
   onChangeSoundVolume: (volume: NotificationVolume) => void;
   onChangeDesktopNotificationsEnabled: (enabled: boolean) => void;
   onOpenGitDrawer: () => void;
-  onToggleOutlineDrawer?: () => void;
+  onToggleWorkspacePanel?: () => void;
   onOpenInfoModal: (tab: InfoModalTab) => void;
   onRefreshUsage: () => void;
   onSyncSession: () => void;
@@ -125,7 +127,8 @@ export function TopBar({
   backgroundRunningCount = 0,
   unreadCompletedCount = 0,
   unreadFailedCount = 0,
-  outlineDrawerOpen = false,
+  workspacePanelOpen = false,
+  workspacePanelTab = 'files',
   onToggleSidebar,
   onChangeColorMode,
   onChangeThemePreset,
@@ -134,7 +137,7 @@ export function TopBar({
   onChangeSoundVolume,
   onChangeDesktopNotificationsEnabled,
   onOpenGitDrawer,
-  onToggleOutlineDrawer,
+  onToggleWorkspacePanel,
   onOpenInfoModal,
   onRefreshUsage,
   onSyncSession,
@@ -585,14 +588,25 @@ export function TopBar({
             <RefreshCw className={`h-3.5 w-3.5 ${usageLoading ? 'animate-spin' : ''}`} />
           </button>
 
-          {/* Git Status / Diff Drawer Button */}
+          {/* Git Status / Diff Panel Button */}
           {gitStatus?.isRepo && (
             <button
               key={selectedWorkspacePath || gitStatus.branch || 'git'}
               ref={lockChromeEnterPace}
               type="button"
-              onClick={onOpenGitDrawer}
-              className="agy-chrome-in flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+              onClick={() => {
+                closeInfoPopover();
+                closeCtxPopover();
+                closeSoundPopover();
+                closeThemePopover();
+                onOpenGitDrawer();
+              }}
+              aria-expanded={workspacePanelOpen && workspacePanelTab === 'git'}
+              className={`agy-chrome-in flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                workspacePanelOpen && workspacePanelTab === 'git'
+                  ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/15 dark:text-sky-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200'
+              }`}
               title="查看 Git 状态与代码 Diff"
             >
               <GitBranch className="h-3.5 w-3.5 text-sky-500" />
@@ -605,8 +619,8 @@ export function TopBar({
             </button>
           )}
 
-          {/* Session Turn Outline & Cross-page Search Drawer Button */}
-          {sessionId && onToggleOutlineDrawer && (
+          {/* Unified Right Workspace Panel Button (File Tree / Outline & Search / Git) */}
+          {onToggleWorkspacePanel && (
             <button
               ref={lockChromeEnterPace}
               type="button"
@@ -615,18 +629,18 @@ export function TopBar({
                 closeCtxPopover();
                 closeSoundPopover();
                 closeThemePopover();
-                onToggleOutlineDrawer();
+                onToggleWorkspacePanel();
               }}
               className={`agy-chrome-in flex h-8 w-8 items-center justify-center rounded-lg transition ${
-                outlineDrawerOpen
+                workspacePanelOpen
                   ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
                   : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
               }`}
-              title="提问目录与会话内搜索"
-              aria-label="提问目录与会话内搜索"
-              aria-expanded={outlineDrawerOpen}
+              title="工作区面板（文件树 / 目录与搜索 / Git）"
+              aria-label="工作区面板"
+              aria-expanded={workspacePanelOpen}
             >
-              <ListTree className="h-4 w-4" />
+              <PanelRight className="h-4 w-4" />
             </button>
           )}
 

@@ -313,6 +313,10 @@ html[data-ws-morph="1"] .agy-sidebar span,
 html[data-ws-morph="1"] .agy-sidebar svg,
 html[data-ws-morph="1"] .agy-sidebar input,
 html[data-ws-morph="1"] .agy-sidebar .agy-ws-accent-swatch,
+html[data-ws-morph="1"] .agy-workspace-panel button,
+html[data-ws-morph="1"] .agy-workspace-panel span,
+html[data-ws-morph="1"] .agy-workspace-panel svg,
+html[data-ws-morph="1"] .agy-workspace-panel input,
 html[data-ws-morph="1"] .agy-topbar button,
 html[data-ws-morph="1"] .agy-topbar span,
 html[data-ws-morph="1"] .agy-topbar svg,
@@ -387,6 +391,10 @@ html[data-ws-morph="1"] .agy-composer-box {
   html[data-ws-morph="1"] .agy-sidebar svg,
   html[data-ws-morph="1"] .agy-sidebar input,
   html[data-ws-morph="1"] .agy-sidebar .agy-ws-accent-swatch,
+  html[data-ws-morph="1"] .agy-workspace-panel button,
+  html[data-ws-morph="1"] .agy-workspace-panel span,
+  html[data-ws-morph="1"] .agy-workspace-panel svg,
+  html[data-ws-morph="1"] .agy-workspace-panel input,
   html[data-ws-morph="1"] .agy-topbar button,
   html[data-ws-morph="1"] .agy-topbar span,
   html[data-ws-morph="1"] .agy-topbar svg,
@@ -777,8 +785,10 @@ html.dark {
 /* Custom token surface overrides (activated only when --agy-surface / --agy-bg are set by presets or custom tokens) */
 html[data-theme-preset="paper"]:not(.dark) .agy-topbar,
 html[data-theme-preset="paper"]:not(.dark) .agy-composer,
+html[data-theme-preset="paper"]:not(.dark) .agy-workspace-panel,
 html[data-theme-preset="terminal"]:not(.dark) .agy-topbar,
-html[data-theme-preset="terminal"]:not(.dark) .agy-composer {
+html[data-theme-preset="terminal"]:not(.dark) .agy-composer,
+html[data-theme-preset="terminal"]:not(.dark) .agy-workspace-panel {
   background-color: var(--agy-surface);
 }
 
@@ -865,7 +875,8 @@ html.dark[data-theme-preset="terminal"] {
 
 html[data-theme-preset="terminal"] .agy-chat-column,
 html[data-theme-preset="terminal"] .agy-composer-box,
-html[data-theme-preset="terminal"] .agy-sidebar {
+html[data-theme-preset="terminal"] .agy-sidebar,
+html[data-theme-preset="terminal"] .agy-workspace-panel {
   font-family: var(--font-mono);
 }
 
@@ -931,19 +942,22 @@ html.dark[data-theme-preset="aura"] .agy-app-shell {
 
 html[data-theme-preset="aura"] .agy-topbar,
 html[data-theme-preset="aura"] .agy-composer,
-html[data-theme-preset="aura"] .agy-sidebar {
+html[data-theme-preset="aura"] .agy-sidebar,
+html[data-theme-preset="aura"] .agy-workspace-panel {
   backdrop-filter: blur(14px);
 }
 
 html[data-theme-preset="aura"]:not(.dark) .agy-topbar,
 html[data-theme-preset="aura"]:not(.dark) .agy-composer,
-html[data-theme-preset="aura"]:not(.dark) .agy-sidebar {
+html[data-theme-preset="aura"]:not(.dark) .agy-sidebar,
+html[data-theme-preset="aura"]:not(.dark) .agy-workspace-panel {
   background-color: rgba(255, 255, 255, 0.78);
 }
 
 html.dark[data-theme-preset="aura"] .agy-topbar,
 html.dark[data-theme-preset="aura"] .agy-composer,
-html.dark[data-theme-preset="aura"] .agy-sidebar {
+html.dark[data-theme-preset="aura"] .agy-sidebar,
+html.dark[data-theme-preset="aura"] .agy-workspace-panel {
   background-color: rgba(13, 20, 40, 0.78);
 }
 

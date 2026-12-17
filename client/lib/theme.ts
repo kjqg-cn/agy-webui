@@ -176,6 +176,7 @@ html[data-workspace="工作区名"]
 .agy-app-shell   /* 应用主容器 */
 .agy-topbar      /* 顶部状态栏 */
 .agy-sidebar     /* 左侧会话栏 */
+.agy-workspace-panel /* 右侧工作区面板 */
 .agy-chat        /* 对话滚动区 */
 .agy-chat-column /* 对话内容列 */
 .agy-msg-user    /* 用户消息气泡 */
@@ -703,7 +704,7 @@ export function buildCustomTokensCss(tokens: CustomThemeTokens): string {
     }
     if (tokens.light.surface) {
       blocks.push(
-        `${lightSelector} .agy-topbar, ${lightSelector} .agy-composer, ${lightSelector} .agy-sidebar { background-color: ${tokens.light.surface}; }`
+        `${lightSelector} .agy-topbar, ${lightSelector} .agy-composer, ${lightSelector} .agy-sidebar, ${lightSelector} .agy-workspace-panel { background-color: ${tokens.light.surface}; }`
       );
     }
   }
@@ -717,7 +718,7 @@ export function buildCustomTokensCss(tokens: CustomThemeTokens): string {
     }
     if (tokens.dark.surface) {
       blocks.push(
-        `${darkSelector} .agy-topbar, ${darkSelector} .agy-composer, ${darkSelector} .agy-sidebar { background-color: ${tokens.dark.surface}; }`
+        `${darkSelector} .agy-topbar, ${darkSelector} .agy-composer, ${darkSelector} .agy-sidebar, ${darkSelector} .agy-workspace-panel { background-color: ${tokens.dark.surface}; }`
       );
     }
   }
@@ -923,6 +924,10 @@ export function acquireChatOverlayLock(): () => void {
 
 export function hasActiveChatOverlay(): boolean {
   return activeChatOverlayTokens.size > 0;
+}
+
+export function getActiveChatOverlayCount(): number {
+  return activeChatOverlayTokens.size;
 }
 
 function readCurrentWsDurationMs(root: HTMLElement | null): number {

@@ -29,6 +29,7 @@ import type {
 import type { PromptSendStage } from '../hooks/useAgyWebUI';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import { lockControlEnterPace } from '../lib/theme';
+import { parseLocalPanelSlashCommand, type WorkspacePanelTab } from '../lib/workspacePanel';
 import { api } from '../lib/api';
 import { computeComposerPopoverMaxHeight } from '../lib/chatScroll';
 import {
@@ -72,6 +73,10 @@ interface ComposerProps {
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
   onOpenResume: () => void;
+  onOpenWorkspacePanel?: (
+    tab: WorkspacePanelTab,
+    opts?: { outlineMode?: 'outline' | 'search'; query?: string }
+  ) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
@@ -251,6 +256,7 @@ export function Composer({
   onSetConfig,
   onSetMode,
   onOpenResume,
+  onOpenWorkspacePanel,
   onPreviewImage,
   onOpenFile,
   onError,
@@ -636,15 +642,29 @@ export function Composer({
     detectMention(val, e.target.selectionStart ?? val.length);
   };
 
+  const tryHandleLocalPanelSlash = (rawCommand: string): boolean => {
+    const action = parseLocalPanelSlashCommand(rawCommand);
+    if (!action) return false;
+    if (action.kind === 'resume') {
+      onOpenResume();
+      return true;
+    }
+    if (!onOpenWorkspacePanel) return false;
+    onOpenWorkspacePanel(action.tab, {
+      outlineMode: action.outlineMode,
+      query: action.query,
+    });
+    return true;
+  };
+
   const applySlashCommand = (cmd: AcpSlashCommand) => {
     setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     setSlashDismissed(false);
     setQuickMenuOpen(false);
     const trimmedStart = text.trimStart();
     const isSlashInput = trimmedStart.startsWith('/');
-    if (cmd.name === 'resume') {
+    if (tryHandleLocalPanelSlash(`/${cmd.name}`)) {
       if (isSlashInput) setText('');
-      onOpenResume();
       return;
     }
     if (cmd.source === 'webui') {
@@ -665,11 +685,10 @@ export function Composer({
     if (behavior === 'send') {
       if (disabled || submitDisabled) return;
       setQuickMenuOpen(false);
-      if (snippet.content.trim() === '/resume') {
+      if (tryHandleLocalPanelSlash(snippet.content)) {
         setText('');
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
         setSlashDismissed(false);
-        onOpenResume();
         return;
       }
       const clientMessageId = createClientMessageId();
@@ -731,11 +750,10 @@ export function Composer({
     if (disabled || submitDisabled || sending) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
-    if (trimmed === '/resume' && attachments.length === 0) {
+    if (attachments.length === 0 && tryHandleLocalPanelSlash(trimmed)) {
       setText('');
       setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
       setSlashDismissed(false);
-      onOpenResume();
       return;
     }
     const payloadText = text;
@@ -822,7 +840,8 @@ export function Composer({
       }
     }
 
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && (activeMention || matchedCommands.length > 0)) {
+      e.preventDefault();
       setActiveMention(null);
       setSlashDismissed(true);
       return;

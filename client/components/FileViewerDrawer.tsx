@@ -481,7 +481,7 @@ export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewe
   return (
     <div
       ref={overlayRef}
-      className={`fixed inset-0 z-50 flex justify-end transition-opacity duration-200 ease-out ${
+      className={`fixed inset-0 z-[55] flex justify-end transition-opacity duration-200 ease-out ${
         visible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
       }`}
       aria-hidden={!open}

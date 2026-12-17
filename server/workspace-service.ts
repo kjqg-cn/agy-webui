@@ -3,7 +3,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { FilePreviewResponse, GitStatusSummary, WorkspaceInfo } from '../shared/protocol.js';
+import type {
+  FilePreviewResponse,
+  GitStatusSummary,
+  WorkspaceInfo,
+  WorkspaceTreeEntry,
+  WorkspaceTreeResponse,
+} from '../shared/protocol.js';
 import { loadTrustedWorkspaces, normalizeWorkspacePath, toNativePath, type ServerConfig } from './config.js';
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +41,61 @@ const IGNORED_DIRS = new Set([
   '.vscode',
   'coverage',
 ]);
+
+const TREE_HIDDEN_DIRS = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.next',
+  '.nuxt',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.gradle',
+  '.idea',
+  '.vscode',
+]);
+
+const TREE_DIMMED_DIRS = new Set(['dist', 'build', 'target', 'coverage', 'out', '.cache', '.turbo']);
+
+const DEFAULT_TREE_LIMIT = 300;
+const MAX_TREE_LIMIT = 500;
+const MAX_TREE_SCAN_ENTRIES = 4000;
+
+function isInternalTransientDirName(nameLower: string): boolean {
+  return nameLower.startsWith('.agy-update-') || nameLower.startsWith('.agy-build-');
+}
+
+function hasBlockedTreeSegment(relPosix: string): boolean {
+  if (!relPosix) return false;
+  const parts = relPosix.split('/').filter(Boolean);
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === '.' || lower === '..') return true;
+    if (lower === '.git' || SENSITIVE_PATH_SEGMENTS.has(lower) || isInternalTransientDirName(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasHiddenTreeDirSegment(relPosix: string): boolean {
+  if (!relPosix) return false;
+  const parts = relPosix.split('/').filter(Boolean);
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (TREE_HIDDEN_DIRS.has(lower) || SENSITIVE_PATH_SEGMENTS.has(lower) || isInternalTransientDirName(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSameOrAncestorPath(candidateAncestor: string, targetPath: string): boolean {
+  const rel = path.relative(candidateAncestor, targetPath);
+  return !rel || !isRelativePathOutsideRoot(rel);
+}
 
 function isRelativePathOutsideRoot(rel: string): boolean {
   if (!rel) return false;
@@ -504,7 +565,243 @@ export class WorkspaceService {
       });
     }
 
-    return results.slice(0, limit);
+    const safeResults = results.filter((p) => !isSensitiveFilePath(p));
+    return safeResults.slice(0, limit);
+  }
+
+  async listWorkspaceTree(
+    rawWorkspacePath: string,
+    rawDir = '',
+    limit = DEFAULT_TREE_LIMIT
+  ): Promise<WorkspaceTreeResponse> {
+    const ws = this.assertTrusted(rawWorkspacePath);
+    if (typeof rawDir !== 'string') {
+      throw new WorkspaceError('Invalid directory path', 400);
+    }
+    if (rawDir.includes('\0')) {
+      throw new WorkspaceError('Invalid directory path', 400);
+    }
+    const trimmedDir = rawDir.trim();
+    if (
+      trimmedDir &&
+      (path.isAbsolute(trimmedDir) || (process.platform === 'win32' && /^[A-Za-z]:/.test(trimmedDir)))
+    ) {
+      throw new WorkspaceError('Directory path must be relative to workspace root', 400);
+    }
+
+    const cleanedDir = trimmedDir
+      .replace(/\\/g, '/')
+      .replace(/^\.\/+/, '')
+      .replace(/\/+$/, '');
+    const relInput = cleanedDir === '.' ? '' : cleanedDir;
+
+    if (relInput && hasBlockedTreeSegment(relInput)) {
+      throw new WorkspaceError('出于安全保护，禁止浏览敏感或内部目录', 403);
+    }
+
+    const absDir = relInput ? path.resolve(ws.path, relInput) : ws.path;
+    const relFromWs = path.relative(ws.path, absDir);
+    if (isRelativePathOutsideRoot(relFromWs)) {
+      throw new WorkspaceError('Directory path escapes workspace boundary', 403);
+    }
+
+    const realWsPath = await fs.realpath(ws.path);
+    let realDir: string;
+    try {
+      realDir = await fs.realpath(absDir);
+    } catch {
+      throw new WorkspaceError(`目录不存在或无法访问：${relInput || ws.name}`, 404);
+    }
+
+    const relReal = path.relative(realWsPath, realDir);
+    if (isRelativePathOutsideRoot(relReal)) {
+      throw new WorkspaceError('Directory path escapes workspace boundary', 403);
+    }
+    const relRealPosix = relReal ? relReal.replace(/\\/g, '/') : '';
+    if (relRealPosix && hasBlockedTreeSegment(relRealPosix)) {
+      throw new WorkspaceError('出于安全保护，禁止浏览敏感或内部目录', 403);
+    }
+    // Keep the validated logical workspace-relative path for response `dir` and child `entry.path`
+    // so symlinked directories stay scoped under their logical node instead of colliding with targets.
+    const logicalDirPosix = relInput;
+
+    // Collect realpaths of all ancestor directories along the requested logical path
+    // to reject both single-hop self/ancestor symlinks and multi-hop mutual directory cycles.
+    const ancestorRealPaths = new Set<string>([realWsPath, realDir]);
+    if (logicalDirPosix) {
+      const segments = logicalDirPosix.split('/').filter(Boolean);
+      let curAbs = ws.path;
+      for (const seg of segments) {
+        curAbs = path.join(curAbs, seg);
+        try {
+          ancestorRealPaths.add(await fs.realpath(curAbs));
+        } catch {
+          // ignore transient prefix resolution error; realDir is already verified
+        }
+      }
+    }
+
+    let dirStat;
+    try {
+      dirStat = await fs.stat(realDir);
+    } catch {
+      throw new WorkspaceError(`目录不存在或无法访问：${relInput || ws.name}`, 404);
+    }
+    if (!dirStat.isDirectory()) {
+      throw new WorkspaceError('目标路径不是目录', 400);
+    }
+
+    const clampedLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(MAX_TREE_LIMIT, Math.floor(limit)))
+      : DEFAULT_TREE_LIMIT;
+
+    let dirents;
+    try {
+      dirents = await fs.readdir(realDir, { withFileTypes: true });
+    } catch {
+      throw new WorkspaceError(`无法读取目录内容：${logicalDirPosix || ws.name}`, 403);
+    }
+
+    let scanTruncated = false;
+    const candidates: Array<{
+      entry: WorkspaceTreeEntry;
+      fullPath: string;
+      needsStat: boolean;
+    }> = [];
+
+    let scanned = 0;
+    for (const dirent of dirents) {
+      if (scanned >= MAX_TREE_SCAN_ENTRIES) {
+        scanTruncated = true;
+        break;
+      }
+      scanned += 1;
+
+      const name = dirent.name;
+      if (!name || name === '.' || name === '..') continue;
+      const lower = name.toLowerCase();
+      if (SENSITIVE_PATH_SEGMENTS.has(lower) || lower === '.git' || isInternalTransientDirName(lower)) {
+        continue;
+      }
+
+      const relPath = logicalDirPosix ? `${logicalDirPosix}/${name}` : name;
+      const fullPath = path.join(realDir, name);
+
+      if (dirent.isSymbolicLink()) {
+        // Resolve symlink fail-closed: skip dangling, escaping, cyclic, sensitive, or hidden targets
+        try {
+          const resolved = await fs.realpath(fullPath);
+          const relTarget = path.relative(realWsPath, resolved);
+          if (!relTarget || isRelativePathOutsideRoot(relTarget)) continue;
+          const relTargetPosix = relTarget.replace(/\\/g, '/');
+          if (hasBlockedTreeSegment(relTargetPosix)) continue;
+          const st = await fs.stat(resolved);
+          if (st.isDirectory()) {
+            if (TREE_HIDDEN_DIRS.has(lower) || hasHiddenTreeDirSegment(relTargetPosix)) continue;
+            // Reject directory symlinks/junctions pointing to the current directory or any ancestor (prevents single- & multi-hop cycles)
+            let formsCycle = false;
+            for (const ancestorReal of ancestorRealPaths) {
+              if (isSameOrAncestorPath(resolved, ancestorReal)) {
+                formsCycle = true;
+                break;
+              }
+            }
+            if (formsCycle) continue;
+            const targetBaseLower = path.basename(resolved).toLowerCase();
+            candidates.push({
+              entry: {
+                name,
+                path: relPath,
+                kind: 'dir',
+                ...(TREE_DIMMED_DIRS.has(lower) || TREE_DIMMED_DIRS.has(targetBaseLower) ? { ignored: true } : {}),
+              },
+              fullPath: resolved,
+              needsStat: false,
+            });
+          } else if (st.isFile()) {
+            if (isSensitiveFileName(lower) || isSensitiveFilePath(fullPath) || isSensitiveFilePath(resolved)) {
+              continue;
+            }
+            // Match readWorkspaceImage(), which determines image support from the resolved target extension
+            const targetExt = path.extname(resolved).toLowerCase();
+            candidates.push({
+              entry: {
+                name,
+                path: relPath,
+                kind: 'file',
+                size: st.size,
+                ...(WORKSPACE_IMAGE_MIME_BY_EXT[targetExt] ? { isImage: true } : {}),
+              },
+              fullPath: resolved,
+              needsStat: false,
+            });
+          }
+        } catch {
+          // Dangling or inaccessible symlink: skip silently
+        }
+        continue;
+      }
+
+      if (dirent.isDirectory()) {
+        if (TREE_HIDDEN_DIRS.has(lower)) continue;
+        candidates.push({
+          entry: {
+            name,
+            path: relPath,
+            kind: 'dir',
+            ...(TREE_DIMMED_DIRS.has(lower) ? { ignored: true } : {}),
+          },
+          fullPath,
+          needsStat: false,
+        });
+      } else if (dirent.isFile()) {
+        if (isSensitiveFileName(lower) || isSensitiveFilePath(fullPath)) continue;
+        const ext = path.extname(name).toLowerCase();
+        candidates.push({
+          entry: {
+            name,
+            path: relPath,
+            kind: 'file',
+            ...(WORKSPACE_IMAGE_MIME_BY_EXT[ext] ? { isImage: true } : {}),
+          },
+          fullPath,
+          needsStat: true,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'dir' ? -1 : 1;
+      return a.entry.name.localeCompare(b.entry.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    const totalEntries = candidates.length;
+    const truncated = scanTruncated || totalEntries > clampedLimit;
+    const sliced = candidates.slice(0, clampedLimit);
+
+    // Populate file sizes only for retained entries (bounds disk IO on huge dirs)
+    await Promise.all(
+      sliced.map(async (item) => {
+        if (!item.needsStat) return;
+        try {
+          const st = await fs.lstat(item.fullPath);
+          if (st.isFile()) {
+            item.entry.size = st.size;
+          }
+        } catch {
+          // ignore transient stat failures
+        }
+      })
+    );
+
+    return {
+      cwd: ws.path,
+      workspaceName: ws.name,
+      dir: logicalDirPosix,
+      entries: sliced.map((item) => item.entry),
+      totalEntries,
+      truncated,
+    };
   }
 
   private async listGitFiles(wsPath: string): Promise<string[] | null> {

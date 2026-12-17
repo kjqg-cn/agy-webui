@@ -40,6 +40,29 @@ export interface FilePreviewRequest {
   };
 }
 
+export interface WorkspaceTreeEntry {
+  name: string;
+  /** Workspace-relative POSIX path, e.g. "src/components/App.tsx" */
+  path: string;
+  kind: 'dir' | 'file';
+  /** Byte size for files (omitted for dirs) */
+  size?: number;
+  /** True for build/cache output directories shown dimmed (e.g. dist, coverage) */
+  ignored?: boolean;
+  /** True when the file is a previewable workspace image */
+  isImage?: boolean;
+}
+
+export interface WorkspaceTreeResponse {
+  cwd: string;
+  workspaceName: string;
+  /** Workspace-relative POSIX directory path ("" for workspace root) */
+  dir: string;
+  entries: WorkspaceTreeEntry[];
+  totalEntries: number;
+  truncated: boolean;
+}
+
 export interface AttachmentMeta {
   attachmentId: string;
   kind: 'image' | 'file';
@@ -756,6 +779,9 @@ export class SessionStateVersionTracker {
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
+  { name: 'files', description: '打开右侧项目文件树面板', source: 'webui' },
+  { name: 'outline', description: '打开右侧当前会话提问目录', source: 'webui' },
+  { name: 'search', description: '打开右侧跨分页会话搜索', source: 'webui' },
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
   { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },
   { name: 'config', description: '查看当前 settings.json 配置（已脱敏）', source: 'webui', aliases: ['settings'] },

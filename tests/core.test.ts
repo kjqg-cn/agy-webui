@@ -14,6 +14,18 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  buildTreeGitBadges,
+  formatTreeFileSize,
+  isTreeDirDirty,
+  isWorkspaceImagePath,
+  lookupTreeGitStatus,
+  MAX_RENDER_TREE_DEPTH,
+  mergeFileTreeSearchMatches,
+  parseLocalPanelSlashCommand,
+  parseStoredWorkspacePanelTab,
+  shouldAllowTreeDirectoryRecursion,
+} from '../client/lib/workspacePanel.js';
 import { api, ApiError } from '../client/lib/api.js';
 import {
   computeCenteredScrollLeft,
@@ -135,6 +147,7 @@ import {
   type ClientSessionSnapshot,
 } from '../client/lib/sessionWindow.js';
 import {
+  APPEARANCE_CSS_HOOKS_REFERENCE,
   AppearanceSyncCoordinator,
   applyWorkspaceAccentBinding,
   acquireChatOverlayLock,
@@ -148,6 +161,7 @@ import {
   executeAppearanceRefresh,
   executeAppearanceSave,
   formatWorkspaceAccentDisplay,
+  getActiveChatOverlayCount,
   hasActiveChatOverlay,
   isSafeThemeMode,
   lockChromeEnterPace,
@@ -8696,4 +8710,409 @@ test('useAgyWebUI keeps activeSessionRef / workspace refs strictly synchronous (
   assert.ok(composerSource.includes('if (disabled || submitDisabled || sending) return;'));
   assert.ok(composerSource.includes('disabled={disabled || submitDisabled || sending || (!text.trim() && attachments.length === 0)}'));
   assert.ok(composerSource.includes("disabled={disabled || sending || (submitDisabled && effectiveMode === 'send')}"));
+});
+
+test('P3-1: WorkspaceService.listWorkspaceTree & /api/workspaces/tree enforce trust, sensitive filtering, symlink isolation, and limit truncation', async () => {
+  const baseTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p31-tree-'));
+  const wsDir = path.join(baseTmp, 'repo-demo');
+  const outsideDir = path.join(baseTmp, 'outside-secret');
+  const settingsPath = path.join(baseTmp, 'settings.json');
+  await fs.mkdir(path.join(wsDir, 'src', 'components'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, 'dist'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, 'node_modules', 'pkg'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, '.git'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, '.ssh'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, '.agy-build-stage-1'), { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+
+  await fs.writeFile(path.join(wsDir, 'README.md'), '# Demo\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'logo.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  await fs.writeFile(path.join(wsDir, '.env'), 'SECRET=123\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, '.env.local'), 'TOKEN=456\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, '.env.example'), 'PORT=3080\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'service-account.json'), '{"private_key":"x"}', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'id_rsa'), 'PRIVATE KEY', 'utf8');
+  await fs.writeFile(path.join(wsDir, '.ssh', 'config'), 'Host demo', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'src', 'index.ts'), 'export const ok = true;\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'src', 'components', 'App.tsx'), 'export const App = () => null;\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'src', 'secrets.json'), '{"a":1}', 'utf8');
+  await fs.writeFile(path.join(outsideDir, 'leak.txt'), 'OUTSIDE', 'utf8');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+
+  // Directory junction / symlink cycle tests (Windows junctions work without elevation!)
+  let dirJunctionsCreated = false;
+  await fs.mkdir(path.join(wsDir, 'cycle-a'), { recursive: true });
+  await fs.mkdir(path.join(wsDir, 'cycle-b'), { recursive: true });
+  await fs.writeFile(path.join(wsDir, 'cycle-b', 'leaf.txt'), 'ok', 'utf8');
+  try {
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await fs.symlink(outsideDir, path.join(wsDir, 'escape-dir'), dirLinkType);
+    await fs.symlink(wsDir, path.join(wsDir, 'loop-root'), dirLinkType);
+    await fs.symlink(path.join(wsDir, 'src'), path.join(wsDir, 'src', 'loop-self'), dirLinkType);
+    await fs.symlink(path.join(wsDir, 'src'), path.join(wsDir, 'src', 'components', 'loop-parent'), dirLinkType);
+    await fs.symlink(path.join(wsDir, 'node_modules'), path.join(wsDir, 'linked-nm'), dirLinkType);
+    await fs.symlink(path.join(wsDir, 'cycle-b'), path.join(wsDir, 'cycle-a', 'to-b'), dirLinkType);
+    await fs.symlink(path.join(wsDir, 'cycle-a'), path.join(wsDir, 'cycle-b', 'to-a'), dirLinkType);
+    dirJunctionsCreated = true;
+  } catch {
+    // skip directory link assertions if OS denies junction/symlink creation
+  }
+
+  let fileSymlinksCreated = false;
+  try {
+    await fs.symlink(path.join(outsideDir, 'leak.txt'), path.join(wsDir, 'escape-file.txt'));
+    await fs.symlink(path.join(wsDir, '.env'), path.join(wsDir, 'innocent.txt'));
+    await fs.symlink(path.join(wsDir, 'logo.png'), path.join(wsDir, 'logo-alias'));
+    fileSymlinksCreated = true;
+  } catch {
+    // skip file symlink assertions if OS denies symlink creation without privilege
+  }
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token-p31-tree-0001',
+    allowedOrigins: [],
+    trustProxy: 'loopback',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowSec: 60,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: true,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlSec: 300,
+    updateCheckCacheTtlSec: 1800,
+    agyProxy: 'direct',
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: wsDir,
+    runtimeRoot: wsDir,
+    clientDistDir: wsDir,
+  } as unknown as ServerConfig;
+  const wsService = new WorkspaceService(cfg);
+
+  try {
+    // 1) Root listing: dirs before files, dimmed dist, hidden .git/node_modules/.ssh/.agy-build-*, sensitive files excluded
+    const rootTree = await wsService.listWorkspaceTree(wsDir, '');
+    assert.equal(rootTree.dir, '');
+    assert.equal(rootTree.workspaceName, 'repo-demo');
+    assert.equal(rootTree.truncated, false);
+    const names = rootTree.entries.map((e) => e.name);
+    const expectedRootNames = ['cycle-a', 'cycle-b', 'dist', 'src', '.env.example'];
+    if (fileSymlinksCreated) expectedRootNames.push('logo-alias');
+    expectedRootNames.push('logo.png', 'README.md');
+    assert.deepEqual(names, expectedRootNames);
+    const distEntry = rootTree.entries.find((e) => e.name === 'dist');
+    const srcEntry = rootTree.entries.find((e) => e.name === 'src');
+    assert.equal(distEntry?.kind, 'dir');
+    assert.equal(distEntry?.ignored, true);
+    assert.equal(srcEntry?.kind, 'dir');
+    assert.equal(srcEntry?.ignored, undefined);
+    const logoEntry = rootTree.entries.find((e) => e.name === 'logo.png');
+    assert.equal(logoEntry?.isImage, true);
+    assert.equal(logoEntry?.size, 8);
+
+    if (dirJunctionsCreated) {
+      assert.equal(names.includes('escape-dir'), false);
+      assert.equal(names.includes('loop-root'), false);
+      assert.equal(names.includes('linked-nm'), false, 'symlink/junction to hidden node_modules must be filtered');
+      await assert.rejects(
+        () => wsService.listWorkspaceTree(wsDir, 'escape-dir'),
+        (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+      );
+      // P1-01: self-loop & ancestor-loop junctions inside subdirs must be excluded
+      const srcWithLoops = await wsService.listWorkspaceTree(wsDir, 'src');
+      assert.equal(srcWithLoops.entries.some((e) => e.name === 'loop-self'), false);
+      const compWithLoops = await wsService.listWorkspaceTree(wsDir, 'src/components');
+      assert.equal(compWithLoops.entries.some((e) => e.name === 'loop-parent'), false);
+      // P1-01: multi-hop mutual cycle (cycle-a/to-b -> cycle-b, cycle-b/to-a -> cycle-a)
+      const cycleATree = await wsService.listWorkspaceTree(wsDir, 'cycle-a');
+      assert.deepEqual(
+        cycleATree.entries.map((e) => e.path),
+        ['cycle-a/to-b']
+      );
+      const cycleABTree = await wsService.listWorkspaceTree(wsDir, 'cycle-a/to-b');
+      assert.equal(cycleABTree.dir, 'cycle-a/to-b');
+      assert.deepEqual(
+        cycleABTree.entries.map((e) => e.path),
+        ['cycle-a/to-b/leaf.txt'],
+        'mutual back-edge to-a must be filtered while preserving logical path prefix'
+      );
+    }
+
+    if (fileSymlinksCreated) {
+      assert.equal(names.includes('escape-file.txt'), false);
+      assert.equal(names.includes('innocent.txt'), false);
+      const logoAlias = rootTree.entries.find((e) => e.name === 'logo-alias');
+      assert.equal(logoAlias?.isImage, true, 'file symlink isImage must follow resolved target extension');
+    }
+
+    // 2) Subdirectory lazy listing & sensitive file exclusion inside subdir
+    const srcTree = await wsService.listWorkspaceTree(wsDir, 'src');
+    assert.equal(srcTree.dir, 'src');
+    assert.deepEqual(
+      srcTree.entries.map((e) => e.path),
+      ['src/components', 'src/index.ts']
+    );
+
+    // 3) Truncation with explicit limit
+    const limited = await wsService.listWorkspaceTree(wsDir, '', 2);
+    assert.equal(limited.entries.length, 2);
+    assert.equal(limited.totalEntries, expectedRootNames.length);
+    assert.equal(limited.truncated, true);
+
+    // 4) Fail-closed rejections: traversal, absolute path, blocked internal/sensitive dirs, non-dir file, untrusted ws
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(wsDir, '../outside-secret'),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(wsDir, outsideDir),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(wsDir, '.git'),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(wsDir, '.ssh'),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(wsDir, 'README.md'),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => wsService.listWorkspaceTree(outsideDir, ''),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+
+    // 5) searchFiles also excludes sensitive files
+    const searched = await wsService.searchFiles(wsDir, 'secret');
+    assert.equal(searched.some((p) => p.includes('secrets.json')), false);
+
+    // 6) Express HTTP route GET /api/workspaces/tree
+    const auth = new AuthService(cfg.authToken);
+    const fakeAcp = { getStatus: () => ({ connected: false, version: 'unknown', serverName: 'test' }) } as unknown as AcpClient;
+    const fakeSessions = {} as unknown as SessionManager;
+    const fakeCli = {} as unknown as CliBridge;
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({ config: cfg, auth, acp: fakeAcp, workspaces: wsService, sessions: fakeSessions, cli: fakeCli })
+    );
+    const srv = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = srv.address();
+      assert.ok(addr && typeof addr === 'object');
+      const headers = { Authorization: `Bearer ${cfg.authToken}` };
+
+      const okRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/workspaces/tree?cwd=${encodeURIComponent(wsDir)}&dir=src`,
+        { headers }
+      );
+      assert.equal(okRes.status, 200);
+      const okJson = (await okRes.json()) as { dir: string; entries: Array<{ path: string }> };
+      assert.equal(okJson.dir, 'src');
+      assert.deepEqual(
+        okJson.entries.map((e) => e.path),
+        ['src/components', 'src/index.ts']
+      );
+
+      const badRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/workspaces/tree?cwd=${encodeURIComponent(wsDir)}&dir=.git`,
+        { headers }
+      );
+      assert.equal(badRes.status, 403);
+
+      // Empty `?limit=` must fall back to default limit instead of coercing to Number('') === 0 -> 1
+      const emptyLimitRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/workspaces/tree?cwd=${encodeURIComponent(wsDir)}&limit=`,
+        { headers }
+      );
+      assert.equal(emptyLimitRes.status, 200);
+      const emptyLimitJson = (await emptyLimitRes.json()) as { entries: unknown[]; truncated: boolean };
+      assert.equal(emptyLimitJson.entries.length, expectedRootNames.length);
+      assert.equal(emptyLimitJson.truncated, false);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test('P3-1: RightWorkspacePanel helpers, Git dirty-dir bubbling, and overlay/z-index invariants', async () => {
+  // Tab parsing & formatting helpers
+  assert.equal(parseStoredWorkspacePanelTab('files'), 'files');
+  assert.equal(parseStoredWorkspacePanelTab('outline'), 'outline');
+  assert.equal(parseStoredWorkspacePanelTab('git'), 'git');
+  assert.equal(parseStoredWorkspacePanelTab('unknown'), 'files');
+  assert.equal(parseStoredWorkspacePanelTab(null), 'files');
+
+  assert.equal(formatTreeFileSize(0), '0 B');
+  assert.equal(formatTreeFileSize(512), '512 B');
+  assert.equal(formatTreeFileSize(1536), '1.5 KB');
+  assert.equal(formatTreeFileSize(2 * 1024 * 1024), '2 MB');
+  assert.equal(formatTreeFileSize(undefined), '');
+
+  assert.equal(isWorkspaceImagePath('docs/assets/demo.PNG'), true);
+  assert.equal(isWorkspaceImagePath('public/icon.svg'), true);
+  assert.equal(isWorkspaceImagePath('src/index.ts'), false);
+
+  // Git dirty directory bubbling (Windows case-insensitive vs POSIX case-sensitive)
+  const winBadges = buildTreeGitBadges(
+    {
+      isRepo: true,
+      branch: 'main',
+      dirty: true,
+      ahead: 0,
+      behind: 0,
+      changedCount: 2,
+      files: [
+        { status: 'M', path: 'client/components/App.tsx' },
+        { status: '??', path: 'README.md' },
+      ],
+    },
+    'D:\\Projects\\agy-webui'
+  );
+  assert.equal(lookupTreeGitStatus(winBadges, 'client/components/app.tsx'), 'M');
+  assert.equal(lookupTreeGitStatus(winBadges, 'readme.md'), '??');
+  assert.equal(isTreeDirDirty(winBadges, 'client'), true);
+  assert.equal(isTreeDirDirty(winBadges, 'client/components'), true);
+  assert.equal(isTreeDirDirty(winBadges, 'server'), false);
+
+  const posixBadges = buildTreeGitBadges(
+    {
+      isRepo: true,
+      branch: 'main',
+      dirty: true,
+      ahead: 0,
+      behind: 0,
+      changedCount: 1,
+      files: [{ status: 'A', path: 'src/Main.ts' }],
+    },
+    '/workspace/demo'
+  );
+  assert.equal(lookupTreeGitStatus(posixBadges, 'src/Main.ts'), 'A');
+  assert.equal(lookupTreeGitStatus(posixBadges, 'src/main.ts'), undefined);
+  assert.equal(isTreeDirDirty(posixBadges, 'src'), true);
+
+  // P1-01 frontend cycle & depth guard
+  const ancestors = new Set<string>(['src', 'src/sub']);
+  assert.equal(shouldAllowTreeDirectoryRecursion('src', 2, ancestors, false).allowed, false);
+  assert.equal(shouldAllowTreeDirectoryRecursion('SRC/SUB', 2, ancestors, true).allowed, false);
+  assert.equal(shouldAllowTreeDirectoryRecursion('src/other', 2, ancestors, false).allowed, true);
+  assert.equal(
+    shouldAllowTreeDirectoryRecursion('src/deep', MAX_RENDER_TREE_DEPTH, new Set(), false).allowed,
+    false
+  );
+
+  // P2-02: mergeFileTreeSearchMatches filters stale server results & respects POSIX vs Windows casing
+  const staleFiltered = mergeFileTreeSearchMatches(
+    'DeepTargetZZZZ',
+    ['src/DeepTarget.tsx'],
+    [{ name: 'DeepTarget.tsx', path: 'src/DeepTarget.tsx', kind: 'file' }],
+    false
+  );
+  assert.deepEqual(staleFiltered, [], 'stale server results must be filtered against the active query');
+  const posixCaseMatches = mergeFileTreeSearchMatches(
+    'readme',
+    ['README.md', 'readme.md'],
+    [{ name: 'README.md', path: 'README.md', kind: 'file' }],
+    false
+  );
+  assert.deepEqual(posixCaseMatches, ['README.md', 'readme.md']);
+  const winCaseMatches = mergeFileTreeSearchMatches(
+    'readme',
+    ['README.md', 'readme.md'],
+    [{ name: 'README.md', path: 'README.md', kind: 'file' }],
+    true
+  );
+  assert.deepEqual(winCaseMatches, ['README.md']);
+
+  // P2-03: parseLocalPanelSlashCommand intercepts first-token panel commands with arguments
+  assert.deepEqual(parseLocalPanelSlashCommand('/resume'), { kind: 'resume' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/resume recent'), { kind: 'resume' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/files'), { kind: 'panel', tab: 'files', query: undefined });
+  assert.deepEqual(parseLocalPanelSlashCommand('/files App.tsx'), {
+    kind: 'panel',
+    tab: 'files',
+    query: 'App.tsx',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/outline rate limiter'), {
+    kind: 'panel',
+    tab: 'outline',
+    outlineMode: 'outline',
+    query: 'rate limiter',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('  /SEARCH  hello world  '), {
+    kind: 'panel',
+    tab: 'outline',
+    outlineMode: 'search',
+    query: 'hello world',
+  });
+  assert.equal(parseLocalPanelSlashCommand('/usage'), null);
+  assert.equal(parseLocalPanelSlashCommand('hello /search world'), null);
+
+  // P2-04: custom light/dark surface tokens cover .agy-workspace-panel
+  const surfaceCss = buildCustomTokensCss({
+    light: { surface: '#fff7ed' },
+    dark: { surface: '#111827' },
+  });
+  assert.ok(
+    surfaceCss.includes('html:not(.dark)[data-theme-preset][data-accent] .agy-workspace-panel { background-color: #fff7ed; }'),
+    'light custom surface token must style .agy-workspace-panel'
+  );
+  assert.ok(
+    surfaceCss.includes('html.dark[data-theme-preset][data-accent] .agy-workspace-panel { background-color: #111827; }'),
+    'dark custom surface token must style .agy-workspace-panel'
+  );
+  assert.ok(APPEARANCE_CSS_HOOKS_REFERENCE.includes('.agy-workspace-panel'));
+
+  // P2-01: overlay lock count accurately tracks stacked overlays for Escape deferral
+  const baseLockCount = getActiveChatOverlayCount();
+  const rel1 = acquireChatOverlayLock();
+  assert.equal(getActiveChatOverlayCount(), baseLockCount + 1);
+  const rel2 = acquireChatOverlayLock();
+  assert.equal(getActiveChatOverlayCount(), baseLockCount + 2);
+  rel2();
+  assert.equal(getActiveChatOverlayCount(), baseLockCount + 1);
+  rel1();
+  assert.equal(getActiveChatOverlayCount(), baseLockCount);
+
+  // Architecture invariants: FileViewerDrawer preserves RightWorkspacePanel state and stays layered above mobile panel
+  const [appSource, fileDrawerSource, panelSource, sidebarSource, chatAreaSource] = await Promise.all([
+    fs.readFile(path.resolve('client/App.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/FileViewerDrawer.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/RightWorkspacePanel.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/Sidebar.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/ChatArea.tsx'), 'utf8'),
+  ]);
+  const openFileSlice = appSource.slice(
+    appSource.indexOf('const openFilePreview = React.useCallback('),
+    appSource.indexOf('const refreshGitStatus = ui.refreshGitStatus;')
+  );
+  assert.equal(
+    openFileSlice.includes('setWorkspacePanelSync(false)') || openFileSlice.includes('setWorkspacePanelOpen(false)'),
+    false,
+    'Opening FileViewerDrawer must NOT close RightWorkspacePanel'
+  );
+  assert.ok(fileDrawerSource.includes('z-[55]'), 'FileViewerDrawer must layer above mobile RightWorkspacePanel (z-50)');
+  assert.ok(
+    panelSource.includes("window.addEventListener('keydown', onKeyDownCapture, true)") &&
+      panelSource.includes('getActiveChatOverlayCount() > ownLockCountRef.current') &&
+      panelSource.includes('if (!escapeBlockedByEvent.has(e)) return;'),
+    'RightWorkspacePanel Escape must snapshot overlay/top-overlay state in window capture phase and never cascade'
+  );
+  assert.ok(sidebarSource.includes('useChatOverlayGuard(wsDropdownVisible)'));
+  assert.ok(chatAreaSource.includes('useChatOverlayGuard(pinnedVisible)'));
+  assert.ok(appSource.includes('(workspacePanelOpen && isMobileViewport)'), 'Desktop docked panel must not hold chat overlay lock');
 });

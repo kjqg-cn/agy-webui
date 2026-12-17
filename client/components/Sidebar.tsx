@@ -33,6 +33,7 @@ import {
 } from '../lib/theme';
 import type { UnreadFinishStatus } from '../lib/sessionActivity';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 
 const GITHUB_REPO_URL = 'https://github.com/kjqg-cn/agy-webui';
 
@@ -152,8 +153,17 @@ export function Sidebar({
     }
   }, [open, isDesktop]);
 
+  const wsDropdownVisible = wsDropdownOpen && (isDesktop || open);
+  useChatOverlayGuard(wsDropdownVisible);
+
   useEffect(() => {
-    if (!wsDropdownOpen) return;
+    if (!isDesktop && !open && wsDropdownOpen) {
+      setWsDropdownOpen(false);
+    }
+  }, [isDesktop, open, wsDropdownOpen]);
+
+  useEffect(() => {
+    if (!wsDropdownVisible) return;
     const onPointerDown = (e: PointerEvent) => {
       if (wsDropdownRef.current && !wsDropdownRef.current.contains(e.target as Node)) {
         setWsDropdownOpen(false);
@@ -168,7 +178,7 @@ export function Sidebar({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [wsDropdownOpen]);
+  }, [wsDropdownVisible]);
 
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -55,6 +55,27 @@ function renderHighlightedSnippet(match: SessionSearchMatch): React.ReactNode {
   );
 }
 
+export type SessionNavigatorMode = 'outline' | 'search';
+
+export interface SessionNavigatorModeRequest {
+  mode: SessionNavigatorMode;
+  query?: string;
+  seq: number;
+}
+
+export interface SessionOutlinePaneProps {
+  active: boolean;
+  sessionId: string | null;
+  cwd: string;
+  totalMessages: number;
+  loadedMessageIds: ReadonlySet<string>;
+  activeJumpMessageId?: string | null;
+  jumpingMessageId?: string | null;
+  jumpError?: string | null;
+  requestedMode?: SessionNavigatorModeRequest | null;
+  onJumpToMessage: (messageId: string) => void;
+}
+
 export interface SessionOutlineDrawerProps {
   open: boolean;
   sessionId: string | null;
@@ -64,12 +85,13 @@ export interface SessionOutlineDrawerProps {
   activeJumpMessageId?: string | null;
   jumpingMessageId?: string | null;
   jumpError?: string | null;
+  requestedMode?: SessionNavigatorModeRequest | null;
   onJumpToMessage: (messageId: string) => void;
   onClose: () => void;
 }
 
-export function SessionOutlineDrawer({
-  open,
+export function SessionOutlinePane({
+  active,
   sessionId,
   cwd,
   totalMessages,
@@ -77,11 +99,11 @@ export function SessionOutlineDrawer({
   activeJumpMessageId = null,
   jumpingMessageId = null,
   jumpError = null,
+  requestedMode = null,
   onJumpToMessage,
-  onClose,
-}: SessionOutlineDrawerProps) {
-  const [activeTab, setActiveTab] = useState<NavigatorTab>('outline');
-  const [entered, setEntered] = useState(false);
+}: SessionOutlinePaneProps) {
+  const [activeTab, setActiveTab] = useState<NavigatorTab>(requestedMode?.mode || 'outline');
+  const [appliedModeSeq, setAppliedModeSeq] = useState<number>(requestedMode?.seq ?? 0);
 
   // Outline tab state
   const [outlineData, setOutlineData] = useState<SessionOutlineResponse | null>(null);
@@ -104,22 +126,19 @@ export function SessionOutlineDrawer({
   const searchReqIdRef = useRef(0);
   const prevSessionIdRef = useRef<string | null>(sessionId);
 
+  // Apply external mode requests (e.g. /outline or /search bridged slash commands, optionally with query)
   useEffect(() => {
-    if (!open) {
-      setEntered(false);
-      return;
+    if (!requestedMode || requestedMode.seq === appliedModeSeq) return;
+    setAppliedModeSeq(requestedMode.seq);
+    setActiveTab(requestedMode.mode);
+    if (requestedMode.query !== undefined) {
+      if (requestedMode.mode === 'search') {
+        setSearchQuery(requestedMode.query);
+      } else {
+        setOutlineFilter(requestedMode.query);
+      }
     }
-    let raf2 = 0;
-    const raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => setEntered(true));
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [open]);
-
-  const visible = open && entered;
+  }, [requestedMode, appliedModeSeq]);
 
   // Reset per-session cached results when switching sessions
   useEffect(() => {
@@ -138,30 +157,18 @@ export function SessionOutlineDrawer({
     }
   }, [sessionId]);
 
-  // Close drawer with Escape
+  // Focus search input when switching to Search sub-tab while active
   useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
-  // Focus search input when switching to Search tab while open
-  useEffect(() => {
-    if (!open || activeTab !== 'search') return;
+    if (!active || !sessionId || activeTab !== 'search') return;
     const timer = window.setTimeout(() => {
       searchInputRef.current?.focus();
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [open, activeTab]);
+  }, [active, sessionId, activeTab]);
 
-  // Load outline whenever drawer opens, session changes, totalMessages updates while open, or user refreshes
+  // Load outline whenever pane becomes active, session changes, totalMessages updates while active, or user refreshes
   useEffect(() => {
-    if (!open || !sessionId) return;
+    if (!active || !sessionId) return;
     const reqId = ++outlineReqIdRef.current;
     const controller = new AbortController();
     setOutlineLoading(true);
@@ -184,11 +191,11 @@ export function SessionOutlineDrawer({
     return () => {
       controller.abort();
     };
-  }, [open, sessionId, cwd, totalMessages, outlineRefreshTick]);
+  }, [active, sessionId, cwd, totalMessages, outlineRefreshTick]);
 
   // Debounced cross-page search on the Search tab
   useEffect(() => {
-    if (!open || !sessionId || activeTab !== 'search') return;
+    if (!active || !sessionId || activeTab !== 'search') return;
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       searchReqIdRef.current += 1;
@@ -229,7 +236,7 @@ export function SessionOutlineDrawer({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, sessionId, cwd, activeTab, searchQuery, searchScope, searchRefreshTick]);
+  }, [active, sessionId, cwd, activeTab, searchQuery, searchScope, searchRefreshTick]);
 
   const handleManualRefresh = useCallback(() => {
     if (activeTab === 'outline') {
@@ -252,91 +259,71 @@ export function SessionOutlineDrawer({
     return newestFirst ? [...matched].reverse() : matched;
   }, [outlineData?.items, outlineFilter, newestFirst]);
 
-  if (!open) return null;
+  if (!sessionId) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 px-5 py-12 text-center text-xs leading-relaxed text-slate-400 dark:text-slate-500">
+        <ListTree className="h-6 w-6 opacity-50" />
+        <div className="font-medium text-slate-600 dark:text-slate-300">尚未打开历史会话</div>
+        <div className="text-[11px]">
+          打开已有会话或发送首条消息后，可在此快速跳转提问目录与跨分页全文搜索。
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div
-      className={`fixed inset-0 z-50 flex justify-end lg:pointer-events-auto lg:static lg:inset-auto lg:z-auto lg:h-full lg:shrink-0 ${
-        visible ? 'pointer-events-auto' : 'pointer-events-none'
-      }`}
-    >
-      {/* Dimmed backdrop on mobile/tablet (< lg); hidden on desktop where drawer docks beside chat */}
-      <div
-        onClick={onClose}
-        className={`fixed inset-0 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 lg:hidden ${
-          visible ? 'opacity-100' : 'opacity-0'
-        }`}
-      />
-
-      <aside
-        role="dialog"
-        aria-label="提问目录与会话内搜索"
-        className={`pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-transform duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:w-80 lg:max-w-none lg:translate-x-0 lg:shadow-none xl:w-96 ${
-          visible ? 'translate-x-0' : 'translate-x-full'
-        }`}
-      >
-        {/* Drawer Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2.5 dark:border-slate-800">
-          <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-950/90">
-            <button
-              type="button"
-              onClick={() => setActiveTab('outline')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                activeTab === 'outline'
-                  ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              <ListTree className="h-3.5 w-3.5" />
-              <span>提问目录</span>
-              {outlineData && (
-                <span className="rounded bg-slate-200/80 px-1 font-mono text-[10px] text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                  {outlineData.totalTurns}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('search')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                activeTab === 'search'
-                  ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              <Search className="h-3.5 w-3.5" />
-              <span>全文搜索</span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleManualRefresh}
-              disabled={outlineLoading || searchLoading || (activeTab === 'search' && !searchQuery.trim())}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              title="刷新"
-              aria-label="刷新当前列表"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${
-                  (activeTab === 'outline' && outlineLoading) || (activeTab === 'search' && searchLoading)
-                    ? 'animate-spin'
-                    : ''
-                }`}
-              />
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              title="关闭 (Esc)"
-              aria-label="关闭目录与搜索"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Sub-mode switcher: Turn Outline / Cross-page Search */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 dark:border-slate-800/80">
+        <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-0.5 dark:bg-slate-950/90">
+          <button
+            type="button"
+            onClick={() => setActiveTab('outline')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              activeTab === 'outline'
+                ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <ListTree className="h-3.5 w-3.5" />
+            <span>提问目录</span>
+            {outlineData && (
+              <span className="rounded bg-slate-200/80 px-1 font-mono text-[10px] text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                {outlineData.totalTurns}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('search')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              activeTab === 'search'
+                ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span>全文搜索</span>
+          </button>
         </div>
+
+        <button
+          type="button"
+          onClick={handleManualRefresh}
+          disabled={outlineLoading || searchLoading || (activeTab === 'search' && !searchQuery.trim())}
+          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          title="刷新"
+          aria-label="刷新当前列表"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${
+              (activeTab === 'outline' && outlineLoading) || (activeTab === 'search' && searchLoading)
+                ? 'animate-spin'
+                : ''
+            }`}
+          />
+        </button>
+      </div>
 
         {/* Jump error banner */}
         {jumpError && (
@@ -618,6 +605,94 @@ export function SessionOutlineDrawer({
             </div>
           </div>
         )}
+      </div>
+  );
+}
+
+export function SessionOutlineDrawer({
+  open,
+  sessionId,
+  cwd,
+  totalMessages,
+  loadedMessageIds,
+  activeJumpMessageId = null,
+  jumpingMessageId = null,
+  jumpError = null,
+  requestedMode = null,
+  onJumpToMessage,
+  onClose,
+}: SessionOutlineDrawerProps) {
+  const [entered, setEntered] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setEntered(false);
+      return;
+    }
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => setEntered(true));
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const visible = open && entered;
+  if (!open) return null;
+
+  return (
+    <div
+      className={`fixed inset-0 z-50 flex justify-end lg:pointer-events-auto lg:static lg:inset-auto lg:z-auto lg:h-full lg:shrink-0 ${
+        visible ? 'pointer-events-auto' : 'pointer-events-none'
+      }`}
+    >
+      <div
+        onClick={onClose}
+        className={`fixed inset-0 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 lg:hidden ${
+          visible ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+      <aside
+        role="dialog"
+        aria-label="提问目录与会话内搜索"
+        className={`pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-transform duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:w-80 lg:max-w-none lg:translate-x-0 lg:shadow-none xl:w-96 ${
+          visible ? 'translate-x-0' : 'translate-x-full'
+        }`}
+      >
+        <div className="flex shrink-0 items-center justify-end border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            title="关闭 (Esc)"
+            aria-label="关闭目录与搜索"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <SessionOutlinePane
+          active={open}
+          sessionId={sessionId}
+          cwd={cwd}
+          totalMessages={totalMessages}
+          loadedMessageIds={loadedMessageIds}
+          activeJumpMessageId={activeJumpMessageId}
+          jumpingMessageId={jumpingMessageId}
+          jumpError={jumpError}
+          requestedMode={requestedMode}
+          onJumpToMessage={onJumpToMessage}
+        />
       </aside>
     </div>
   );

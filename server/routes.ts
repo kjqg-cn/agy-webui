@@ -810,6 +810,21 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/workspaces/tree', async (req: Request, res: Response) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
+      const dir = typeof req.query.dir === 'string' ? req.query.dir : '';
+      const rawLimit =
+        typeof req.query.limit === 'string' && req.query.limit.trim() !== ''
+          ? Number(req.query.limit)
+          : undefined;
+      const tree = await workspaces.listWorkspaceTree(cwd, dir, rawLimit);
+      res.json(tree);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/workspaces/file', async (req: Request, res: Response) => {
     try {
       const filePath = typeof req.query.path === 'string' ? req.query.path : '';

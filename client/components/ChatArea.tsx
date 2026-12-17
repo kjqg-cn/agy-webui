@@ -31,6 +31,7 @@ import type {
   TurnFinishStatus,
 } from '@shared/protocol';
 import { api } from '../lib/api';
+import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import {
   CHAT_REPIN_BOTTOM_PX,
   computeMessageJumpScrollTop,
@@ -123,9 +124,17 @@ function TimingPopover({
   const [hoverOpen, setHoverOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const open = pinnedOpen || hoverOpen;
+  const pinnedVisible = Boolean(label) && pinnedOpen;
+  useChatOverlayGuard(pinnedVisible);
 
   useEffect(() => {
-    if (!pinnedOpen) return;
+    if (!label && pinnedOpen) {
+      setPinnedOpen(false);
+    }
+  }, [label, pinnedOpen]);
+
+  useEffect(() => {
+    if (!pinnedVisible) return;
     const onPointerDown = (e: PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPinnedOpen(false);
@@ -143,7 +152,7 @@ function TimingPopover({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [pinnedOpen]);
+  }, [pinnedVisible]);
 
   if (!label) return null;
 
