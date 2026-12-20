@@ -12,6 +12,7 @@ import {
   type AcpSlashCommand,
   type ChatBlock,
   type ChatMessage,
+  type CompactionInfo,
   type ContextUsage,
   type ForkSessionResponse,
   type ImageAttachment,
@@ -184,6 +185,20 @@ export interface ActiveTurnTiming {
     provisionalFinalized: boolean;
   } | null;
   lastOpenThoughtBlock: { messageId: string; blockId: string } | null;
+  hadUsageUpdate?: boolean;
+  compactUserMessageId?: string | null;
+  isPureManualCompact?: boolean;
+}
+
+export interface TranscriptTailCursor {
+  path: string;
+  byteOffset: number;
+  ino?: number;
+  lastCheckpointStepIndex: number | null;
+  lastUserWasCompact: boolean;
+  hadPlannerSinceLastUser: boolean;
+  seenUserTurns: number;
+  lastUserTurnIndex: number;
 }
 
 export interface ManagedSessionState {
@@ -200,6 +215,10 @@ export interface ManagedSessionState {
   pendingLocalPromptTexts: string[];
   lastActiveAt: number;
   usage: ContextUsage | null;
+  compactPendingUsageClear?: boolean;
+  seenCheckpointStepIndices?: Set<number>;
+  pendingFallbackCompacts?: Array<{ messageId: string; userMessageId: string }>;
+  transcriptCursor?: TranscriptTailCursor | null;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   acpCommands: AcpSlashCommand[];
@@ -213,6 +232,7 @@ export interface ManagedSessionState {
 export interface SessionManagerOptions {
   initialMetaWaitMs?: number;
   textIdleFinalizeMs?: number;
+  compactRetryDelaysMs?: number[];
   maxIdleSessions?: number;
   agySettingsPath?: string;
   applyCliPermissions?: boolean;
@@ -287,6 +307,8 @@ export function estimateMessageVisualUnits(
       units += p.cardUnit * 1.3;
     } else if (block.kind === 'plan') {
       units += p.cardUnit * 1.3 + block.entries.length * p.lineUnit;
+    } else if (block.kind === 'compaction') {
+      units += 0.15;
     }
   }
   return units;
@@ -296,7 +318,7 @@ export function estimateMessageVisualUnits(
  * Selects the minimal trailing message window that comfortably fills at least one screen:
  * - Uses tighter mobile geometry for `mobile` (`2–10` msgs) and wider/taller geometry for `desktop` (`4–16` msgs)
  * - Expands backward for short messages until reaching `targetScreens` or `maxCount`
- * - Avoids starting on an orphaned assistant message by including its immediate preceding user prompt when under cap
+ * - Avoids starting on an orphaned assistant message (or compaction divider) by including its immediate preceding user prompt when under cap
  */
 export function selectAdaptiveTailMessages(
   messages: ChatMessage[],
@@ -316,11 +338,20 @@ export function selectAdaptiveTailMessages(
     units += estimateMessageVisualUnits(messages[start], profile);
   }
 
-  // Keep Q&A pairs intact when the oldest included message is an assistant reply and room allows
-  if (
+  // Keep Q&A pairs intact when the oldest included message is an assistant reply (even across inline system dividers)
+  if (start > 0 && messages[start].role === 'assistant') {
+    let probe = start - 1;
+    while (probe > 0 && messages[probe].role === 'system') {
+      probe -= 1;
+    }
+    if (messages[probe].role === 'user' && messages.length - probe <= p.maxCount) {
+      start = probe;
+    }
+  } else if (
     start > 0 &&
-    messages[start].role === 'assistant' &&
+    messages[start].role === 'system' &&
     messages[start - 1].role === 'user' &&
+    isCompactCommandText(getUserMessageText(messages[start - 1])) &&
     messages.length - start < p.maxCount
   ) {
     start -= 1;
@@ -335,13 +366,18 @@ export interface PreferredSessionConfig {
 }
 
 export function mergeSlashCommands(acpCommands: AcpSlashCommand[]): AcpSlashCommand[] {
+  const bridgedByKey = new Map<string, AcpSlashCommand>();
+  for (const cmd of WEBUI_BRIDGED_COMMANDS) {
+    bridgedByKey.set(cmd.name.toLowerCase(), cmd);
+  }
   const seen = new Set<string>();
   const out: AcpSlashCommand[] = [];
   for (const cmd of acpCommands) {
     const key = cmd.name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(cmd);
+    // Prefer localized WebUI metadata when WebUI intercepts this command directly (e.g. /usage)
+    out.push(bridgedByKey.get(key) ?? cmd);
   }
   for (const cmd of WEBUI_BRIDGED_COMMANDS) {
     const key = cmd.name.toLowerCase();
@@ -845,7 +881,18 @@ export function applyAcpSessionUpdate(
     const used = Number(update.used) || 0;
     const size = Number(update.size) || 0;
     const percentage = size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : 0;
-    state.usage = { used, size, percentage };
+    if (state.isRunning && !state.isReplaying) {
+      state.compactPendingUsageClear = false;
+      if (state.activeTurn) {
+        state.activeTurn.hadUsageUpdate = true;
+      }
+    }
+    state.usage = {
+      used,
+      size,
+      percentage,
+      ...(state.compactPendingUsageClear ? { staleAfterCompact: true } : {}),
+    };
     patches.push({ kind: 'usage_update', usage: state.usage });
     return patches;
   }
@@ -898,6 +945,7 @@ export class SessionManager {
   private readonly initialMetaWaitMs: number;
   private readonly textIdleFinalizeMs: number;
   private readonly maxIdleSessions: number;
+  private readonly compactRetryDelaysMs: number[];
   private readonly agySettingsPath?: string;
   private readonly applyCliPermissions: boolean;
   private readonly attachments?: AttachmentStore;
@@ -993,6 +1041,7 @@ export class SessionManager {
     this.workspaces = workspaces;
     this.initialMetaWaitMs = options.initialMetaWaitMs ?? 600;
     this.textIdleFinalizeMs = Math.max(0, options.textIdleFinalizeMs ?? 1500);
+    this.compactRetryDelaysMs = options.compactRetryDelaysMs ?? [150, 250];
     this.maxIdleSessions = options.maxIdleSessions ?? 15;
     this.agySettingsPath = options.agySettingsPath;
     this.applyCliPermissions = options.applyCliPermissions ?? Boolean(options.agySettingsPath);
@@ -2448,11 +2497,17 @@ export class SessionManager {
       this.loadedInCurrentAcp.add(sessionId);
       state.isReplaying = false;
       state.lastActiveAt = Date.now();
-      await Promise.all([
+      const [, , timingResult] = await Promise.all([
         this.waitForInitialMeta(state, this.initialMetaWaitMs),
         this.hydrateHistoricalUploadedImages(state),
         this.hydrateSessionTiming(state),
       ]);
+      if (timingResult.trailingCompactPending) {
+        state.compactPendingUsageClear = true;
+        if (state.usage) {
+          state.usage = { ...state.usage, staleAfterCompact: true };
+        }
+      }
       await this.applyPreferredConfigOptions(state, preferredConfig, callerTakesPrecedence);
       if (
         preservedModeId &&
@@ -3179,6 +3234,9 @@ export class SessionManager {
         blocks: uiBlocks,
       };
       const userTextHash = hashPromptText(getUserMessageText(userMsg));
+      const hasAttachments = images.length > 0 || loadedAttachments.length > 0;
+      const isCompactPrompt = isCompactCommandText(trimmed);
+      const isPureCompactPrompt = !hasAttachments && isPureCompactCommandText(trimmed);
       state.messages.push(userMsg);
       if (!state.activeTurn) {
         state.activeTurn = {
@@ -3198,6 +3256,9 @@ export class SessionManager {
           runningToolIds: new Set(),
           lastOpenTextBlock: null,
           lastOpenThoughtBlock: null,
+          hadUsageUpdate: false,
+          compactUserMessageId: isCompactPrompt ? userMsg.id : null,
+          isPureManualCompact: isPureCompactPrompt,
         };
         state.turnStartedAt = promptStartIso;
       } else {
@@ -3205,6 +3266,10 @@ export class SessionManager {
         state.activeTurn.userTurnIndices.push(userTurnIndex);
         state.activeTurn.userTextHashes.push(userTextHash);
         state.activeTurn.userSentAts.push(promptStartIso);
+        state.activeTurn.isPureManualCompact = false;
+        if (!state.activeTurn.compactUserMessageId && isCompactPrompt) {
+          state.activeTurn.compactUserMessageId = userMsg.id;
+        }
         if (state.activeTurn.runningToolIds.size === 0 && !state.activeTurn.lastOpenThoughtBlock) {
           state.activeTurn.reasoningStartedAtMs = promptStartMs;
         }
@@ -3259,6 +3324,19 @@ export class SessionManager {
                 : '';
             state.activeTurn.lastStopReason = rawStopReason || null;
           }
+          if (state.activePromptCount === 1 && this.sessions.get(sessionId) === state) {
+            const frozenDurationMs = state.activeTurn
+              ? Math.max(0, Date.now() - state.activeTurn.startedAtMs)
+              : undefined;
+            const cancelled = Boolean(
+              state.activeTurn?.wasCancelled || state.activeTurn?.lastStopReason === 'cancelled'
+            );
+            await this.detectAndEmitPostTurnCompaction(state, {
+              fallbackUserMsgId: userMsg.id,
+              turnDurationMs: frozenDurationMs,
+              cancelledOrErrored: cancelled || Boolean(state.activeTurn?.hadError),
+            });
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           state.lastError = msg;
@@ -3266,6 +3344,13 @@ export class SessionManager {
             state.activeTurn.hadError = true;
           }
           this.broadcastSession(state, { type: 'error', sessionId, message: msg });
+          if (state.activePromptCount === 1 && this.sessions.get(sessionId) === state) {
+            await this.detectAndEmitPostTurnCompaction(state, {
+              fallbackUserMsgId: userMsg.id,
+              turnDurationMs: undefined,
+              cancelledOrErrored: true,
+            }).catch(() => {});
+          }
         } finally {
           unpinAttachments();
           const wasRunningBeforeFinish = state.isRunning;
@@ -4136,46 +4221,55 @@ export class SessionManager {
     return turnStatus;
   }
 
-  private async hydrateSessionTiming(state: ManagedSessionState): Promise<void> {
+  private async hydrateSessionTiming(state: ManagedSessionState): Promise<{ trailingCompactPending: boolean }> {
     try {
       const userPositions: number[] = [];
       for (let i = 0; i < state.messages.length; i++) {
         if (state.messages[i].role === 'user') userPositions.push(i);
       }
-      if (userPositions.length === 0) return;
 
-      const userHashes = userPositions.map((pos) => hashPromptText(getUserMessageText(state.messages[pos])));
-
-      // Layer 1: WebUI local exact cache (.agy-webui.turn-metrics.json)
-      const cachedTurns = this.turnMetrics?.getSessionMetrics(state.sessionId) ?? [];
       const claimedUserTurns = new Set<number>();
-      if (cachedTurns.length > 0) {
-        this.applyCachedMetricsToState(state, userPositions, userHashes, cachedTurns, claimedUserTurns);
-      }
-
-      // Layer 2: CLI transcript.jsonl streaming backfill for any remaining un-hydrated turns
-      const hasUnmatchedUsers = userPositions.some((_, idx) => !claimedUserTurns.has(idx));
-      if (!hasUnmatchedUsers || !SESSION_UUID_RE.test(state.sessionId)) return;
-
-      for (const brainRoot of this.brainRoots) {
-        const logsDir = path.join(brainRoot, state.sessionId, '.system_generated', 'logs');
-        const compactTranscript = path.join(logsDir, 'transcript.jsonl');
-        const fullTranscript = path.join(logsDir, 'transcript_full.jsonl');
-        const transcriptPath = fs.existsSync(compactTranscript)
-          ? compactTranscript
-          : fs.existsSync(fullTranscript)
-            ? fullTranscript
-            : null;
-        if (!transcriptPath) continue;
-
-        const transcriptTurns = await extractTranscriptTimingRecords(transcriptPath);
-        if (transcriptTurns.length > 0) {
-          this.applyTranscriptTimingToState(state, userPositions, transcriptTurns, claimedUserTurns);
+      if (userPositions.length > 0) {
+        const userHashes = userPositions.map((pos) => hashPromptText(getUserMessageText(state.messages[pos])));
+        // Layer 1: WebUI local exact cache (.agy-webui.turn-metrics.json)
+        const cachedTurns = this.turnMetrics?.getSessionMetrics(state.sessionId) ?? [];
+        if (cachedTurns.length > 0) {
+          this.applyCachedMetricsToState(state, userPositions, userHashes, cachedTurns, claimedUserTurns);
         }
-        return;
       }
+
+      // Layer 2: CLI transcript.jsonl single-pass streaming scan for both un-hydrated timings AND CHECKPOINT dividers.
+      // Never early-return when all turns are already claimed by Layer 1, otherwise WebUI-only sessions lose compaction history on reload.
+      if (!SESSION_UUID_RE.test(state.sessionId)) {
+        return { trailingCompactPending: false };
+      }
+      const transcriptPath = findSessionTranscriptPath(this.brainRoots, state.sessionId);
+      if (!transcriptPath) {
+        return { trailingCompactPending: false };
+      }
+
+      const parsed = await extractTranscriptRecords(transcriptPath);
+      state.transcriptCursor = parsed.cursor;
+      state.pendingFallbackCompacts = [];
+      if (!state.seenCheckpointStepIndices) {
+        state.seenCheckpointStepIndices = new Set();
+      }
+      for (const cp of parsed.checkpoints) {
+        state.seenCheckpointStepIndices.add(cp.stepIndex);
+      }
+
+      const turnIndexToUserMsgId =
+        parsed.turns.length > 0 && userPositions.length > 0
+          ? this.applyTranscriptTimingToState(state, userPositions, parsed.turns, claimedUserTurns)
+          : new Map<number, string>();
+
+      if (parsed.checkpoints.length > 0) {
+        this.applyHistoricalCompactionsToState(state, parsed.checkpoints, turnIndexToUserMsgId);
+      }
+      return { trailingCompactPending: parsed.trailingCompactPending };
     } catch {
-      // Never fail session load due to optional timing hydration
+      // Never fail session load due to optional timing/compaction hydration
+      return { trailingCompactPending: false };
     }
   }
 
@@ -4322,7 +4416,8 @@ export class SessionManager {
     userPositions: number[],
     transcriptTurns: TranscriptTimingRecord[],
     claimedUserTurns: Set<number>
-  ): void {
+  ): Map<number, string> {
+    const turnIndexToUserMsgId = new Map<number, string>();
     const userTexts = userPositions.map((pos) => getUserMessageText(state.messages[pos]));
     let cursor = 0;
     for (const rec of transcriptTurns) {
@@ -4353,9 +4448,9 @@ export class SessionManager {
 
       if (matchIdx === -1) continue;
       cursor = matchIdx + 1;
-      if (claimedUserTurns.has(matchIdx)) continue;
-
       const userMsg = state.messages[userPositions[matchIdx]];
+      turnIndexToUserMsgId.set(rec.userTurnIndex, userMsg.id);
+      if (claimedUserTurns.has(matchIdx)) continue;
       const sentMs = Date.parse(rec.sentAt);
       if (!Number.isFinite(sentMs)) continue;
       if (!userMsg.timestamp) {
@@ -4424,6 +4519,239 @@ export class SessionManager {
         }
       }
     }
+    return turnIndexToUserMsgId;
+  }
+
+  private applyHistoricalCompactionsToState(
+    state: ManagedSessionState,
+    checkpoints: readonly TranscriptCheckpointRecord[],
+    turnIndexToUserMsgId: ReadonlyMap<number, string>
+  ): void {
+    const existingIds = new Set(state.messages.map((m) => m.id));
+    for (const cp of checkpoints) {
+      const msg = buildCompactionMessage(cp);
+      if (existingIds.has(msg.id)) continue;
+      existingIds.add(msg.id);
+
+      let anchorUserMsgId: string | undefined;
+      for (let t = cp.afterUserTurnIndex; t >= 0; t -= 1) {
+        const hit = turnIndexToUserMsgId.get(t);
+        if (hit) {
+          anchorUserMsgId = hit;
+          break;
+        }
+      }
+      if (anchorUserMsgId) {
+        const anchorIdx = state.messages.findIndex((m) => m.id === anchorUserMsgId);
+        if (anchorIdx >= 0) {
+          let insertIdx = anchorIdx + 1;
+          while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
+            insertIdx += 1;
+          }
+          state.messages.splice(insertIdx, 0, msg);
+          continue;
+        }
+      }
+      if (cp.afterUserTurnIndex < 0) {
+        let insertIdx = 0;
+        while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
+          insertIdx += 1;
+        }
+        state.messages.splice(insertIdx, 0, msg);
+      } else {
+        state.messages.push(msg);
+      }
+    }
+  }
+
+  private insertCompactionMessageInState(
+    state: ManagedSessionState,
+    msg: ChatMessage,
+    afterMessageId?: string | null
+  ): boolean {
+    if (state.messages.some((m) => m.id === msg.id)) return false;
+
+    let effectiveAfterId: string | undefined;
+    if (afterMessageId) {
+      const anchorIdx = state.messages.findIndex((m) => m.id === afterMessageId);
+      if (anchorIdx >= 0) {
+        let insertIdx = anchorIdx + 1;
+        while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
+          insertIdx += 1;
+        }
+        if (insertIdx < state.messages.length) {
+          effectiveAfterId = state.messages[insertIdx - 1].id;
+          state.messages.splice(insertIdx, 0, msg);
+        } else {
+          state.messages.push(msg);
+        }
+      } else {
+        state.messages.push(msg);
+      }
+    } else {
+      state.messages.push(msg);
+    }
+
+    state.stateVersion += 1;
+    this.recordSessionStateVersion(state.sessionId, state.stateVersion);
+    this.broadcastSession(state, {
+      type: 'session_delta',
+      sessionId: state.sessionId,
+      patch: {
+        kind: 'message_append',
+        message: cloneMessage(msg),
+        ...(effectiveAfterId ? { afterMessageId: effectiveAfterId } : {}),
+      },
+    });
+    return true;
+  }
+
+  private async detectAndEmitPostTurnCompaction(
+    state: ManagedSessionState,
+    opts: {
+      fallbackUserMsgId: string;
+      turnDurationMs?: number;
+      cancelledOrErrored: boolean;
+    }
+  ): Promise<void> {
+    const turn = state.activeTurn;
+    const isManualCompact = Boolean(turn?.compactUserMessageId);
+    const isPureManualCompact = Boolean(turn?.isPureManualCompact);
+    const anchorUserMsgId = turn?.compactUserMessageId || turn?.userMessageIds[0] || opts.fallbackUserMsgId;
+    const hasAssistantReply = Boolean(
+      turn?.assistantMessageIds.some((id) => {
+        const m = state.messages.find((x) => x.id === id);
+        return Boolean(m && m.blocks.length > 0);
+      })
+    );
+
+    if (!state.seenCheckpointStepIndices) {
+      state.seenCheckpointStepIndices = new Set();
+    }
+
+    const scanNewCheckpoints = async (): Promise<{
+      fresh: TranscriptCheckpointRecord[];
+      trailingCompactPending: boolean;
+    }> => {
+      if (!SESSION_UUID_RE.test(state.sessionId)) {
+        return { fresh: [], trailingCompactPending: false };
+      }
+      const transcriptPath = findSessionTranscriptPath(this.brainRoots, state.sessionId);
+      if (!transcriptPath) {
+        return { fresh: [], trailingCompactPending: false };
+      }
+      const res = await readTranscriptTailCheckpoints(transcriptPath, state.transcriptCursor ?? null);
+      state.transcriptCursor = res.cursor;
+      const fresh = res.checkpoints.filter((cp) => !state.seenCheckpointStepIndices!.has(cp.stepIndex));
+      return { fresh, trailingCompactPending: res.trailingCompactPending };
+    };
+
+    let detected = await scanNewCheckpoints();
+    if (detected.fresh.length === 0 && isManualCompact && !opts.cancelledOrErrored) {
+      for (const delayMs of this.compactRetryDelaysMs) {
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (
+          this.sessions.get(state.sessionId) !== state ||
+          state.activeTurn?.wasCancelled ||
+          state.activeTurn?.hadError
+        ) {
+          return;
+        }
+        detected = await scanNewCheckpoints();
+        if (detected.fresh.length > 0) break;
+      }
+    }
+
+    if (this.sessions.get(state.sessionId) !== state) return;
+
+    let emittedAny = false;
+    let shouldMarkUsageStale = false;
+    if (detected.fresh.length > 0) {
+      let remainingManualCount = detected.fresh.filter((cp) => cp.trigger === 'manual').length;
+      for (const cp of detected.fresh) {
+        state.seenCheckpointStepIndices.add(cp.stepIndex);
+        if (cp.trigger === 'manual') {
+          const canReconcileFallback =
+            Boolean(state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) &&
+            (!isManualCompact || remainingManualCount > 1);
+          remainingManualCount -= 1;
+          if (canReconcileFallback) {
+            const reconciled = state.pendingFallbackCompacts!.shift()!;
+            const existingFallback = state.messages.find((m) => m.id === reconciled.messageId);
+            const existingBlock = existingFallback?.blocks.find(
+              (b): b is Extract<ChatBlock, { kind: 'compaction' }> => b.kind === 'compaction'
+            );
+            if (existingBlock) {
+              existingBlock.compaction = {
+                ...existingBlock.compaction,
+                stepIndex: cp.stepIndex,
+                trigger: 'manual',
+                ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
+                ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
+                ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
+                ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
+                ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
+              };
+              state.stateVersion += 1;
+              this.recordSessionStateVersion(state.sessionId, state.stateVersion);
+            }
+            continue;
+          }
+        }
+        const includeDuration = isPureManualCompact && !hasAssistantReply && typeof opts.turnDurationMs === 'number';
+        const info: CompactionInfo = {
+          stepIndex: cp.stepIndex,
+          trigger: isManualCompact ? 'manual' : cp.trigger,
+          ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
+          ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
+          ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
+          ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
+          ...(includeDuration ? { durationMs: opts.turnDurationMs } : {}),
+          ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
+        };
+        const msg = buildCompactionMessageFromInfo(info, `msg_compact_${cp.stepIndex}`, `blk_compact_${cp.stepIndex}`);
+        if (this.insertCompactionMessageInState(state, msg, anchorUserMsgId)) {
+          emittedAny = true;
+        }
+      }
+      if (emittedAny && (!hasAssistantReply || (!turn?.hadUsageUpdate && detected.trailingCompactPending))) {
+        shouldMarkUsageStale = true;
+      }
+    } else if (isPureManualCompact && !hasAssistantReply && !opts.cancelledOrErrored) {
+      // Fail-safe fallback when transcript.jsonl is unavailable or delayed beyond retry budget
+      const nowIso = new Date().toISOString();
+      const suffix = crypto.randomBytes(4).toString('hex');
+      const info: CompactionInfo = {
+        trigger: 'manual',
+        ...(typeof opts.turnDurationMs === 'number' ? { durationMs: opts.turnDurationMs } : {}),
+        timestamp: nowIso,
+      };
+      const msg = buildCompactionMessageFromInfo(info, `msg_compact_fb_${suffix}`, `blk_compact_fb_${suffix}`);
+      if (this.insertCompactionMessageInState(state, msg, anchorUserMsgId)) {
+        emittedAny = true;
+        if (!state.pendingFallbackCompacts) {
+          state.pendingFallbackCompacts = [];
+        }
+        state.pendingFallbackCompacts.push({ messageId: msg.id, userMessageId: anchorUserMsgId });
+      }
+      shouldMarkUsageStale = true;
+    }
+
+    if (emittedAny && shouldMarkUsageStale) {
+      state.compactPendingUsageClear = true;
+      if (state.usage) {
+        state.usage = { ...state.usage, staleAfterCompact: true };
+        state.stateVersion += 1;
+        this.recordSessionStateVersion(state.sessionId, state.stateVersion);
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId: state.sessionId,
+          patch: { kind: 'usage_update', usage: state.usage },
+        });
+      }
+    }
   }
 
   private async waitForInitialMeta(state: ManagedSessionState, maxWaitMs: number): Promise<void> {
@@ -4449,6 +4777,10 @@ export class SessionManager {
       pendingLocalPromptTexts: [],
       lastActiveAt: Date.now(),
       usage: null,
+      compactPendingUsageClear: false,
+      seenCheckpointStepIndices: new Set(),
+      pendingFallbackCompacts: [],
+      transcriptCursor: null,
       configOptions: [],
       modes: null,
       acpCommands: [],
@@ -4854,6 +5186,9 @@ function cloneMessage(msg: ChatMessage, stripToolDetails = false): ChatMessage {
           },
         };
       }
+      if (b.kind === 'compaction') {
+        return { id: b.id, kind: 'compaction', compaction: { ...b.compaction } };
+      }
       return { ...b };
     }),
   };
@@ -4944,57 +5279,298 @@ interface TranscriptTimingRecord {
   lastPlannerAt?: string;
 }
 
-async function extractTranscriptTimingRecords(transcriptPath: string): Promise<TranscriptTimingRecord[]> {
-  const out: TranscriptTimingRecord[] = [];
-  const stream = fs.createReadStream(transcriptPath, { encoding: 'utf8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  let seenUserTurns = 0;
-  let current: TranscriptTimingRecord | null = null;
-  try {
-    for await (const line of rl) {
-      // Fast substring pre-filter skips bulky GENERIC tool-output lines without JSON.parse
-      const isUserLine = line.includes('"USER_INPUT"');
-      const isPlannerLine = !isUserLine && line.includes('"PLANNER_RESPONSE"');
-      if (!isUserLine && !isPlannerLine) continue;
+export interface TranscriptCheckpointRecord {
+  stepIndex: number;
+  afterUserTurnIndex: number;
+  trigger: 'manual' | 'auto';
+  stepsSummarized?: number;
+  beforeTokens?: number;
+  summaryTokens?: number;
+  afterTokens?: number;
+  timestamp?: string;
+}
 
-      let parsed: { type?: string; source?: string; created_at?: string; content?: string };
-      try {
-        parsed = JSON.parse(line) as { type?: string; source?: string; created_at?: string; content?: string };
-      } catch {
+export interface TranscriptExtractionResult {
+  turns: TranscriptTimingRecord[];
+  checkpoints: TranscriptCheckpointRecord[];
+  trailingCompactPending: boolean;
+  cursor: TranscriptTailCursor;
+}
+
+export function isCompactCommandText(text: string): boolean {
+  return /^\s*\/compact(?:\s|$)/i.test(text);
+}
+
+export function isPureCompactCommandText(text: string): boolean {
+  return /^\s*\/compact\s*$/i.test(text);
+}
+
+function buildCompactionMessageFromInfo(
+  info: CompactionInfo,
+  messageId: string,
+  blockId: string
+): ChatMessage {
+  return {
+    id: messageId,
+    role: 'system',
+    ...(info.timestamp ? { timestamp: info.timestamp } : {}),
+    blocks: [
+      {
+        id: blockId,
+        kind: 'compaction',
+        compaction: info,
+      },
+    ],
+  };
+}
+
+function buildCompactionMessage(cp: TranscriptCheckpointRecord): ChatMessage {
+  const info: CompactionInfo = {
+    stepIndex: cp.stepIndex,
+    trigger: cp.trigger,
+    ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
+    ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
+    ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
+    ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
+    ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
+  };
+  return buildCompactionMessageFromInfo(info, `msg_compact_${cp.stepIndex}`, `blk_compact_${cp.stepIndex}`);
+}
+
+function findSessionTranscriptPath(brainRoots: readonly string[], sessionId: string): string | null {
+  for (const brainRoot of brainRoots) {
+    const logsDir = path.join(brainRoot, sessionId, '.system_generated', 'logs');
+    const compactTranscript = path.join(logsDir, 'transcript.jsonl');
+    const fullTranscript = path.join(logsDir, 'transcript_full.jsonl');
+    if (fs.existsSync(compactTranscript)) return compactTranscript;
+    if (fs.existsSync(fullTranscript)) return fullTranscript;
+  }
+  return null;
+}
+
+async function readCompleteLinesFromOffset(
+  filePath: string,
+  startOffset: number,
+  expectedIno?: number
+): Promise<{ lines: string[]; nextByteOffset: number; ino: number; resetFromStart: boolean }> {
+  const fh = await fsp.open(filePath, 'r');
+  try {
+    const st = await fh.stat();
+    const resetFromStart =
+      startOffset > 0 && (st.size < startOffset || (expectedIno !== undefined && st.ino !== expectedIno));
+    const effectiveStart = resetFromStart ? 0 : Math.max(0, startOffset);
+    if (st.size <= effectiveStart) {
+      return { lines: [], nextByteOffset: effectiveStart, ino: st.ino, resetFromStart };
+    }
+
+    const lines: string[] = [];
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    let pos = effectiveStart;
+    let carry: Buffer = Buffer.alloc(0);
+    let consumedBytes = 0;
+
+    while (pos < st.size) {
+      const toRead = Math.min(chunkBuf.length, st.size - pos);
+      const { bytesRead } = await fh.read(chunkBuf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+
+      let lineStart = 0;
+      while (lineStart < combined.length) {
+        const nlIdx = combined.indexOf(0x0a, lineStart);
+        if (nlIdx === -1) break;
+        let lineEnd = nlIdx;
+        if (lineEnd > lineStart && combined[lineEnd - 1] === 0x0d) {
+          lineEnd -= 1;
+        }
+        lines.push(combined.subarray(lineStart, lineEnd).toString('utf8'));
+        consumedBytes += nlIdx + 1 - lineStart;
+        lineStart = nlIdx + 1;
+      }
+      carry = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
+    }
+
+    return {
+      lines,
+      nextByteOffset: effectiveStart + consumedBytes,
+      ino: st.ino,
+      resetFromStart,
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
+function parseNonNegInt(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+}
+
+function parseTranscriptLines(
+  lines: readonly string[],
+  initialCursor?: Partial<TranscriptTailCursor> | null
+): {
+  turns: TranscriptTimingRecord[];
+  checkpoints: TranscriptCheckpointRecord[];
+  trailingCompactPending: boolean;
+  state: Omit<TranscriptTailCursor, 'path' | 'byteOffset' | 'ino'>;
+} {
+  const turns: TranscriptTimingRecord[] = [];
+  const checkpoints: TranscriptCheckpointRecord[] = [];
+  let seenUserTurns = initialCursor?.seenUserTurns ?? 0;
+  let lastUserTurnIndex = initialCursor?.lastUserTurnIndex ?? -1;
+  let lastUserWasCompact = initialCursor?.lastUserWasCompact ?? false;
+  let hadPlannerSinceLastUser = initialCursor?.hadPlannerSinceLastUser ?? false;
+  let lastCheckpointStepIndex = initialCursor?.lastCheckpointStepIndex ?? null;
+  let pendingCheckpoint: TranscriptCheckpointRecord | null = null;
+  let trailingCompactPending = false;
+  let current: TranscriptTimingRecord | null = null;
+
+  for (const line of lines) {
+    if (!line) continue;
+    // Fast substring pre-filter skips bulky GENERIC tool-output lines without JSON.parse
+    const isUserLine = line.includes('"USER_INPUT"');
+    const isPlannerLine = !isUserLine && line.includes('"PLANNER_RESPONSE"');
+    const isCheckpointLine = !isUserLine && !isPlannerLine && line.includes('"CHECKPOINT"');
+    if (!isUserLine && !isPlannerLine && !isCheckpointLine) continue;
+
+    let parsed: {
+      type?: string;
+      source?: string;
+      status?: string;
+      step_index?: unknown;
+      created_at?: string;
+      content?: string;
+      input_tokens?: unknown;
+      cache_read_tokens?: unknown;
+      output_tokens?: unknown;
+    };
+    try {
+      parsed = JSON.parse(line) as typeof parsed;
+    } catch {
+      continue;
+    }
+
+    if (parsed.type === 'USER_INPUT' && typeof parsed.content === 'string') {
+      const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
+      const isExplicit = parsed.source === 'USER_EXPLICIT' || hasRequestTag;
+      if (!isExplicit) continue;
+      const turnIdx = seenUserTurns;
+      seenUserTurns += 1;
+      lastUserTurnIndex = turnIdx;
+      const reqMatch = parsed.content.match(/<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/);
+      const requestText = normalizePromptText(reqMatch ? reqMatch[1] : parsed.content);
+      lastUserWasCompact = isCompactCommandText(requestText);
+      hadPlannerSinceLastUser = false;
+      if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
+        current = null;
         continue;
       }
-
-      if (parsed.type === 'USER_INPUT' && typeof parsed.content === 'string') {
-        const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
-        const isExplicit = parsed.source === 'USER_EXPLICIT' || hasRequestTag;
-        if (!isExplicit) continue;
-        const turnIdx = seenUserTurns;
-        seenUserTurns += 1;
-        if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
-          current = null;
-          continue;
+      current = {
+        userTurnIndex: turnIdx,
+        requestText,
+        sentAt: parsed.created_at,
+        plannerTextTimes: [],
+      };
+      turns.push(current);
+    } else if (parsed.type === 'CHECKPOINT' && parsed.status === 'DONE') {
+      if (typeof parsed.step_index !== 'number' || !Number.isFinite(parsed.step_index)) continue;
+      const stepIndex = Math.floor(parsed.step_index);
+      const rawSteps =
+        lastCheckpointStepIndex !== null ? stepIndex - lastCheckpointStepIndex : stepIndex;
+      const stepsSummarized = rawSteps > 0 ? rawSteps : undefined;
+      const beforeSum = parseNonNegInt(parsed.input_tokens) + parseNonNegInt(parsed.cache_read_tokens);
+      const summaryTokens = parseNonNegInt(parsed.output_tokens);
+      const timestamp =
+        typeof parsed.created_at === 'string' && Number.isFinite(Date.parse(parsed.created_at))
+          ? parsed.created_at
+          : undefined;
+      const trigger: 'manual' | 'auto' = lastUserWasCompact && !hadPlannerSinceLastUser ? 'manual' : 'auto';
+      const cp: TranscriptCheckpointRecord = {
+        stepIndex,
+        afterUserTurnIndex: lastUserTurnIndex,
+        trigger,
+        ...(stepsSummarized !== undefined ? { stepsSummarized } : {}),
+        ...(beforeSum > 0 ? { beforeTokens: beforeSum } : {}),
+        ...(summaryTokens > 0 ? { summaryTokens } : {}),
+        ...(timestamp ? { timestamp } : {}),
+      };
+      checkpoints.push(cp);
+      pendingCheckpoint = cp;
+      trailingCompactPending = true;
+      lastCheckpointStepIndex = stepIndex;
+    } else if (parsed.type === 'PLANNER_RESPONSE') {
+      hadPlannerSinceLastUser = true;
+      if (pendingCheckpoint) {
+        const afterSum = parseNonNegInt(parsed.input_tokens) + parseNonNegInt(parsed.cache_read_tokens);
+        if (afterSum > 0) {
+          pendingCheckpoint.afterTokens = afterSum;
         }
-        const reqMatch = parsed.content.match(/<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/);
-        const requestText = normalizePromptText(reqMatch ? reqMatch[1] : parsed.content);
-        current = {
-          userTurnIndex: turnIdx,
-          requestText,
-          sentAt: parsed.created_at,
-          plannerTextTimes: [],
-        };
-        out.push(current);
-      } else if (parsed.type === 'PLANNER_RESPONSE' && current) {
-        if (typeof parsed.created_at === 'string' && Number.isFinite(Date.parse(parsed.created_at))) {
-          current.lastPlannerAt = parsed.created_at;
-          if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
-            current.plannerTextTimes.push(parsed.created_at);
-          }
+        pendingCheckpoint = null;
+      }
+      trailingCompactPending = false;
+      if (current && typeof parsed.created_at === 'string' && Number.isFinite(Date.parse(parsed.created_at))) {
+        current.lastPlannerAt = parsed.created_at;
+        if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
+          current.plannerTextTimes.push(parsed.created_at);
         }
       }
     }
-  } finally {
-    rl.close();
-    stream.destroy();
   }
-  return out;
+
+  return {
+    turns,
+    checkpoints,
+    trailingCompactPending,
+    state: {
+      lastCheckpointStepIndex,
+      lastUserWasCompact,
+      hadPlannerSinceLastUser,
+      seenUserTurns,
+      lastUserTurnIndex,
+    },
+  };
+}
+
+export async function extractTranscriptRecords(transcriptPath: string): Promise<TranscriptExtractionResult> {
+  const { lines, nextByteOffset, ino } = await readCompleteLinesFromOffset(transcriptPath, 0);
+  const parsed = parseTranscriptLines(lines);
+  return {
+    turns: parsed.turns,
+    checkpoints: parsed.checkpoints,
+    trailingCompactPending: parsed.trailingCompactPending,
+    cursor: {
+      path: transcriptPath,
+      byteOffset: nextByteOffset,
+      ino,
+      ...parsed.state,
+    },
+  };
+}
+
+export async function readTranscriptTailCheckpoints(
+  transcriptPath: string,
+  prevCursor: TranscriptTailCursor | null
+): Promise<{ checkpoints: TranscriptCheckpointRecord[]; trailingCompactPending: boolean; cursor: TranscriptTailCursor }> {
+  const sameFile = Boolean(prevCursor && prevCursor.path === transcriptPath);
+  const startOffset = sameFile && prevCursor ? prevCursor.byteOffset : 0;
+  const expectedIno = sameFile && prevCursor ? prevCursor.ino : undefined;
+  const { lines, nextByteOffset, ino, resetFromStart } = await readCompleteLinesFromOffset(
+    transcriptPath,
+    startOffset,
+    expectedIno
+  );
+  const baseState = sameFile && !resetFromStart ? prevCursor : null;
+  const parsed = parseTranscriptLines(lines, baseState);
+  return {
+    checkpoints: parsed.checkpoints,
+    trailingCompactPending: parsed.trailingCompactPending,
+    cursor: {
+      path: transcriptPath,
+      byteOffset: nextByteOffset,
+      ino,
+      ...parsed.state,
+    },
+  };
 }

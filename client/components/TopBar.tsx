@@ -90,6 +90,7 @@ interface TopBarProps {
   unreadFailedCount?: number;
   workspacePanelOpen?: boolean;
   workspacePanelTab?: WorkspacePanelTab;
+  openContextPopoverSeq?: number;
   onToggleSidebar: () => void;
   onChangeColorMode: (mode: ColorModePreference, origin?: { x: number; y: number }) => void;
   onChangeThemePreset: (preset: ThemePresetId, origin?: { x: number; y: number }) => void;
@@ -135,6 +136,7 @@ export function TopBar({
   unreadFailedCount = 0,
   workspacePanelOpen = false,
   workspacePanelTab = 'files',
+  openContextPopoverSeq = 0,
   onToggleSidebar,
   onChangeColorMode,
   onChangeThemePreset,
@@ -187,7 +189,7 @@ export function TopBar({
   const computePopoverPos = useCallback((): { top: number; left: number } | null => {
     if (typeof window === 'undefined' || window.innerWidth < 640) return null;
     const rect = titleButtonRef.current?.getBoundingClientRect();
-    if (!rect) return null;
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 384; // matches sm:w-96
     const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
     return {
@@ -199,7 +201,7 @@ export function TopBar({
   const computeSoundPopoverPos = useCallback((): { top: number; left: number } | null => {
     if (typeof window === 'undefined' || window.innerWidth < 640) return null;
     const rect = soundButtonRef.current?.getBoundingClientRect();
-    if (!rect) return null;
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 288; // matches sm:w-72
     const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
     return {
@@ -211,7 +213,7 @@ export function TopBar({
   const computeCtxPopoverPos = useCallback((): { top: number; left: number } | null => {
     if (typeof window === 'undefined' || window.innerWidth < 640) return null;
     const rect = ctxButtonRef.current?.getBoundingClientRect();
-    if (!rect) return null;
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 288; // matches sm:w-72
     const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
     return {
@@ -223,7 +225,7 @@ export function TopBar({
   const computeThemePopoverPos = useCallback((): { top: number; left: number } | null => {
     if (typeof window === 'undefined' || window.innerWidth < 640) return null;
     const rect = themeButtonRef.current?.getBoundingClientRect();
-    if (!rect) return null;
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 304;
     const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
     return {
@@ -340,6 +342,25 @@ export function TopBar({
       setCtxPopoverPos(null);
     }
   }, [hasContextUsage, ctxPopoverOpen]);
+
+  const lastOpenCtxSeqRef = useRef(openContextPopoverSeq);
+  useEffect(() => {
+    if (openContextPopoverSeq === lastOpenCtxSeqRef.current) return;
+    lastOpenCtxSeqRef.current = openContextPopoverSeq;
+    if (!hasContextUsage) return;
+    closeInfoPopover();
+    closeSoundPopover();
+    closeThemePopover();
+    setCtxPopoverPos(computeCtxPopoverPos());
+    setCtxPopoverOpen(true);
+  }, [
+    openContextPopoverSeq,
+    hasContextUsage,
+    closeInfoPopover,
+    closeSoundPopover,
+    closeThemePopover,
+    computeCtxPopoverPos,
+  ]);
 
   useEffect(() => {
     if (!ctxPopoverVisible) return;
@@ -543,11 +564,24 @@ export function TopBar({
                 ctxPopoverVisible
                   ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/15 dark:text-sky-200'
                   : 'border-slate-200 bg-slate-50 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
-              }`}
-              title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`}
+              } ${contextUsage.staleAfterCompact ? 'opacity-75' : ''}`}
+              title={
+                contextUsage.staleAfterCompact
+                  ? `会话已完成压缩，当前显示压缩前上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)，下次发送后刷新`
+                  : `当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`
+              }
               aria-expanded={ctxPopoverVisible}
+              data-ctx-stale={contextUsage.staleAfterCompact ? 'true' : undefined}
             >
-              <span className="text-slate-500 dark:text-slate-400">CTX</span>
+              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                {contextUsage.staleAfterCompact && (
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500 dark:bg-sky-400"
+                    aria-hidden="true"
+                  />
+                )}
+                CTX
+              </span>
               <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                 <div
                   className={`h-full rounded-full transition-all ${contextBarClass(contextUsage.percentage)}`}
@@ -747,15 +781,21 @@ export function TopBar({
               ref={lockChromeEnterPace}
               type="button"
               onClick={toggleCtxPopover}
-              className={`agy-chrome-in rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
+              className={`agy-chrome-in inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
                 ctxPopoverVisible
                   ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
                   : 'text-sky-500 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800'
-              }`}
+              } ${contextUsage.staleAfterCompact ? 'opacity-75' : ''}`}
               aria-label="查看上下文精确用量"
               aria-expanded={ctxPopoverVisible}
+              data-ctx-stale={contextUsage.staleAfterCompact ? 'true' : undefined}
             >
-              CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
+              {contextUsage.staleAfterCompact && (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500 dark:bg-sky-400" aria-hidden="true" />
+              )}
+              <span>
+                CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
+              </span>
             </button>
           )}
           <button
@@ -916,7 +956,7 @@ export function TopBar({
                   ? { top: `${ctxPopoverPos.top}px`, left: `${ctxPopoverPos.left}px`, right: 'auto' }
                   : undefined
               }
-              className="agy-pop-down fixed top-20 right-3 left-3 z-10 space-y-2.5 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-14 sm:w-72"
+              className="agy-pop-down fixed top-20 right-3 left-3 z-10 space-y-2.5 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-14 sm:left-auto sm:w-72"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -968,6 +1008,13 @@ export function TopBar({
                 </div>
               </div>
 
+              {contextUsage.staleAfterCompact && (
+                <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-2 text-[11px] leading-relaxed text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200">
+                  <span className="font-medium">会话已完成压缩：</span>
+                  当前显示的为压缩前上下文用量，发送下一条消息后将自动刷新为压缩后的实际值。
+                </div>
+              )}
+
               <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
                 注：此处为模型标称上下文上限；实际自动压缩由 CLI 按各模型策略提前触发（通常低于上限）。
               </p>
@@ -988,7 +1035,7 @@ export function TopBar({
                   ? { top: `${soundPopoverPos.top}px`, left: `${soundPopoverPos.left}px`, right: 'auto' }
                   : undefined
               }
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-72"
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:left-auto sm:w-72"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -1143,7 +1190,7 @@ export function TopBar({
                   ? { top: `${themePopoverPos.top}px`, left: `${themePopoverPos.left}px`, right: 'auto' }
                   : undefined
               }
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-[304px]"
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:left-auto sm:w-[304px]"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">

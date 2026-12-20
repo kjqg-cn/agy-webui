@@ -1,4 +1,4 @@
-import type { ChatMessage, GitStatusSummary, WorkspaceTreeEntry } from '@shared/protocol';
+import type { AcpModesState, ChatMessage, GitStatusSummary, WorkspaceTreeEntry } from '@shared/protocol';
 import { isCaseInsensitiveWorkspace } from './fileLinks';
 
 export type WorkspacePanelTab = 'files' | 'outline' | 'git' | 'sidechat';
@@ -7,6 +7,12 @@ export const MAX_RENDER_TREE_DEPTH = 32;
 
 export type LocalPanelSlashAction =
   | { kind: 'resume' }
+  | { kind: 'new' }
+  | { kind: 'theme' }
+  | { kind: 'context' }
+  | { kind: 'copy' }
+  | { kind: 'plan_mode' }
+  | { kind: 'config_select'; configKey: 'model' | 'thought_level'; value?: string }
   | { kind: 'fork'; prompt?: string }
   | {
       kind: 'panel';
@@ -15,10 +21,13 @@ export type LocalPanelSlashAction =
       query?: string;
     };
 
+export type LocalExtraSlashAction = Exclude<LocalPanelSlashAction, { kind: 'resume' | 'fork' | 'panel' }>;
+
 /**
- * Parses first-token WebUI panel/navigation slash commands (e.g. `/resume`, `/fork`, `/btw question`,
- * `/files foo`, `/outline bar`, `/search hello`) consistently with `useAgyWebUI.ts` so arguments
- * never leak through to ACP as ordinary user prompts.
+ * Parses first-token WebUI local/navigation slash commands (e.g. `/resume`, `/new`, `/clear`,
+ * `/fork`, `/btw question`, `/files foo`, `/diff`, `/outline bar`, `/search hello`,
+ * `/theme`, `/context`, `/copy`, `/model`, `/effort`, and bare `/plan`) so UI actions never
+ * leak through to ACP as ordinary user prompts.
  */
 export function parseLocalPanelSlashCommand(rawInput: string): LocalPanelSlashAction | null {
   const trimmed = rawInput.trim();
@@ -28,12 +37,55 @@ export function parseLocalPanelSlashCommand(rawInput: string): LocalPanelSlashAc
   const cmd = match[1].toLowerCase();
   const arg = (match[2] || '').trim() || undefined;
   if (cmd === 'resume') return { kind: 'resume' };
+  if (cmd === 'new' || cmd === 'clear') return { kind: 'new' };
+  if (cmd === 'theme') return { kind: 'theme' };
+  if (cmd === 'context') return { kind: 'context' };
+  if (cmd === 'copy') return { kind: 'copy' };
+  if (cmd === 'plan' && !arg) return { kind: 'plan_mode' };
+  if (cmd === 'model') return { kind: 'config_select', configKey: 'model', value: arg };
+  if (cmd === 'effort') return { kind: 'config_select', configKey: 'thought_level', value: arg };
   if (cmd === 'fork') return { kind: 'fork', prompt: arg };
   if (cmd === 'btw') return { kind: 'panel', tab: 'sidechat', query: arg };
   if (cmd === 'files') return { kind: 'panel', tab: 'files', query: arg };
+  if (cmd === 'diff') return { kind: 'panel', tab: 'git', query: arg };
   if (cmd === 'outline') return { kind: 'panel', tab: 'outline', outlineMode: 'outline', query: arg };
   if (cmd === 'search') return { kind: 'panel', tab: 'outline', outlineMode: 'search', query: arg };
   return null;
+}
+
+export type PlanToggleResolution =
+  | { kind: 'unsupported' }
+  | { kind: 'already_only_plan' }
+  | { kind: 'switch'; modeId: string; modeName: string; enteringPlan: boolean };
+
+export function resolvePlanToggleTarget(modes: AcpModesState | null | undefined): PlanToggleResolution {
+  if (!modes || !Array.isArray(modes.availableModes) || modes.availableModes.length === 0) {
+    return { kind: 'unsupported' };
+  }
+  const planMode = modes.availableModes.find((m) => m.id === 'plan');
+  if (!planMode) {
+    return { kind: 'unsupported' };
+  }
+  if (modes.currentModeId !== 'plan') {
+    return {
+      kind: 'switch',
+      modeId: 'plan',
+      modeName: planMode.name || 'Plan',
+      enteringPlan: true,
+    };
+  }
+  const fallback =
+    modes.availableModes.find((m) => m.id === 'default') ??
+    modes.availableModes.find((m) => m.id !== 'plan');
+  if (!fallback) {
+    return { kind: 'already_only_plan' };
+  }
+  return {
+    kind: 'switch',
+    modeId: fallback.id,
+    modeName: fallback.name || fallback.id,
+    enteringPlan: false,
+  };
 }
 
 export function shouldAllowTreeDirectoryRecursion(

@@ -2907,13 +2907,13 @@ export function useAgyWebUI() {
   }, [showError]);
 
   const setConfigOption = useCallback(
-    (configId: string, value: string) => {
+    (configId: string, value: string): boolean => {
       const sid = activeSessionIdRef.current;
       if (sid) {
         const sent = wsRef.current?.send({ type: 'set_config', sessionId: sid, configId, value });
         if (!sent) {
           showError('WebSocket 尚未连接，配置未生效，请稍后重试');
-          return;
+          return false;
         }
         if (configId === 'model') {
           writeSessionConfigPrefs(sid, { model: value });
@@ -2930,7 +2930,7 @@ export function useAgyWebUI() {
               }
             : prev
         );
-        return;
+        return true;
       }
 
       // Draft screen (new session not created yet): store temporary override without touching any existing session
@@ -2942,25 +2942,27 @@ export function useAgyWebUI() {
       setDraftConfigOptions((prev) =>
         prev.map((opt) => (opt.id === configId ? { ...opt, currentValue: value } : opt))
       );
+      return true;
     },
     [showError, updateActiveSession]
   );
 
   const setMode = useCallback(
-    (modeId: string) => {
+    (modeId: string): boolean => {
       const sid = activeSessionIdRef.current;
       if (sid) {
         const sent = wsRef.current?.send({ type: 'set_mode', sessionId: sid, modeId });
         if (!sent) {
           showError('WebSocket 尚未连接，执行模式未生效，请稍后重试');
-          return;
+          return false;
         }
         updateActiveSession((prev) =>
           prev && prev.modes ? { ...prev, modes: { ...prev.modes, currentModeId: modeId } } : prev
         );
-        return;
+        return true;
       }
       setDraftModes((prev) => (prev ? { ...prev, currentModeId: modeId } : prev));
+      return true;
     },
     [showError, updateActiveSession]
   );

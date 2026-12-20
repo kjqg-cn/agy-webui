@@ -81,9 +81,9 @@ flowchart LR
 ## 核心特性
 
 - **工作空间白名单与本机 CLI 完全互通**：自动读取 `~/.gemini/antigravity-cli/settings.json` 中的 `trustedWorkspaces`，强制阻止越权访问白名单以外的目录、Git 与文件/图片；可新建会话或续聊本机历史会话，回到终端用 `agy -c` / `agy -r <id>` / `/resume` 无缝衔接完整对话与改动。
-- **实时流式、多会话运行态与权限审批**：流式展示思考过程（可折叠）、按需懒加载的 28 种语言代码语法高亮（亮暗双主题同步）、Mermaid 图表渲染（`strict` 安全模式 + 图表/源码切换 + 全屏缩放）、工具调用与每轮折叠式变更文件汇总条，附带消息时间与实时/定稿耗时明细；侧边栏实时呈现并发会话「运行中」与「后台已完成未读」标记；触发 `ask` 规则时实时弹出 **Allow / Reject** 审批卡片，支持 4 档提示音量、试听与桌面通知。
+- **实时流式、上下文压缩横幅与权限审批**：流式展示思考过程（可折叠）、按需懒加载的 28 种语言代码语法高亮（亮暗双主题同步）、Mermaid 图表渲染（`strict` 安全模式 + 图表/源码切换 + 全屏缩放）、工具调用与每轮折叠式变更文件汇总条、居中低噪的 `/compact` 与自动压缩分割线（摘要步数、压缩前/后与摘要 token、耗时，及压缩后诚实标记待刷新的顶栏 `CTX` 状态提示），附带消息时间与实时/定稿耗时明细；侧边栏实时呈现并发会话「运行中」与「后台已完成未读」标记；触发 `ask` 规则时实时弹出 **Allow / Reject** 审批卡片，支持 4 档提示音量、试听与桌面通知。
 - **完整指令、快捷短语与三态输入框**：
-  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/fork`、`/btw`、`/files`、`/outline`、`/search`、`/usage`、`/credits`、`/mcp`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`，其中 `/fork [追问]`、`/btw [问题]`、`/files <关键词>`、`/outline <关键词>`、`/search <关键词>` 支持带参直达或立即执行）；
+  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/new`、`/clear`、`/resume`、`/fork`、`/btw`、`/files`、`/diff`、`/outline`、`/search`、`/context`、`/theme`、`/copy`、`/model`、`/effort`、`/usage`、`/credits`、`/mcp`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`，以及纯 `/plan` 快捷切模式；完整输入指令名按 `Enter` 可直接执行）；
   - `⚡` 贴按钮弹层整合横向常用 `/` 指令条与跨端同步快捷短语（支持弹窗增删改排序/JSON 导入导出、有草稿或附件时直发自动降级为插入）；
   - 统一三态滞回输入框（单行胶囊 → 双行全宽卡片 + 底栏 `⤢` 放大/还原）、当前会话 `↑`/`↓` 历史回显、运行中插话纠偏（Steering）、一键中断（Cancel），以及图片与文件附件上传（视觉直传、`embeddedContext` 文本注入、临时隔离目录防污染 Git、历史懒加载与灯箱原图查看）。
 - **会话分叉（`/fork`）、右侧统一工作区面板与侧聊（`/btw`）**：

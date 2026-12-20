@@ -28,6 +28,7 @@ import {
   parseStoredWorkspacePanelTab,
   promoteSideChatSession,
   recordSideChatBinding,
+  resolvePlanToggleTarget,
   shouldAllowTreeDirectoryRecursion,
   unbindSideChatForParent,
 } from '../client/lib/workspacePanel.js';
@@ -86,6 +87,7 @@ import {
   computeNextQuotaTimerDelayMs,
   DEFAULT_NOTIFICATION_VOLUME,
   DESKTOP_NOTIFICATION_STORAGE_KEY,
+  formatCompactionMetaParts,
   formatDuration,
   formatFullLocalTime,
   formatLiveDuration,
@@ -9400,4 +9402,180 @@ test('REVIEW_20261220_01 P2-02: active-turn boundary & steering guards in sessio
   assert.equal(settled.activeTurnStartMessageId, null);
   assert.equal(resolveActiveTurnStartIndex(settled), -1);
   assert.equal(hasCompletedTurnBeforeActiveTurn(settled), true);
+});
+
+test('Compaction UI formatting, afterMessageId delta insertion, and CLI local slash bridges', () => {
+  // 1) formatCompactionMetaParts covers historical afterTokens, live pre-refresh, and fallback modes
+  const histParts = formatCompactionMetaParts({
+    stepIndex: 1434,
+    trigger: 'manual',
+    stepsSummarized: 220,
+    beforeTokens: 375_829,
+    summaryTokens: 3_255,
+    afterTokens: 21_300,
+    durationMs: 31_000,
+  });
+  assert.deepEqual(histParts, [
+    '已摘要 220 步',
+    '上下文 375.8K → 21.3K（摘要 3.3K）',
+    '耗时 31s',
+  ]);
+
+  const liveParts = formatCompactionMetaParts({
+    stepIndex: 200,
+    trigger: 'auto',
+    stepsSummarized: 85,
+    beforeTokens: 482_788,
+    summaryTokens: 3_581,
+  });
+  assert.deepEqual(liveParts, [
+    '已摘要 85 步',
+    '上下文 482.8K → 摘要 3.6K（下次发送后更新 CTX）',
+  ]);
+
+  const fbParts = formatCompactionMetaParts({
+    trigger: 'manual',
+    durationMs: 12_400,
+  });
+  assert.deepEqual(fbParts, ['耗时 12s']);
+
+  // 2) applySessionDelta('message_append') with afterMessageId inserts cleanly in live tail & preserves detached windows
+  const liveSnap: ClientSessionSnapshot = {
+    sessionId: 'sess-cmp-1',
+    cwd: '/ws',
+    title: 'Compact Test',
+    isRunning: true,
+    usage: null,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    messages: [
+      { id: 'u1', role: 'user', blocks: [{ id: 'b1', kind: 'text', text: '/compact follow up' }] },
+      { id: 'a1', role: 'assistant', blocks: [{ id: 'b2', kind: 'text', text: 'Done!' }] },
+    ],
+    totalMessages: 2,
+    hasMoreMessages: false,
+    hasNewerMessages: false,
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+  const compactMsg = {
+    id: 'msg_compact_42',
+    role: 'system' as const,
+    blocks: [{ id: 'blk_compact_42', kind: 'compaction' as const, compaction: { trigger: 'manual' as const, stepIndex: 42 } }],
+  };
+  const inserted = applySessionDelta(liveSnap, {
+    kind: 'message_append',
+    message: compactMsg,
+    afterMessageId: 'u1',
+  });
+  assert.deepEqual(
+    inserted.messages.map((m) => m.id),
+    ['u1', 'msg_compact_42', 'a1']
+  );
+  assert.equal(inserted.totalMessages, 3);
+  // Idempotent on duplicate delivery
+  const dup = applySessionDelta(inserted, {
+    kind: 'message_append',
+    message: compactMsg,
+    afterMessageId: 'u1',
+  });
+  assert.equal(dup.messages.length, 3);
+
+  // Detached historical window must NOT splice live system messages into the frozen slice
+  const detachedSnap: ClientSessionSnapshot = {
+    ...liveSnap,
+    hasNewerMessages: true,
+    totalMessages: 20,
+  };
+  const afterDetached = applySessionDelta(detachedSnap, {
+    kind: 'message_append',
+    message: compactMsg,
+    afterMessageId: 'u1',
+  });
+  assert.deepEqual(
+    afterDetached.messages.map((m) => m.id),
+    ['u1', 'a1']
+  );
+  assert.equal(afterDetached.detachedTailEntries?.[0]?.id, 'msg_compact_42');
+  assert.equal(afterDetached.totalMessages, 21);
+
+  // 3) CLI local slash command bridges
+  assert.deepEqual(parseLocalPanelSlashCommand('/diff'), { kind: 'panel', tab: 'git', query: undefined });
+  assert.deepEqual(parseLocalPanelSlashCommand('/diff server/routes.ts'), {
+    kind: 'panel',
+    tab: 'git',
+    query: 'server/routes.ts',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/new'), { kind: 'new' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/clear'), { kind: 'new' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/theme'), { kind: 'theme' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/context'), { kind: 'context' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/copy'), { kind: 'copy' });
+  assert.deepEqual(parseLocalPanelSlashCommand('/plan'), { kind: 'plan_mode' });
+  assert.equal(parseLocalPanelSlashCommand('/plan refactor auth module'), null);
+  assert.deepEqual(parseLocalPanelSlashCommand('/model'), {
+    kind: 'config_select',
+    configKey: 'model',
+    value: undefined,
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/model gemini-4-neon'), {
+    kind: 'config_select',
+    configKey: 'model',
+    value: 'gemini-4-neon',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/effort high'), {
+    kind: 'config_select',
+    configKey: 'thought_level',
+    value: 'high',
+  });
+
+  // 4) Bare /plan mode toggle resolution (enter plan, toggle back to default or first non-plan, handle plan-only & unsupported)
+  assert.deepEqual(
+    resolvePlanToggleTarget({
+      currentModeId: 'accept-edits',
+      availableModes: [
+        { id: 'default', name: 'Default' },
+        { id: 'accept-edits', name: 'Accept edits' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    }),
+    { kind: 'switch', modeId: 'plan', modeName: 'Plan', enteringPlan: true }
+  );
+  assert.deepEqual(
+    resolvePlanToggleTarget({
+      currentModeId: 'plan',
+      availableModes: [
+        { id: 'accept-edits', name: 'Accept edits' },
+        { id: 'default', name: 'Default' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    }),
+    { kind: 'switch', modeId: 'default', modeName: 'Default', enteringPlan: false }
+  );
+  assert.deepEqual(
+    resolvePlanToggleTarget({
+      currentModeId: 'plan',
+      availableModes: [
+        { id: 'accept-edits', name: 'Accept edits' },
+        { id: 'plan', name: 'Plan' },
+      ],
+    }),
+    { kind: 'switch', modeId: 'accept-edits', modeName: 'Accept edits', enteringPlan: false }
+  );
+  assert.deepEqual(
+    resolvePlanToggleTarget({
+      currentModeId: 'plan',
+      availableModes: [{ id: 'plan', name: 'Plan' }],
+    }),
+    { kind: 'already_only_plan' }
+  );
+  assert.deepEqual(
+    resolvePlanToggleTarget({
+      currentModeId: 'default',
+      availableModes: [{ id: 'default', name: 'Default' }],
+    }),
+    { kind: 'unsupported' }
+  );
+  assert.deepEqual(resolvePlanToggleTarget(null), { kind: 'unsupported' });
 });

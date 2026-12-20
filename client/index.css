@@ -1103,9 +1103,25 @@ html[data-font-size="large"] .agy-md {
   line-height: 1.75;
 }
 
+:root {
+  /* 19rem sidebar + 56rem standard chat column (max-w-4xl) + 3rem px-6 + 12px scrollbar/slack */
+  --agy-workspace-panel-chat-reserve: calc(78rem + 12px);
+}
+
+html[data-content-width="wide"] {
+  /* 19rem sidebar + 78rem wide chat column + 3rem px-6 + 12px scrollbar/slack */
+  --agy-workspace-panel-chat-reserve: calc(100rem + 12px);
+}
+
 html[data-content-width="wide"] .agy-chat-column,
 html[data-content-width="wide"] .agy-composer-inner {
   max-width: 78rem;
+}
+
+@media (min-width: 80rem) {
+  .agy-workspace-panel[data-workspace-panel-wide="true"] {
+    width: clamp(540px, calc(100vw - var(--agy-workspace-panel-chat-reserve)), 860px);
+  }
 }
 
 html[data-chat-layout="stream"] .agy-msg-user-wrap {

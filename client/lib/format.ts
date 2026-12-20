@@ -1,4 +1,4 @@
-import type { QuotaBucket, UsageSummary } from '@shared/protocol';
+import type { CompactionInfo, QuotaBucket, UsageSummary } from '@shared/protocol';
 
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
@@ -477,6 +477,37 @@ export function playNotificationChime(
   } catch {
     // AudioContext may be blocked until first user gesture
   }
+}
+
+export function formatCompactionMetaParts(info: CompactionInfo, nowMs = Date.now()): string[] {
+  const parts: string[] = [];
+  if (typeof info.stepsSummarized === 'number' && info.stepsSummarized > 0) {
+    parts.push(`已摘要 ${info.stepsSummarized} 步`);
+  }
+  const hasBefore = typeof info.beforeTokens === 'number' && info.beforeTokens > 0;
+  const hasAfter = typeof info.afterTokens === 'number' && info.afterTokens > 0;
+  const hasSummary = typeof info.summaryTokens === 'number' && info.summaryTokens > 0;
+  if (hasBefore && hasAfter) {
+    parts.push(
+      `上下文 ${formatTokens(info.beforeTokens!)} → ${formatTokens(info.afterTokens!)}${
+        hasSummary ? `（摘要 ${formatTokens(info.summaryTokens!)}）` : ''
+      }`
+    );
+  } else if (hasBefore && hasSummary) {
+    parts.push(`上下文 ${formatTokens(info.beforeTokens!)} → 摘要 ${formatTokens(info.summaryTokens!)}（下次发送后更新 CTX）`);
+  } else if (hasBefore) {
+    parts.push(`压缩前上下文 ${formatTokens(info.beforeTokens!)}（下次发送后更新 CTX）`);
+  } else if (hasSummary) {
+    parts.push(`摘要 ${formatTokens(info.summaryTokens!)}（下次发送后更新 CTX）`);
+  }
+  if (typeof info.durationMs === 'number' && Number.isFinite(info.durationMs) && info.durationMs >= 0) {
+    parts.push(`耗时 ${formatDuration(info.durationMs)}`);
+  }
+  if (parts.length === 0) {
+    const timeStr = formatMessageTime(info.timestamp, nowMs);
+    if (timeStr) parts.push(timeStr);
+  }
+  return parts;
 }
 
 export function showBrowserNotification(title: string, body: string, onClick?: () => void): void {

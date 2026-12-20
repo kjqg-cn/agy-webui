@@ -115,9 +115,24 @@ export function applySessionDelta(
               : prev.messages.length + 1,
         };
       }
+      let nextMessages: ChatMessage[];
+      if (patch.afterMessageId) {
+        const anchorIdx = prev.messages.findIndex((m) => m.id === patch.afterMessageId);
+        if (anchorIdx >= 0 && anchorIdx < prev.messages.length - 1) {
+          nextMessages = [
+            ...prev.messages.slice(0, anchorIdx + 1),
+            patch.message,
+            ...prev.messages.slice(anchorIdx + 1),
+          ];
+        } else {
+          nextMessages = [...prev.messages, patch.message];
+        }
+      } else {
+        nextMessages = [...prev.messages, patch.message];
+      }
       return {
         ...prev,
-        messages: [...prev.messages, patch.message],
+        messages: nextMessages,
         tailObservationSeq: nextSeq,
         totalMessages:
           typeof prev.totalMessages === 'number'

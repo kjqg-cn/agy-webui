@@ -170,6 +170,27 @@ export interface ContextUsage {
   used: number;
   size: number;
   percentage: number;
+  /** True right after compaction while `used` still reflects the pre-compact measurement until the next model turn. */
+  staleAfterCompact?: boolean;
+}
+
+export interface CompactionInfo {
+  /** CHECKPOINT step_index (for deterministic IDs and deduplication; undefined on fallback banners). */
+  stepIndex?: number;
+  /** Whether triggered by manual `/compact` or automatic context compaction. */
+  trigger: 'manual' | 'auto';
+  /** Number of trajectory steps summarized by this compaction. */
+  stepsSummarized?: number;
+  /** Pre-compaction context size in tokens (`input_tokens + cache_read_tokens`). */
+  beforeTokens?: number;
+  /** Generated compaction summary length in tokens (`output_tokens`). */
+  summaryTokens?: number;
+  /** Measured post-compaction context size on the next model call (populated on replay / subsequent turns). */
+  afterTokens?: number;
+  /** Compaction duration in milliseconds (populated on live pure `/compact`). */
+  durationMs?: number;
+  /** ISO-8601 timestamp. */
+  timestamp?: string;
 }
 
 export interface ImageAttachment {
@@ -256,7 +277,8 @@ export type ChatBlock =
       isText?: boolean;
     }
   | { id: string; kind: 'tool'; tool: ToolCallItem }
-  | { id: string; kind: 'plan'; entries: PlanEntry[] };
+  | { id: string; kind: 'plan'; entries: PlanEntry[] }
+  | { id: string; kind: 'compaction'; compaction: CompactionInfo };
 
 export interface ChatMessage {
   id: string;
@@ -536,7 +558,12 @@ export type ServerWsMessage =
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
-  | { kind: 'message_append'; message: ChatMessage }
+  | {
+      kind: 'message_append';
+      message: ChatMessage;
+      /** Optional anchor message ID to insert a system event message right after (defaults to tail append). */
+      afterMessageId?: string;
+    }
   | {
       kind: 'block_text_delta';
       messageId: string;
@@ -812,12 +839,19 @@ export class SessionStateVersionTracker {
 }
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
+  { name: 'new', description: '开始新的草稿会话', source: 'webui', aliases: ['clear'] },
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
   { name: 'fork', description: '从当前会话分叉出新会话（共享同一工作目录）', source: 'webui' },
   { name: 'btw', description: '在右侧面板开启当前会话的临时侧聊', source: 'webui' },
   { name: 'files', description: '打开右侧项目文件树面板', source: 'webui' },
+  { name: 'diff', description: '打开右侧 Git 变更与 Diff 面板', source: 'webui' },
   { name: 'outline', description: '打开右侧当前会话提问目录', source: 'webui' },
   { name: 'search', description: '打开右侧跨分页会话搜索', source: 'webui' },
+  { name: 'context', description: '查看当前会话上下文用量详情', source: 'webui' },
+  { name: 'theme', description: '打开外观与主题工作台', source: 'webui' },
+  { name: 'copy', description: '复制本会话最后一条助手回复', source: 'webui' },
+  { name: 'model', description: '查看或切换当前会话模型', source: 'webui' },
+  { name: 'effort', description: '查看或切换当前会话思考强度', source: 'webui' },
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
   { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },
   { name: 'config', description: '查看当前 settings.json 配置（已脱敏）', source: 'webui', aliases: ['settings'] },

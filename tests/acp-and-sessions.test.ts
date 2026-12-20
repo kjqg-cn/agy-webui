@@ -36,6 +36,9 @@ import { createApiRouter } from '../server/routes.js';
 import {
   applyAcpSessionUpdate,
   clampToolOutput,
+  extractTranscriptRecords,
+  mergeSlashCommands,
+  readTranscriptTailCheckpoints,
   selectAdaptiveTailMessages,
   SessionManager,
 } from '../server/session-manager.js';
@@ -49,7 +52,12 @@ import {
   shouldApplyRunningFromPromptAck,
   type ClientSessionSnapshot,
 } from '../client/lib/sessionWindow.js';
-import { SessionStateVersionTracker, type ChatMessage, type ServerWsMessage } from '../shared/protocol.js';
+import {
+  SessionStateVersionTracker,
+  type ChatMessage,
+  type ServerWsMessage,
+  type SessionDeltaPatch,
+} from '../shared/protocol.js';
 import { extractTurnChangedFiles } from '../shared/turn-changes.js';
 import { makeEmptyManagedState } from './helpers.js';
 
@@ -7303,6 +7311,601 @@ test('P3-2: SessionManager.forkSession & POST /api/sessions/:id/fork enforce tru
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('/compact visualization: transcript CHECKPOINT hydration, stale CTX gating, live retry/fallback, and pagination/slash safety', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-compact-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const brainRoot = path.join(tmpDir, 'brain');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+
+  try {
+    // 1) Pure extractTranscriptRecords & readTranscriptTailCheckpoints (multi-checkpoint, half-line guard, transcript_full fallback)
+    const parseFile = path.join(tmpDir, 'parse.jsonl');
+    const line1 = JSON.stringify({
+      step_index: 10,
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: '2026-12-20T10:00:00Z',
+      content: '<USER_REQUEST>\nFirst task\n</USER_REQUEST>',
+    });
+    const line2 = JSON.stringify({
+      step_index: 15,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-20T10:00:10Z',
+      input_tokens: 10_000,
+      cache_read_tokens: 200_000,
+      output_tokens: 400,
+      content: 'First answer',
+    });
+    const line3 = JSON.stringify({
+      step_index: 120,
+      type: 'CHECKPOINT',
+      source: 'SYSTEM',
+      status: 'DONE',
+      created_at: '2026-12-20T10:01:00Z',
+      input_tokens: 3_000,
+      cache_read_tokens: 372_800,
+      output_tokens: 3_255,
+      content: '# Resuming...',
+    });
+    const line4 = JSON.stringify({
+      step_index: 121,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      created_at: '2026-12-20T10:01:05Z',
+      input_tokens: 17_000,
+      cache_read_tokens: 4_300,
+      output_tokens: 200,
+      content: 'Continued after auto-compact',
+    });
+    const line5 = JSON.stringify({
+      step_index: 200,
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: '2026-12-20T10:05:00Z',
+      content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+    });
+    const line6 = JSON.stringify({
+      step_index: 340,
+      type: 'CHECKPOINT',
+      source: 'SYSTEM',
+      status: 'DONE',
+      created_at: '2026-12-20T10:05:31Z',
+      input_tokens: 482_788,
+      cache_read_tokens: 0,
+      output_tokens: 3_581,
+      content: '# Resuming...',
+    });
+
+    // Write lines 1..5 + HALF of line6 (no trailing newline) to verify half-line protection
+    await fs.writeFile(
+      parseFile,
+      [line1, line2, line3, line4, line5].join('\n') + '\n' + line6.slice(0, 40),
+      'utf8'
+    );
+    const partial = await extractTranscriptRecords(parseFile);
+    assert.equal(partial.checkpoints.length, 1);
+    assert.equal(partial.checkpoints[0].trigger, 'auto');
+    assert.equal(partial.checkpoints[0].stepsSummarized, 120);
+    assert.equal(partial.checkpoints[0].beforeTokens, 375_800);
+    assert.equal(partial.checkpoints[0].summaryTokens, 3_255);
+    assert.equal(partial.checkpoints[0].afterTokens, 21_300);
+    assert.equal(partial.trailingCompactPending, false);
+
+    // Finish writing the rest of line6 + '\n' and incrementally read from cursor
+    await fs.appendFile(parseFile, line6.slice(40) + '\n', 'utf8');
+    const tail = await readTranscriptTailCheckpoints(parseFile, partial.cursor);
+    assert.equal(tail.checkpoints.length, 1);
+    assert.equal(tail.checkpoints[0].stepIndex, 340);
+    assert.equal(tail.checkpoints[0].trigger, 'manual');
+    assert.equal(tail.checkpoints[0].stepsSummarized, 220);
+    assert.equal(tail.checkpoints[0].beforeTokens, 482_788);
+    assert.equal(tail.checkpoints[0].summaryTokens, 3_581);
+    assert.equal(tail.checkpoints[0].afterTokens, undefined);
+    assert.equal(tail.trailingCompactPending, true);
+
+    // 2) Historical hydration decoupled from TurnMetricsStore claimed turns + Promise.all stale CTX gating + reload idempotency
+    const histSid = '44444444-4444-4444-8444-000000000001';
+    const histLogsDir = path.join(brainRoot, histSid, '.system_generated', 'logs');
+    await fs.mkdir(histLogsDir, { recursive: true });
+    // Use transcript_full.jsonl only to also exercise dual-path fallback
+    await fs.writeFile(
+      path.join(histLogsDir, 'transcript_full.jsonl'),
+      [line1, line2, line5, line6].join('\n') + '\n',
+      'utf8'
+    );
+
+    const metricsStore = new TurnMetricsStore({ filePath: path.join(tmpDir, TURN_METRICS_FILE_NAME) });
+    metricsStore.recordTurn({
+      sessionId: histSid,
+      userTurnIndex: 0,
+      textHash: '00000000',
+      sentAt: '2026-12-20T10:00:00Z',
+      completedAt: '2026-12-20T10:00:10Z',
+      durationMs: 10_000,
+      waitMs: 0,
+      status: 'completed',
+      textBlocks: [],
+      thoughtBlocks: [],
+      tools: [],
+    });
+
+    const emitter = new EventEmitter();
+    let nextPromptBehavior: 'pure-compact-delayed' | 'compact-with-answer' | 'normal-post-compact' | 'cancel' =
+      'normal-post-compact';
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, version: '1.6.1', serverName: 'mock-acp', stderrTail: [] }),
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown> = {}) {
+        const sid = String(params.sessionId || '');
+        if (method === 'session/load') {
+          if (sid === histSid) {
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First task' } },
+              },
+            });
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'step-15',
+                  content: { type: 'text', text: 'First answer' },
+                },
+              },
+            });
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '/compact' } },
+              },
+            });
+            setTimeout(() => {
+              emitter.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: { sessionUpdate: 'usage_update', used: 482_788, size: 1_048_576 },
+                },
+              });
+              emitter.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'available_commands_update',
+                    availableCommands: [
+                      { name: 'compact', description: 'Compact' },
+                      { name: 'usage', description: 'Show usage' },
+                    ],
+                  },
+                },
+              });
+            }, 5);
+          }
+          return {
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/prompt') {
+          if (nextPromptBehavior === 'normal-post-compact') {
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'step-400',
+                  content: { type: 'text', text: 'Fresh reply' },
+                },
+              },
+            });
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'usage_update', used: 22_000, size: 1_048_576 },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          if (nextPromptBehavior === 'pure-compact-delayed') {
+            const logFile = path.join(brainRoot, sid, '.system_generated', 'logs', 'transcript.jsonl');
+            await fs.mkdir(path.dirname(logFile), { recursive: true });
+            // Simulate delayed flush 15ms AFTER session/prompt returns
+            setTimeout(() => {
+              const cpLine = JSON.stringify({
+                step_index: 500,
+                type: 'CHECKPOINT',
+                source: 'SYSTEM',
+                status: 'DONE',
+                created_at: '2026-12-20T10:10:00Z',
+                input_tokens: 300_000,
+                cache_read_tokens: 50_000,
+                output_tokens: 2_800,
+              });
+              void fs.appendFile(logFile, cpLine + '\n', 'utf8');
+            }, 15);
+            return { stopReason: 'end_turn' };
+          }
+          if (nextPromptBehavior === 'compact-with-answer') {
+            const logFile = path.join(brainRoot, sid, '.system_generated', 'logs', 'transcript.jsonl');
+            await fs.mkdir(path.dirname(logFile), { recursive: true });
+            const cpLine = JSON.stringify({
+              step_index: 610,
+              type: 'CHECKPOINT',
+              source: 'SYSTEM',
+              status: 'DONE',
+              created_at: '2026-12-20T10:15:00Z',
+              input_tokens: 210_000,
+              cache_read_tokens: 0,
+              output_tokens: 1_900,
+            });
+            await fs.appendFile(logFile, cpLine + '\n', 'utf8');
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'step-612',
+                  content: { type: 'text', text: 'Answer after compact' },
+                },
+              },
+            });
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: 'usage_update', used: 19_500, size: 1_048_576 },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          if (nextPromptBehavior === 'cancel') {
+            return { stopReason: 'cancelled' };
+          }
+        }
+        return {};
+      },
+    });
+
+    const cfg = {
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'test-token-compact-0001',
+      allowedOrigins: [],
+      trustProxy: 'loopback',
+      authGlobalMaxFailures: 60,
+      authGlobalWindowSec: 60,
+      sessionSizeWaitMs: 0,
+      sessionSizeRefreshWaitMs: 0,
+      agyBin: 'agy',
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+      extraWorkspaces: [],
+      extraLogDirs: [],
+      processPerSession: false,
+      quotaCacheTtlSec: 300,
+      updateCheckCacheTtlSec: 1800,
+      agyProxy: 'direct',
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit',
+      projectRoot: tmpDir,
+      runtimeRoot: tmpDir,
+    } as unknown as ServerConfig;
+    const workspaces = new WorkspaceService(cfg);
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+      initialMetaWaitMs: 80,
+      compactRetryDelaysMs: [25, 40],
+      brainRoots: [brainRoot],
+      turnMetrics: metricsStore,
+    });
+
+    const snap1 = await mgr.loadOrGetSession(histSid, wsDir, false);
+    assert.deepEqual(
+      snap1.messages.map((m) => `${m.role}:${m.id}`),
+      [
+        `user:${snap1.messages[0].id}`,
+        `assistant:${snap1.messages[1].id}`,
+        `user:${snap1.messages[2].id}`,
+        'system:msg_compact_340',
+      ]
+    );
+    assert.equal(snap1.usage?.staleAfterCompact, true, 'trailing CHECKPOINT must mark initial usage staleAfterCompact');
+
+    // Late idle usage_update arriving AFTER load must preserve staleAfterCompact: true
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: histSid, update: { sessionUpdate: 'usage_update', used: 482_788, size: 1_048_576 } },
+    });
+    const snapAfterLateIdleUsage = await mgr.loadOrGetSession(histSid, wsDir, false);
+    assert.equal(snapAfterLateIdleUsage.usage?.staleAfterCompact, true);
+
+    // Outline and search ignore system compaction dividers
+    const outline = await mgr.getSessionOutline(histSid, wsDir);
+    assert.equal(outline.totalTurns, 2);
+    const searchRes = await mgr.searchSessionMessages(histSid, 'Resuming', { cwd: wsDir });
+    assert.equal(searchRes.totalMatches, 0);
+
+    // Reloading is 100% idempotent (zero duplicate msg_compact_340)
+    const snapReload = await mgr.loadOrGetSession(histSid, wsDir, true);
+    assert.equal(snapReload.messages.filter((m) => m.id === 'msg_compact_340').length, 1);
+
+    // Next real prompt clears staleAfterCompact when fresh usage_update arrives while running
+    nextPromptBehavior = 'normal-post-compact';
+    const nextTurn = await mgr.acceptAndStartPrompt(histSid, 'Continue working');
+    await nextTurn.completion;
+    const snapAfterNextTurn = await mgr.loadOrGetSession(histSid, wsDir, false);
+    assert.equal(snapAfterNextTurn.usage?.used, 22_000);
+    assert.equal(snapAfterNextTurn.usage?.staleAfterCompact, undefined);
+
+    // 3) Live pure /compact with delayed transcript flush: strict WS causal ordering (message_append -> usage_update -> running_state(false))
+    const wsEvents: SessionDeltaPatch[] = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send(raw: string) {
+        const msg = JSON.parse(raw) as ServerWsMessage;
+        if (msg.type === 'session_delta' && msg.sessionId === histSid) {
+          wsEvents.push(msg.patch);
+        }
+      },
+      on() {},
+    } as unknown as WebSocket;
+    await mgr.subscribe(fakeWs, histSid);
+    wsEvents.length = 0;
+
+    nextPromptBehavior = 'pure-compact-delayed';
+    const compactTurn = await mgr.acceptAndStartPrompt(histSid, '/compact');
+    await compactTurn.completion;
+    const cmpAppendIdx = wsEvents.findIndex(
+      (p) => p.kind === 'message_append' && p.message.id === 'msg_compact_500'
+    );
+    const staleUsageIdx = wsEvents.findIndex(
+      (p) => p.kind === 'usage_update' && p.usage.staleAfterCompact === true
+    );
+    const runningFalseIdx = wsEvents.findIndex(
+      (p) => p.kind === 'running_state' && p.isRunning === false
+    );
+    assert.ok(cmpAppendIdx >= 0, `expected msg_compact_500 append in ${JSON.stringify(wsEvents)}`);
+    assert.ok(staleUsageIdx > cmpAppendIdx, 'stale usage_update must follow compaction message_append');
+    assert.ok(runningFalseIdx > staleUsageIdx, 'running_state(false) must follow compaction + stale usage_update');
+
+    // 4) Live /compact <question> inserts compaction right after user message with afterMessageId (before assistant reply)
+    wsEvents.length = 0;
+    nextPromptBehavior = 'compact-with-answer';
+    const compactWithQ = await mgr.acceptAndStartPrompt(histSid, '/compact summarize status');
+    await compactWithQ.completion;
+    const cmpQPatch = wsEvents.find(
+      (p): p is Extract<SessionDeltaPatch, { kind: 'message_append' }> =>
+        p.kind === 'message_append' && p.message.id === 'msg_compact_610'
+    );
+    assert.ok(cmpQPatch, 'expected msg_compact_610 for /compact <question>');
+    assert.equal(cmpQPatch.afterMessageId, compactWithQ.message.id);
+    const snapAfterQ = await mgr.loadOrGetSession(histSid, wsDir, false);
+    const qUserIdx = snapAfterQ.messages.findIndex((m) => m.id === compactWithQ.message.id);
+    assert.equal(snapAfterQ.messages[qUserIdx + 1]?.id, 'msg_compact_610');
+    assert.equal(snapAfterQ.messages[qUserIdx + 2]?.role, 'assistant');
+    assert.equal(snapAfterQ.usage?.staleAfterCompact, undefined);
+
+    // 5) Fallback banner when no transcript file exists + NO fallback when cancelled
+    const noLogSid = '55555555-5555-4555-8555-000000000001';
+    await mgr.loadOrGetSession(noLogSid, wsDir, false);
+    nextPromptBehavior = 'cancel';
+    const cancelledCompact = await mgr.acceptAndStartPrompt(noLogSid, '/compact');
+    await cancelledCompact.completion;
+    const snapCancelled = await mgr.loadOrGetSession(noLogSid, wsDir, false);
+    assert.equal(
+      snapCancelled.messages.filter((m) => m.role === 'system').length,
+      0,
+      'cancelled /compact must not emit fallback'
+    );
+
+    fakeAcp.request = async (method: string) => (method === 'session/prompt' ? { stopReason: 'end_turn' } : {});
+    const fbTurn = await mgr.acceptAndStartPrompt(noLogSid, '/compact');
+    await fbTurn.completion;
+    const snapFb = await mgr.loadOrGetSession(noLogSid, wsDir, false);
+    const sysMsgs = snapFb.messages.filter((m) => m.role === 'system');
+    assert.equal(sysMsgs.length, 1);
+    assert.equal(sysMsgs[0].blocks[0].kind, 'compaction');
+    if (sysMsgs[0].blocks[0].kind === 'compaction') {
+      assert.equal(sysMsgs[0].blocks[0].compaction.trigger, 'manual');
+      assert.equal(typeof sysMsgs[0].blocks[0].compaction.durationMs, 'number');
+    }
+
+    // 5b) P2-03 regression: if the delayed manual CHECKPOINT flushes AFTER fallback banner, the next normal turn
+    // MUST reconcile it in place without duplicating/misplacing a banner under the new user turn or re-marking CTX stale;
+    // a genuine subsequent auto-compaction must still be emitted normally.
+    const lateLogFile = path.join(brainRoot, noLogSid, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(lateLogFile), { recursive: true });
+    await fs.writeFile(
+      lateLogFile,
+      [
+        JSON.stringify({
+          step_index: 88,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-20T10:20:00Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 90,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-20T10:20:05Z',
+          input_tokens: 180_000,
+          cache_read_tokens: 0,
+          output_tokens: 2_400,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    fakeAcp.request = async (method: string) => {
+      if (method === 'session/prompt') {
+        await fs.appendFile(
+          lateLogFile,
+          [
+            JSON.stringify({
+              step_index: 91,
+              type: 'USER_INPUT',
+              source: 'USER_EXPLICIT',
+              created_at: '2026-12-20T10:21:00Z',
+              content: '<USER_REQUEST>\nFollow up after delayed compact\n</USER_REQUEST>',
+            }),
+            JSON.stringify({
+              step_index: 92,
+              type: 'PLANNER_RESPONSE',
+              created_at: '2026-12-20T10:21:02Z',
+              content: 'Normal reply',
+              input_tokens: 25_000,
+              cache_read_tokens: 0,
+            }),
+          ].join('\n') + '\n',
+          'utf8'
+        );
+        emitter.emit('notification', {
+          method: 'session/update',
+          params: {
+            sessionId: noLogSid,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'step-92',
+              content: { type: 'text', text: 'Normal reply' },
+            },
+          },
+        });
+        emitter.emit('notification', {
+          method: 'session/update',
+          params: {
+            sessionId: noLogSid,
+            update: { sessionUpdate: 'usage_update', used: 25_000, size: 1_048_576 },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    };
+
+    const followUpAfterFb = await mgr.acceptAndStartPrompt(noLogSid, 'Follow up after delayed compact');
+    await followUpAfterFb.completion;
+    const snapAfterReconcile = await mgr.loadOrGetSession(noLogSid, wsDir, false);
+    const reconciledSys = snapAfterReconcile.messages.filter((m) => m.role === 'system');
+    assert.equal(reconciledSys.length, 1, 'late manual CHECKPOINT after fallback must not duplicate under next turn');
+    const fbUserIdx = snapAfterReconcile.messages.findIndex((m) => m.id === fbTurn.message.id);
+    assert.equal(snapAfterReconcile.messages[fbUserIdx + 1]?.id, reconciledSys[0].id);
+    if (reconciledSys[0].blocks[0].kind === 'compaction') {
+      assert.equal(reconciledSys[0].blocks[0].compaction.stepIndex, 90);
+      assert.equal(reconciledSys[0].blocks[0].compaction.beforeTokens, 180_000);
+      assert.equal(reconciledSys[0].blocks[0].compaction.summaryTokens, 2_400);
+      assert.equal(reconciledSys[0].blocks[0].compaction.afterTokens, 25_000);
+    }
+    assert.equal(snapAfterReconcile.usage?.used, 25_000);
+    assert.equal(snapAfterReconcile.usage?.staleAfterCompact, undefined);
+
+    // Genuine auto-compaction on a later normal turn is still emitted normally
+    fakeAcp.request = async (method: string) => {
+      if (method === 'session/prompt') {
+        await fs.appendFile(
+          lateLogFile,
+          [
+            JSON.stringify({
+              step_index: 140,
+              type: 'USER_INPUT',
+              source: 'USER_EXPLICIT',
+              created_at: '2026-12-20T10:25:00Z',
+              content: '<USER_REQUEST>\nLong task triggering auto compact\n</USER_REQUEST>',
+            }),
+            JSON.stringify({
+              step_index: 150,
+              type: 'CHECKPOINT',
+              source: 'SYSTEM',
+              status: 'DONE',
+              created_at: '2026-12-20T10:25:05Z',
+              input_tokens: 410_000,
+              cache_read_tokens: 0,
+              output_tokens: 3_100,
+            }),
+            JSON.stringify({
+              step_index: 151,
+              type: 'PLANNER_RESPONSE',
+              created_at: '2026-12-20T10:25:08Z',
+              content: 'Auto-compacted reply',
+              input_tokens: 28_000,
+              cache_read_tokens: 0,
+            }),
+          ].join('\n') + '\n',
+          'utf8'
+        );
+        emitter.emit('notification', {
+          method: 'session/update',
+          params: {
+            sessionId: noLogSid,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'step-151',
+              content: { type: 'text', text: 'Auto-compacted reply' },
+            },
+          },
+        });
+        emitter.emit('notification', {
+          method: 'session/update',
+          params: {
+            sessionId: noLogSid,
+            update: { sessionUpdate: 'usage_update', used: 28_000, size: 1_048_576 },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    };
+    const autoTurn = await mgr.acceptAndStartPrompt(noLogSid, 'Long task triggering auto compact');
+    await autoTurn.completion;
+    const snapAfterAuto = await mgr.loadOrGetSession(noLogSid, wsDir, false);
+    const autoSys = snapAfterAuto.messages.filter((m) => m.role === 'system');
+    assert.equal(autoSys.length, 2, 'subsequent genuine auto-compaction must still be emitted');
+    assert.equal(autoSys[1].id, 'msg_compact_150');
+
+    // 6) selectAdaptiveTailMessages keeps user + system compaction + assistant grouped together
+    const longHistory: ChatMessage[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      longHistory.push({ id: `old_u_${i}`, role: 'user', blocks: [{ id: `ou_${i}`, kind: 'text', text: 'x'.repeat(240) }] });
+      longHistory.push({ id: `old_a_${i}`, role: 'assistant', blocks: [{ id: `oa_${i}`, kind: 'text', text: 'y'.repeat(240) }] });
+    }
+    longHistory.push(
+      { id: 'tail_u', role: 'user', blocks: [{ id: 'tu', kind: 'text', text: '/compact continue' }] },
+      { id: 'tail_sys', role: 'system', blocks: [{ id: 'ts', kind: 'compaction', compaction: { trigger: 'manual' } }] },
+      { id: 'tail_a', role: 'assistant', blocks: [{ id: 'ta', kind: 'text', text: 'z'.repeat(1800) }] }
+    );
+    const tailSlice = selectAdaptiveTailMessages(longHistory, 'mobile');
+    assert.ok(tailSlice.some((m) => m.id === 'tail_u'), 'tail slice must include paired user message across system divider');
+    assert.ok(tailSlice.some((m) => m.id === 'tail_sys'), 'tail slice must include system compaction divider');
+
+    // 7) mergeSlashCommands prefers localized WebUI metadata for intercepted commands like /usage
+    const merged = mergeSlashCommands([
+      { name: 'compact', description: 'Compact now', source: 'acp' },
+      { name: 'usage', description: 'English usage', source: 'acp' },
+    ]);
+    const usageCmd = merged.find((c) => c.name === 'usage');
+    assert.equal(usageCmd?.source, 'webui');
+    assert.ok(merged.some((c) => c.name === 'diff' && c.source === 'webui'));
+    assert.ok(merged.some((c) => c.name === 'compact' && c.source === 'acp'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

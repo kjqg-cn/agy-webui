@@ -18,11 +18,13 @@ import {
   ListChecks,
   Loader2,
   MessageSquarePlus,
+  Sparkles,
   Terminal,
   XCircle,
 } from 'lucide-react';
 import type {
   ChatMessage,
+  CompactionInfo,
   FilePreviewRequest,
   PlanEntry,
   SessionSnapshot,
@@ -45,6 +47,7 @@ import { resolveActiveTurnStartIndex } from '../lib/sessionWindow';
 import { lockItemEnterPace } from '../lib/theme';
 import { extractTurnChangedFiles, type TurnChangedFile } from '../lib/turnChanges';
 import {
+  formatCompactionMetaParts,
   formatDuration,
   formatFullLocalTime,
   formatLiveDuration,
@@ -65,6 +68,76 @@ function formatTurnStatusSuffix(status: TurnFinishStatus | undefined): string {
   if (status === 'cancelled') return '（已中止）';
   if (status === 'failed') return '（异常）';
   return '';
+}
+
+function isActiveTurnCompacting(session: SessionSnapshot): boolean {
+  if (!session.isRunning || session.hasNewerMessages || session.messages.length === 0) return false;
+  const startIdx = resolveActiveTurnStartIndex(session);
+  if (startIdx < 0) return false;
+  let lastCompactUserIdx = -1;
+  for (let i = startIdx; i < session.messages.length; i += 1) {
+    const m = session.messages[i];
+    if (m.role === 'user') {
+      const text = m.blocks
+        .filter((b): b is Extract<ChatMessage['blocks'][number], { kind: 'text' }> => b.kind === 'text')
+        .map((b) => b.text)
+        .join('\n');
+      if (/^\s*\/compact(?:\s|$)/i.test(text)) {
+        lastCompactUserIdx = i;
+      }
+    }
+  }
+  if (lastCompactUserIdx < 0) return false;
+  for (let i = lastCompactUserIdx + 1; i < session.messages.length; i += 1) {
+    if (session.messages[i].role === 'assistant' && session.messages[i].blocks.length > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function CompactionDivider({
+  info,
+  compact = false,
+}: {
+  info: CompactionInfo;
+  compact?: boolean;
+}) {
+  const title = info.trigger === 'auto' ? '会话上下文已自动压缩' : '会话上下文已压缩';
+  const metaParts = useMemo(() => formatCompactionMetaParts(info), [info]);
+  const fullTime = formatFullLocalTime(info.timestamp);
+
+  return (
+    <div
+      role="status"
+      data-compaction-divider="true"
+      data-compaction-trigger={info.trigger}
+      title={fullTime ? `${title} · ${fullTime}` : title}
+      className={compact ? 'my-1.5 px-1 py-1 text-center' : 'my-2 px-2 py-1.5 text-center'}
+    >
+      <div className="flex items-center gap-2.5">
+        <div className="h-px flex-1 bg-slate-200/90 dark:bg-slate-800" />
+        <div
+          className={`inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-500/20 bg-indigo-500/8 font-medium text-indigo-600 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-300 ${
+            compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-0.5 text-[11px]'
+          }`}
+        >
+          <Sparkles className={compact ? 'h-2.5 w-2.5 shrink-0' : 'h-3 w-3 shrink-0'} />
+          <span>{title}</span>
+        </div>
+        <div className="h-px flex-1 bg-slate-200/90 dark:bg-slate-800" />
+      </div>
+      {metaParts.length > 0 && (
+        <div
+          className={`mt-1 break-words leading-relaxed text-slate-500 tabular-nums dark:text-slate-400 ${
+            compact ? 'text-[10px]' : 'text-[11px]'
+          }`}
+        >
+          {metaParts.join(' · ')}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function formatAssistantTimingLabel(opts: {
@@ -1332,6 +1405,7 @@ export function ChatArea({
           {session.isRunning && !session.hasNewerMessages && (() => {
             const waitingForUser =
               (session.pendingPermissions?.length || 0) + (session.pendingElicitations?.length || 0) > 0;
+            const compacting = !waitingForUser && isActiveTurnCompacting(session);
             return (
               <div
                 className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ${
@@ -1348,7 +1422,9 @@ export function ChatArea({
                 <span>
                   {waitingForUser
                     ? '等待你的确认...'
-                    : 'Agent 正在执行中...'}
+                    : compacting
+                      ? '正在压缩会话上下文...'
+                      : 'Agent 正在执行中...'}
                 </span>
                 {session.turnStartedAt && (
                   <span className="inline-flex items-center gap-1 tabular-nums">
@@ -1358,7 +1434,9 @@ export function ChatArea({
                   </span>
                 )}
                 {!waitingForUser && (
-                  <span className="text-[11px] opacity-75">（可直接发消息插话，或点击下方停止）</span>
+                  <span className="text-[11px] opacity-75">
+                    {compacting ? '（完成后将展示压缩摘要，可点击下方停止）' : '（可直接发消息插话，或点击下方停止）'}
+                  </span>
                 )}
               </div>
             );
@@ -1434,6 +1512,35 @@ const MessageBubble = React.memo(function MessageBubble({
     () => (message.role === 'assistant' ? extractTurnChangedFiles(message.blocks, cwd) : []),
     [message.role, message.blocks, cwd]
   );
+
+  if (message.role === 'system') {
+    const compactionBlocks = message.blocks.filter(
+      (b): b is Extract<ChatMessage['blocks'][number], { kind: 'compaction' }> => b.kind === 'compaction'
+    );
+    if (compactionBlocks.length > 0) {
+      return (
+        <div data-message-id={message.id}>
+          {compactionBlocks.map((b) => (
+            <CompactionDivider key={b.id} info={b.compaction} />
+          ))}
+        </div>
+      );
+    }
+    const sysText = message.blocks
+      .filter((b): b is Extract<ChatMessage['blocks'][number], { kind: 'text' }> => b.kind === 'text')
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (!sysText) return null;
+    return (
+      <div
+        data-message-id={message.id}
+        className="my-1.5 text-center text-[11px] text-slate-400 dark:text-slate-500"
+      >
+        {sysText}
+      </div>
+    );
+  }
 
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);

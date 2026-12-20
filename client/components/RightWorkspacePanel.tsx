@@ -219,8 +219,9 @@ export function RightWorkspacePanel({
         role="complementary"
         aria-label="工作区面板"
         data-workspace-panel-tab={activeTab}
+        data-workspace-panel-wide={wide ? 'true' : 'false'}
         className={`agy-workspace-panel pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-[transform,width] duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:max-w-none lg:translate-x-0 lg:shadow-none ${
-          wide ? 'lg:w-[460px] xl:w-[540px]' : 'lg:w-[356px] xl:w-96'
+          wide ? 'lg:w-[460px]' : 'lg:w-[356px] xl:w-96'
         } ${visible ? 'translate-x-0' : 'translate-x-full'}`}
       >
         {/* Unified Panel Header */}

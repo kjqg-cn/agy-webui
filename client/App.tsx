@@ -27,6 +27,7 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
+import { copyText } from './lib/clipboard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
@@ -34,8 +35,10 @@ import { hasCompletedTurnBeforeActiveTurn } from './lib/sessionWindow';
 import {
   readStoredWorkspacePanelTab,
   readStoredWorkspacePanelWide,
+  resolvePlanToggleTarget,
   writeStoredWorkspacePanelTab,
   writeStoredWorkspacePanelWide,
+  type LocalExtraSlashAction,
   type WorkspacePanelTab,
 } from './lib/workspacePanel';
 import {
@@ -128,6 +131,36 @@ export default function App() {
   const fileQuerySeqRef = useRef(0);
   const [sideChatPromptReq, setSideChatPromptReq] = useState<SideChatPromptRequest | null>(null);
   const sideChatPromptSeqRef = useRef(0);
+  const [openContextPopoverSeq, setOpenContextPopoverSeq] = useState(0);
+  const [localNotice, setLocalNotice] = useState<{ id: number; message: string } | null>(null);
+  const localNoticeTimerRef = useRef<number | null>(null);
+  const showLocalNotice = React.useCallback((message: string, durationMs = 4500) => {
+    if (localNoticeTimerRef.current !== null) {
+      window.clearTimeout(localNoticeTimerRef.current);
+      localNoticeTimerRef.current = null;
+    }
+    const id = Date.now() + Math.random();
+    setLocalNotice({ id, message });
+    localNoticeTimerRef.current = window.setTimeout(() => {
+      localNoticeTimerRef.current = null;
+      setLocalNotice((curr) => (curr && curr.id === id ? null : curr));
+    }, durationMs);
+  }, []);
+  const dismissLocalNotice = React.useCallback(() => {
+    if (localNoticeTimerRef.current !== null) {
+      window.clearTimeout(localNoticeTimerRef.current);
+      localNoticeTimerRef.current = null;
+    }
+    setLocalNotice(null);
+  }, []);
+  useEffect(
+    () => () => {
+      if (localNoticeTimerRef.current !== null) {
+        window.clearTimeout(localNoticeTimerRef.current);
+      }
+    },
+    []
+  );
   const workspacePanelStateRef = useRef({ open: false, tab: workspacePanelTab });
   const [chatJumpTarget, setChatJumpTarget] = useState<ChatJumpTarget | null>(null);
   const [activeJumpMessageId, setActiveJumpMessageId] = useState<string | null>(null);
@@ -235,6 +268,10 @@ export default function App() {
       if (tab === 'git') {
         const cwd = activeCwdRef.current;
         if (cwd) void refreshGitStatus(cwd);
+        if (opts?.query) {
+          gitTargetSeqRef.current += 1;
+          setGitTargetFile({ path: opts.query, seq: gitTargetSeqRef.current });
+        }
       }
       setWorkspacePanelSync(true, tab);
     },
@@ -1215,6 +1252,123 @@ export default function App() {
       ? ui.activeSession.availableCommands
       : ui.draftCommands;
 
+  const handleLocalSlashAction = (action: LocalExtraSlashAction) => {
+    if (action.kind === 'new') {
+      handleCreateSession();
+      return;
+    }
+    if (action.kind === 'theme') {
+      setAppearanceModalOpen(true);
+      void ui.refreshAppearance();
+      return;
+    }
+    if (action.kind === 'context') {
+      const usage = ui.activeSession?.usage;
+      if (usage && usage.size > 0) {
+        setOpenContextPopoverSeq((n) => n + 1);
+      } else {
+        showLocalNotice('当前会话暂无上下文用量数据（发送首条消息后即可查看）');
+      }
+      return;
+    }
+    if (action.kind === 'copy') {
+      const msgs = ui.activeSession?.messages || [];
+      let latestText = '';
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (m.role !== 'assistant') continue;
+        const joined = m.blocks
+          .filter(
+            (b): b is Extract<(typeof m.blocks)[number], { kind: 'text' }> =>
+              b.kind === 'text' && Boolean(b.text.trim())
+          )
+          .map((b) => b.text)
+          .join('\n\n')
+          .trim();
+        if (joined) {
+          latestText = joined;
+          break;
+        }
+      }
+      if (!latestText) {
+        showLocalNotice('当前会话暂无可复制的助手回复');
+        return;
+      }
+      void copyText(latestText).then((ok) => {
+        showLocalNotice(ok ? '已复制本会话最后一条助手回复' : '复制失败，请检查浏览器剪贴板权限');
+      });
+      return;
+    }
+    if (action.kind === 'plan_mode') {
+      const target = resolvePlanToggleTarget(effectiveModes);
+      if (target.kind === 'unsupported') {
+        showLocalNotice('当前会话不支持 Plan 模式');
+        return;
+      }
+      if (target.kind === 'already_only_plan') {
+        showLocalNotice('当前已处于 Plan 模式');
+        return;
+      }
+      if (ui.setMode(target.modeId)) {
+        showLocalNotice(
+          target.enteringPlan
+            ? '已切换至 Plan（只读规划）模式'
+            : `已退出 Plan 模式，切换至 ${target.modeName}`
+        );
+      } else {
+        dismissLocalNotice();
+      }
+      return;
+    }
+    if (action.kind === 'config_select') {
+      const label = action.configKey === 'model' ? '模型' : '思考强度';
+      const cmdName = action.configKey === 'model' ? 'model' : 'effort';
+      const opt = effectiveConfigOptions.find(
+        (o) => o.id === action.configKey || o.category === action.configKey
+      );
+      if (!opt || opt.options.length === 0) {
+        showLocalNotice(`当前会话暂未加载可用${label}选项`);
+        return;
+      }
+      if (!action.value) {
+        const currentLabel = opt.options.find((c) => c.value === opt.currentValue)?.name || opt.currentValue;
+        const choices = opt.options.map((c) => c.value).join(' / ');
+        showLocalNotice(
+          `当前${label}：${currentLabel}（可在底部切换，或输入 /${cmdName} <值>；可选：${choices}）`,
+          8000
+        );
+        return;
+      }
+      const needle = action.value.trim().toLowerCase();
+      const exact = opt.options.find(
+        (c) => c.value.toLowerCase() === needle || c.name.toLowerCase() === needle
+      );
+      const partialMatches = exact
+        ? [exact]
+        : opt.options.filter(
+            (c) => c.value.toLowerCase().includes(needle) || c.name.toLowerCase().includes(needle)
+          );
+      if (partialMatches.length === 1) {
+        const chosen = partialMatches[0];
+        if (ui.setConfigOption(opt.id, chosen.value)) {
+          showLocalNotice(`已将${label}切换为 ${chosen.name}`);
+        } else {
+          dismissLocalNotice();
+        }
+      } else if (partialMatches.length > 1) {
+        showLocalNotice(
+          `匹配到多个${label}选项，请输入更精确名称：${partialMatches.map((c) => c.value).join(' / ')}`,
+          8000
+        );
+      } else {
+        showLocalNotice(
+          `未匹配到${label}「${action.value}」，可选：${opt.options.map((c) => c.value).join(' / ')}`,
+          8000
+        );
+      }
+    }
+  };
+
   return (
     <div className="agy-app-shell flex h-full w-full overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <Sidebar
@@ -1272,6 +1426,7 @@ export default function App() {
           unreadFailedCount={sidebarBadgeCounts.unreadFailedCount}
           workspacePanelOpen={workspacePanelOpen}
           workspacePanelTab={workspacePanelTab}
+          openContextPopoverSeq={openContextPopoverSeq}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onChangeColorMode={handleQuickChangeColorMode}
           onChangeThemePreset={handleQuickChangePreset}
@@ -1345,6 +1500,28 @@ export default function App() {
               onClick={ui.dismissForkNotice}
               className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
               aria-label="关闭分叉提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {localNotice && !ui.forkNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-local-slash-notice="true"
+            className="flex shrink-0 items-start justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200"
+          >
+            <span className="flex min-w-0 items-start gap-1.5">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 break-words leading-relaxed">{localNotice.message}</span>
+            </span>
+            <button
+              type="button"
+              onClick={dismissLocalNotice}
+              className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
+              aria-label="关闭操作提示"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1516,6 +1693,7 @@ export default function App() {
               onOpenResume={handleOpenResume}
               onForkSession={(initialPrompt) => handleForkSession({ initialPrompt })}
               onOpenWorkspacePanel={openWorkspacePanel}
+              onLocalSlashAction={handleLocalSlashAction}
               onPreviewImage={setPreviewImage}
               onOpenFile={openFilePreview}
               onError={ui.showError}

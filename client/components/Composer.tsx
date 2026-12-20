@@ -29,7 +29,11 @@ import type {
 import type { PromptSendStage } from '../hooks/useAgyWebUI';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import { lockControlEnterPace } from '../lib/theme';
-import { parseLocalPanelSlashCommand, type WorkspacePanelTab } from '../lib/workspacePanel';
+import {
+  parseLocalPanelSlashCommand,
+  type LocalExtraSlashAction,
+  type WorkspacePanelTab,
+} from '../lib/workspacePanel';
 import { api } from '../lib/api';
 import { computeComposerPopoverMaxHeight } from '../lib/chatScroll';
 import {
@@ -78,6 +82,7 @@ interface ComposerProps {
     tab: WorkspacePanelTab,
     opts?: { outlineMode?: 'outline' | 'search'; query?: string }
   ) => void;
+  onLocalSlashAction?: (action: LocalExtraSlashAction) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
@@ -259,6 +264,7 @@ export function Composer({
   onOpenResume,
   onForkSession,
   onOpenWorkspacePanel,
+  onLocalSlashAction,
   onPreviewImage,
   onOpenFile,
   onError,
@@ -655,11 +661,16 @@ export function Composer({
       if (!onForkSession) return { handled: false };
       return { handled: true, forkPrompt: action.prompt ?? '' };
     }
-    if (!onOpenWorkspacePanel) return { handled: false };
-    onOpenWorkspacePanel(action.tab, {
-      outlineMode: action.outlineMode,
-      query: action.query,
-    });
+    if (action.kind === 'panel') {
+      if (!onOpenWorkspacePanel) return { handled: false };
+      onOpenWorkspacePanel(action.tab, {
+        outlineMode: action.outlineMode,
+        query: action.query,
+      });
+      return { handled: true };
+    }
+    if (!onLocalSlashAction) return { handled: false };
+    onLocalSlashAction(action);
     return { handled: true };
   };
 
@@ -683,19 +694,19 @@ export function Composer({
     setQuickMenuOpen(false);
     const trimmedStart = text.trimStart();
     const isSlashInput = trimmedStart.startsWith('/');
-    const localSlash = tryHandleLocalPanelSlash(`/${cmd.name}`);
-    if (localSlash.handled) {
-      if (localSlash.forkPrompt !== undefined) {
-        if (sending || disabled || submitDisabled) return;
-        void runForkCommand(localSlash.forkPrompt).then((ok) => {
-          if (ok && isSlashInput) setText('');
-        });
+    if (cmd.source === 'webui') {
+      const localSlash = tryHandleLocalPanelSlash(`/${cmd.name}`);
+      if (localSlash.handled) {
+        if (localSlash.forkPrompt !== undefined) {
+          if (sending || disabled || submitDisabled) return;
+          void runForkCommand(localSlash.forkPrompt).then((ok) => {
+            if (ok && isSlashInput) setText('');
+          });
+          return;
+        }
+        if (isSlashInput) setText('');
         return;
       }
-      if (isSlashInput) setText('');
-      return;
-    }
-    if (cmd.source === 'webui') {
       if (isSlashInput) setText('');
       void onSend(`/${cmd.name}`, []);
       return;
@@ -870,7 +881,17 @@ export function Composer({
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault();
-        applySlashCommand(matchedCommands[selectedIndex] || matchedCommands[0]);
+        const chosen = matchedCommands[selectedIndex] || matchedCommands[0];
+        const exactMatch =
+          e.key === 'Enter' &&
+          chosen &&
+          text.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`;
+        if (exactMatch) {
+          setSlashDismissed(true);
+          void handleSend();
+          return;
+        }
+        applySlashCommand(chosen);
         return;
       }
     }

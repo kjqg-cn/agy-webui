@@ -25,6 +25,7 @@ import type {
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle } from '../lib/fileLinks';
 import { extractSideChatMessages, type SideChatBinding } from '../lib/workspacePanel';
+import { CompactionDivider } from './ChatArea';
 import { ElicitationBar } from './ElicitationBar';
 import { MarkdownContent } from './MarkdownContent';
 import { PermissionBar } from './PermissionBar';
@@ -102,6 +103,22 @@ function SideChatMessageItem({
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
+
+  if (message.role === 'system') {
+    const compactionBlocks = message.blocks.filter(
+      (b): b is Extract<ChatMessage['blocks'][number], { kind: 'compaction' }> => b.kind === 'compaction'
+    );
+    if (compactionBlocks.length > 0) {
+      return (
+        <div>
+          {compactionBlocks.map((b) => (
+            <CompactionDivider key={b.id} info={b.compaction} compact />
+          ))}
+        </div>
+      );
+    }
+    return null;
+  }
 
   if (message.role === 'user') {
     const userText = message.blocks
