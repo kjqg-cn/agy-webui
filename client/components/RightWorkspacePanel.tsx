@@ -4,22 +4,33 @@ import {
   GitBranch,
   ListTree,
   Maximize2,
+  MessagesSquare,
   Minimize2,
   X,
 } from 'lucide-react';
-import type { FilePreviewRequest, GitStatusSummary } from '@shared/protocol';
+import type {
+  FilePreviewRequest,
+  GitStatusSummary,
+  PendingElicitation,
+  PendingPermission,
+  SessionSnapshot,
+} from '@shared/protocol';
 import { getActiveChatOverlayCount } from '../lib/theme';
-import type { WorkspacePanelTab } from '../lib/workspacePanel';
+import type { SideChatBinding, WorkspacePanelTab } from '../lib/workspacePanel';
 import { GitDiffPane, type GitDrawerTargetFile } from './GitDrawer';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import {
   SessionOutlinePane,
   type SessionNavigatorModeRequest,
 } from './SessionOutlineDrawer';
+import { SideChatPane, type SideChatPromptRequest } from './SideChatPane';
 import {
   WorkspaceFileTreePane,
   type WorkspaceFileQueryRequest,
 } from './WorkspaceFileTreePane';
+
+const NOOP = () => {};
+const NOOP_ASYNC_FALSE = async () => false;
 
 export interface RightWorkspacePanelProps {
   open: boolean;
@@ -30,6 +41,10 @@ export interface RightWorkspacePanelProps {
   cwd: string;
   workspaceName: string;
   sessionId: string | null;
+  sessionTitle?: string;
+  sessionIsRunning?: boolean;
+  sessionHasCompletedTurn?: boolean;
+  sessionHasPlanMode?: boolean;
   totalMessages: number;
   loadedMessageIds: ReadonlySet<string>;
   activeJumpMessageId?: string | null;
@@ -37,6 +52,14 @@ export interface RightWorkspacePanelProps {
   jumpError?: string | null;
   outlineModeReq?: SessionNavigatorModeRequest | null;
   fileQueryReq?: WorkspaceFileQueryRequest | null;
+  sideChatPromptReq?: SideChatPromptRequest | null;
+  sideChatSession?: SessionSnapshot | null;
+  sideChatBinding?: SideChatBinding | null;
+  sideChatLoading?: boolean;
+  sideChatSending?: boolean;
+  sideChatError?: string | null;
+  pendingPermissions?: PendingPermission[];
+  pendingElicitations?: PendingElicitation[];
   gitStatus: GitStatusSummary | null;
   gitTargetFile?: GitDrawerTargetFile | null;
   onSelectTab: (tab: WorkspacePanelTab) => void;
@@ -46,6 +69,23 @@ export interface RightWorkspacePanelProps {
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (target: ImagePreviewTarget) => void;
   onOpenGitDiff: (filePath?: string) => void;
+  onEnsureSideChatLoaded?: () => Promise<boolean> | void;
+  onSendSideChatPrompt?: (text: string) => Promise<boolean>;
+  onCancelSideChatTurn?: () => void;
+  onResetSideChat?: () => void;
+  onPromoteSideChat?: () => void;
+  onRespondPermission?: (
+    sessionId: string,
+    requestId: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string
+  ) => void;
+  onRespondElicitation?: (
+    sessionId: string,
+    requestId: string,
+    action: 'accept' | 'decline' | 'cancel',
+    content?: Record<string, unknown>
+  ) => void;
   onClose: () => void;
 }
 
@@ -58,6 +98,10 @@ export function RightWorkspacePanel({
   cwd,
   workspaceName,
   sessionId,
+  sessionTitle = '',
+  sessionIsRunning = false,
+  sessionHasCompletedTurn = true,
+  sessionHasPlanMode = false,
   totalMessages,
   loadedMessageIds,
   activeJumpMessageId = null,
@@ -65,6 +109,14 @@ export function RightWorkspacePanel({
   jumpError = null,
   outlineModeReq = null,
   fileQueryReq = null,
+  sideChatPromptReq = null,
+  sideChatSession = null,
+  sideChatBinding = null,
+  sideChatLoading = false,
+  sideChatSending = false,
+  sideChatError = null,
+  pendingPermissions = [],
+  pendingElicitations = [],
   gitStatus,
   gitTargetFile = null,
   onSelectTab,
@@ -74,6 +126,13 @@ export function RightWorkspacePanel({
   onOpenFile,
   onPreviewImage,
   onOpenGitDiff,
+  onEnsureSideChatLoaded,
+  onSendSideChatPrompt,
+  onCancelSideChatTurn,
+  onResetSideChat,
+  onPromoteSideChat,
+  onRespondPermission,
+  onRespondElicitation,
   onClose,
 }: RightWorkspacePanelProps) {
   const [entered, setEntered] = useState(false);
@@ -161,22 +220,22 @@ export function RightWorkspacePanel({
         aria-label="工作区面板"
         data-workspace-panel-tab={activeTab}
         className={`agy-workspace-panel pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-[transform,width] duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:max-w-none lg:translate-x-0 lg:shadow-none ${
-          wide ? 'lg:w-[460px] xl:w-[540px]' : 'lg:w-80 xl:w-96'
+          wide ? 'lg:w-[460px] xl:w-[540px]' : 'lg:w-[356px] xl:w-96'
         } ${visible ? 'translate-x-0' : 'translate-x-full'}`}
       >
         {/* Unified Panel Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800 xl:gap-2 xl:px-3">
           <div
             role="tablist"
             aria-label="工作区面板页签"
-            className="flex min-w-0 items-center gap-0.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-950/90"
+            className="flex min-w-0 max-w-full items-center gap-0.5 overflow-x-auto rounded-xl bg-slate-100 p-1 dark:bg-slate-950/90"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'files'}
               onClick={() => onSelectTab('files')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 text-xs font-medium transition xl:px-2 ${
                 activeTab === 'files'
                   ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -191,7 +250,7 @@ export function RightWorkspacePanel({
               role="tab"
               aria-selected={activeTab === 'outline'}
               onClick={() => onSelectTab('outline')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 text-xs font-medium transition xl:px-2 ${
                 activeTab === 'outline'
                   ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -206,7 +265,7 @@ export function RightWorkspacePanel({
               role="tab"
               aria-selected={activeTab === 'git'}
               onClick={() => onSelectTab('git')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 text-xs font-medium transition xl:px-2 ${
                 activeTab === 'git'
                   ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -220,9 +279,28 @@ export function RightWorkspacePanel({
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'sidechat'}
+              onClick={() => onSelectTab('sidechat')}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 text-xs font-medium transition xl:px-2 ${
+                activeTab === 'sidechat'
+                  ? 'bg-white text-indigo-600 shadow-xs dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+              title="临时侧聊 (/btw)"
+            >
+              <MessagesSquare className="h-3.5 w-3.5 shrink-0" />
+              <span>侧聊</span>
+              {sideChatSession?.isRunning && (
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-500" />
+              )}
+            </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5 xl:gap-1">
             <button
               type="button"
               onClick={onToggleWide}
@@ -280,6 +358,34 @@ export function RightWorkspacePanel({
             gitStatus={gitStatus}
             targetFile={gitTargetFile}
             onRefreshStatus={onRefreshGitStatus}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+
+        <div className={activeTab === 'sidechat' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <SideChatPane
+            active={open && activeTab === 'sidechat'}
+            parentSessionId={sessionId}
+            parentSessionTitle={sessionTitle}
+            parentIsRunning={sessionIsRunning}
+            parentHasCompletedTurn={sessionHasCompletedTurn}
+            parentHasPlanMode={sessionHasPlanMode}
+            cwd={cwd}
+            sideChatSession={sideChatSession}
+            binding={sideChatBinding}
+            loading={sideChatLoading}
+            sending={sideChatSending}
+            error={sideChatError}
+            requestedPrompt={sideChatPromptReq}
+            pendingPermissions={pendingPermissions}
+            pendingElicitations={pendingElicitations}
+            onEnsureLoaded={onEnsureSideChatLoaded ?? NOOP}
+            onSendPrompt={onSendSideChatPrompt ?? NOOP_ASYNC_FALSE}
+            onCancelTurn={onCancelSideChatTurn ?? NOOP}
+            onResetSideChat={onResetSideChat ?? NOOP}
+            onPromoteToMain={onPromoteSideChat ?? NOOP}
+            onRespondPermission={onRespondPermission ?? NOOP}
+            onRespondElicitation={onRespondElicitation ?? NOOP}
             onOpenFile={onOpenFile}
           />
         </div>

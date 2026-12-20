@@ -73,6 +73,7 @@ interface ComposerProps {
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
   onOpenResume: () => void;
+  onForkSession?: (initialPrompt?: string) => Promise<boolean> | boolean;
   onOpenWorkspacePanel?: (
     tab: WorkspacePanelTab,
     opts?: { outlineMode?: 'outline' | 'search'; query?: string }
@@ -256,6 +257,7 @@ export function Composer({
   onSetConfig,
   onSetMode,
   onOpenResume,
+  onForkSession,
   onOpenWorkspacePanel,
   onPreviewImage,
   onOpenFile,
@@ -642,19 +644,37 @@ export function Composer({
     detectMention(val, e.target.selectionStart ?? val.length);
   };
 
-  const tryHandleLocalPanelSlash = (rawCommand: string): boolean => {
+  const tryHandleLocalPanelSlash = (rawCommand: string): { handled: boolean; forkPrompt?: string } => {
     const action = parseLocalPanelSlashCommand(rawCommand);
-    if (!action) return false;
+    if (!action) return { handled: false };
     if (action.kind === 'resume') {
       onOpenResume();
-      return true;
+      return { handled: true };
     }
-    if (!onOpenWorkspacePanel) return false;
+    if (action.kind === 'fork') {
+      if (!onForkSession) return { handled: false };
+      return { handled: true, forkPrompt: action.prompt ?? '' };
+    }
+    if (!onOpenWorkspacePanel) return { handled: false };
     onOpenWorkspacePanel(action.tab, {
       outlineMode: action.outlineMode,
       query: action.query,
     });
-    return true;
+    return { handled: true };
+  };
+
+  const runForkCommand = async (forkPrompt?: string): Promise<boolean> => {
+    if (!onForkSession) return false;
+    setAttachMenuOpen(false);
+    setQuickMenuOpen(false);
+    setSending(true);
+    setSendStage({ phase: 'sending' });
+    try {
+      return Boolean(await onForkSession(forkPrompt || undefined));
+    } finally {
+      setSending(false);
+      setSendStage(null);
+    }
   };
 
   const applySlashCommand = (cmd: AcpSlashCommand) => {
@@ -663,7 +683,15 @@ export function Composer({
     setQuickMenuOpen(false);
     const trimmedStart = text.trimStart();
     const isSlashInput = trimmedStart.startsWith('/');
-    if (tryHandleLocalPanelSlash(`/${cmd.name}`)) {
+    const localSlash = tryHandleLocalPanelSlash(`/${cmd.name}`);
+    if (localSlash.handled) {
+      if (localSlash.forkPrompt !== undefined) {
+        if (sending || disabled || submitDisabled) return;
+        void runForkCommand(localSlash.forkPrompt).then((ok) => {
+          if (ok && isSlashInput) setText('');
+        });
+        return;
+      }
       if (isSlashInput) setText('');
       return;
     }
@@ -685,7 +713,20 @@ export function Composer({
     if (behavior === 'send') {
       if (disabled || submitDisabled) return;
       setQuickMenuOpen(false);
-      if (tryHandleLocalPanelSlash(snippet.content)) {
+      const localSlash = tryHandleLocalPanelSlash(snippet.content);
+      if (localSlash.handled) {
+        if (localSlash.forkPrompt !== undefined) {
+          const ok = await runForkCommand(localSlash.forkPrompt);
+          if (ok) {
+            setText('');
+            setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+            setSlashDismissed(false);
+          } else {
+            setText(snippet.content);
+            pendingCaretPosRef.current = snippet.content.length;
+          }
+          return;
+        }
         setText('');
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
         setSlashDismissed(false);
@@ -750,11 +791,23 @@ export function Composer({
     if (disabled || submitDisabled || sending) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
-    if (attachments.length === 0 && tryHandleLocalPanelSlash(trimmed)) {
-      setText('');
-      setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
-      setSlashDismissed(false);
-      return;
+    if (attachments.length === 0) {
+      const localSlash = tryHandleLocalPanelSlash(trimmed);
+      if (localSlash.handled) {
+        if (localSlash.forkPrompt !== undefined) {
+          const ok = await runForkCommand(localSlash.forkPrompt);
+          if (ok) {
+            setText('');
+            setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+            setSlashDismissed(false);
+          }
+          return;
+        }
+        setText('');
+        setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+        setSlashDismissed(false);
+        return;
+      }
     }
     const payloadText = text;
     const payloadItems = attachments;
@@ -1714,11 +1767,13 @@ export function Composer({
               type="button"
               onClick={() => void handleSend()}
               disabled={disabled || submitDisabled || sending || (!text.trim() && attachments.length === 0)}
-              aria-busy={sending}
+              aria-busy={sending || submitDisabled}
               className={`flex h-8 items-center gap-1.5 rounded-full bg-indigo-600 px-2.5 text-xs font-medium text-white transition hover:bg-indigo-500 sm:px-3 ${
                 sending
                   ? 'cursor-wait opacity-85'
-                  : 'disabled:cursor-not-allowed disabled:opacity-40'
+                  : submitDisabled
+                    ? 'cursor-wait opacity-75'
+                    : 'disabled:cursor-not-allowed disabled:opacity-40'
               }`}
               title={
                 sending
@@ -1746,6 +1801,11 @@ export function Composer({
                         ? '建会话...'
                         : '发送中...'}
                   </span>
+                </>
+              ) : submitDisabled ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <span className="hidden whitespace-nowrap sm:inline">加载中</span>
                 </>
               ) : (
                 <>

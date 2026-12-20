@@ -261,6 +261,8 @@ export type ChatBlock =
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
+  /** ACP step-keyed messageId from agent_thought_chunk / agent_message_chunk (used for per-turn session/fork). */
+  acpMessageId?: string;
   /** Client-generated idempotency key echoed on live user messages so WS delivery can confirm stalled HTTP 202s. */
   clientMessageId?: string;
   timestamp?: string;
@@ -340,6 +342,8 @@ export interface SessionSnapshot {
   title: string;
   isRunning: boolean;
   turnStartedAt?: string | null;
+  /** ID of the first user message in the currently active running turn (null when idle). */
+  activeTurnStartMessageId?: string | null;
   serverNow?: string;
   stateVersion?: number;
   bootId?: string;
@@ -360,6 +364,34 @@ export interface SessionSnapshot {
 
 export type SessionMessagesWindowMode = 'contiguous' | 'around';
 export type SessionMessagesDirection = 'before' | 'after';
+
+export type ForkSessionAnchor = 'latest-completed';
+
+export interface ForkSessionRequest {
+  cwd?: string;
+  /** Optional ACP step messageId (e.g. "step-9") or in-memory ChatMessage.id to branch after that turn. */
+  messageId?: string;
+  /**
+   * Optional server-resolved anchor (`'latest-completed'`) used by mid-turn `/btw` side chats
+   * to branch cleanly after the most recent completed assistant turn while the parent session is still running.
+   */
+  anchor?: ForkSessionAnchor;
+  clientRequestId?: string;
+  model?: string;
+  thoughtLevel?: string;
+  mode?: string;
+}
+
+export interface ForkSessionResponse extends SessionSnapshot {
+  forkedFromSessionId: string;
+  forkedAtMessageId?: string;
+  /** Total messages copied into the forked session at fork time (used by side chat to isolate new turns). */
+  baseMessageCount: number;
+  /** Exact number of user turns copied into the forked session across the full unpaginated history. */
+  baseTurnCount: number;
+  /** ID of the last copied message at fork time, or null when forked from an empty session. */
+  forkBoundaryMessageId: string | null;
+}
 
 export interface SessionMessagesPage {
   messages: ChatMessage[];
@@ -522,12 +554,14 @@ export type SessionDeltaPatch =
       lastError?: string | null;
       stateVersion?: number;
       turnStartedAt?: string | null;
+      activeTurnStartMessageId?: string | null;
       serverNow?: string;
     }
   | {
       kind: 'message_meta_update';
       messageId: string;
       messageMeta?: {
+        acpMessageId?: string;
         timestamp?: string;
         completedAt?: string;
         durationMs?: number;
@@ -779,6 +813,8 @@ export class SessionStateVersionTracker {
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
+  { name: 'fork', description: '从当前会话分叉出新会话（共享同一工作目录）', source: 'webui' },
+  { name: 'btw', description: '在右侧面板开启当前会话的临时侧聊', source: 'webui' },
   { name: 'files', description: '打开右侧项目文件树面板', source: 'webui' },
   { name: 'outline', description: '打开右侧当前会话提问目录', source: 'webui' },
   { name: 'search', description: '打开右侧跨分页会话搜索', source: 'webui' },

@@ -13,6 +13,7 @@ import {
   Download,
   FileDiff,
   FileText,
+  GitFork,
   Image as ImageIcon,
   ListChecks,
   Loader2,
@@ -40,6 +41,7 @@ import {
 } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
+import { resolveActiveTurnStartIndex } from '../lib/sessionWindow';
 import { lockItemEnterPace } from '../lib/theme';
 import { extractTurnChangedFiles, type TurnChangedFile } from '../lib/turnChanges';
 import {
@@ -290,6 +292,7 @@ interface ChatAreaProps {
   selectedWorkspaceName: string;
   selectedWorkspacePath?: string;
   recentSessions: SessionSummary[];
+  sideChatBadgeIds?: ReadonlySet<string>;
   draftEnteredViaVt?: boolean;
   jumpTarget?: ChatJumpTarget | null;
   pinBottomSeq?: number;
@@ -302,6 +305,8 @@ interface ChatAreaProps {
   onPreviewImage: (img: ImagePreviewTarget) => void;
   isGitRepo?: boolean;
   onOpenGitDiff?: (filePath: string) => void;
+  forkingSession?: boolean;
+  onForkFromMessage?: (acpMessageId: string) => void;
 }
 
 export function ChatArea({
@@ -316,6 +321,7 @@ export function ChatArea({
   selectedWorkspaceName,
   selectedWorkspacePath = '',
   recentSessions,
+  sideChatBadgeIds,
   draftEnteredViaVt = false,
   jumpTarget = null,
   pinBottomSeq = 0,
@@ -328,6 +334,8 @@ export function ChatArea({
   onPreviewImage,
   isGitRepo = false,
   onOpenGitDiff,
+  forkingSession = false,
+  onForkFromMessage,
 }: ChatAreaProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -374,10 +382,14 @@ export function ChatArea({
       setShowDelayedSwitchPill(false);
       return;
     }
-    const timer = window.setTimeout(() => setShowDelayedSwitchPill(true), 180);
+    const timer = window.setTimeout(() => setShowDelayedSwitchPill(true), 120);
     return () => window.clearTimeout(timer);
   }, [isNonBlockingSwitch]);
   const showSwitchPill = isNonBlockingSwitch && showDelayedSwitchPill;
+  const pendingSessionTitle = useMemo(() => {
+    if (!pendingSessionId) return '';
+    return recentSessions.find((s) => s.sessionId === pendingSessionId)?.title?.trim() || '';
+  }, [pendingSessionId, recentSessions]);
   const hasSessionContainer = !showBlockingSessionLoader && Boolean(session);
   const supportsViewTransition =
     typeof document !== 'undefined' &&
@@ -974,6 +986,11 @@ export function ChatArea({
     measureMessageOffsetInContent,
   ]);
 
+  const draftRecentSessions = useMemo(
+    () => (sideChatBadgeIds?.size ? recentSessions.filter((s) => !sideChatBadgeIds.has(s.sessionId)) : recentSessions),
+    [recentSessions, sideChatBadgeIds]
+  );
+
   // Avoid double-fading draft "recent sessions" cards ONLY when this draft entry is actually
   // presented by a stage View Transition (e.g. desktop "+ 新建会话"); when VT is skipped
   // (mobile open sidebar, active overlay, or unsupported browser) or cards load asynchronously
@@ -984,25 +1001,44 @@ export function ChatArea({
     animateCards: boolean;
   }>(() => ({
     key: draftRecentReadyKey,
-    animateCards: Boolean(draftRecentReadyKey && recentSessions.length === 0),
+    animateCards: Boolean(draftRecentReadyKey && draftRecentSessions.length === 0),
   }));
   const isNewDraftKey = draftRecentReveal.key !== draftRecentReadyKey;
   const nextAnimateCards = isNewDraftKey
-    ? Boolean(draftRecentReadyKey && recentSessions.length === 0)
-    : draftRecentReveal.animateCards || Boolean(draftRecentReadyKey && recentSessions.length === 0);
+    ? Boolean(draftRecentReadyKey && draftRecentSessions.length === 0)
+    : draftRecentReveal.animateCards || Boolean(draftRecentReadyKey && draftRecentSessions.length === 0);
   if (isNewDraftKey || nextAnimateCards !== draftRecentReveal.animateCards) {
     setDraftRecentReveal({ key: draftRecentReadyKey, animateCards: nextAnimateCards });
   }
   const animateDraftRecentCards = !draftEnteredViaVt || nextAnimateCards;
 
-  const switchLoadingPill = showSwitchPill ? (
+  const switchProgressBar = isNonBlockingSwitch ? (
     <div
-      role="status"
-      aria-live="polite"
-      className="agy-fade-in pointer-events-none absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200/90 bg-white/92 px-3 py-1 text-xs font-medium text-slate-600 shadow-sm backdrop-blur-xs dark:border-slate-700/80 dark:bg-slate-900/92 dark:text-slate-300"
+      aria-hidden="true"
+      data-session-switch-progress="true"
+      className="pointer-events-none absolute inset-x-0 top-0 z-30 h-[2.5px] overflow-hidden bg-indigo-500/15 dark:bg-indigo-400/15"
     >
-      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-      <span>正在切换会话...</span>
+      <div className="agy-switch-progress-bar h-full w-2/5 rounded-full" />
+    </div>
+  ) : null;
+
+  const switchLabel = pendingSessionId
+    ? pendingSessionTitle
+      ? `正在切换至「${pendingSessionTitle}」`
+      : '正在切换会话...'
+    : '正在刷新会话...';
+
+  const switchLoadingPill = showSwitchPill ? (
+    <div className="pointer-events-none absolute inset-x-3 top-3.5 z-30 flex justify-center">
+      <div
+        role="status"
+        aria-live="polite"
+        data-session-switch-pill="true"
+        className="agy-pop-down agy-switch-pill flex max-w-[min(24rem,100%)] items-center gap-2 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg shadow-indigo-600/30 ring-1 ring-white/20 dark:bg-indigo-500 dark:shadow-indigo-950/60 dark:ring-white/15"
+      >
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-white" />
+        <span className="truncate">{switchLabel}</span>
+      </div>
     </div>
   ) : null;
 
@@ -1016,13 +1052,16 @@ export function ChatArea({
   }
 
   if (!session) {
-    const showRecentBlock = recentSessions.length > 0 || sessionsLoading;
-    const showRecentSkeleton = sessionsLoading && recentSessions.length === 0;
+    const showRecentBlock = draftRecentSessions.length > 0 || sessionsLoading;
+    const showRecentSkeleton = sessionsLoading && draftRecentSessions.length === 0;
     return (
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {switchProgressBar}
         {switchLoadingPill}
         <div
-          className="flex flex-1 flex-col items-center overflow-y-auto px-4 pt-[clamp(2rem,14vh,7.5rem)] pb-8"
+          className={`flex flex-1 flex-col items-center overflow-y-auto px-4 pt-[clamp(2rem,14vh,7.5rem)] pb-8 ${
+            showSwitchPill ? 'opacity-55 transition-opacity duration-150' : 'opacity-100'
+          }`}
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           <div
@@ -1088,13 +1127,13 @@ export function ChatArea({
                       ))}
                     </div>
                   </div>
-                ) : recentSessions.length > 0 ? (
+                ) : draftRecentSessions.length > 0 ? (
                   <div className="space-y-2">
                     <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                       最近会话
                     </div>
                     <div className="grid gap-2 sm:grid-cols-2">
-                      {recentSessions.slice(0, 4).map((s, idx) => {
+                      {draftRecentSessions.slice(0, 4).map((s, idx) => {
                         const isPendingCard = Boolean(pendingSessionId && pendingSessionId === s.sessionId);
                         return (
                           <a
@@ -1123,8 +1162,15 @@ export function ChatArea({
                                 : 'border-slate-200 bg-white hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-900/70'
                             }`}
                           >
-                            <div className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-100">
-                              {s.title}
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+                                {s.title}
+                              </div>
+                              {isPendingCard && (
+                                <span className="inline-flex shrink-0 items-center rounded-md bg-indigo-600/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 motion-safe:animate-pulse dark:bg-indigo-400/20 dark:text-indigo-200">
+                                  切换中
+                                </span>
+                              )}
                             </div>
                             <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
                               <span className="min-w-0 truncate">{s.workspaceName}</span>
@@ -1155,6 +1201,7 @@ export function ChatArea({
 
   return (
     <div className="relative flex-1 overflow-hidden">
+      {switchProgressBar}
       {switchLoadingPill}
       <div
         ref={containerRef}
@@ -1162,7 +1209,9 @@ export function ChatArea({
         onTouchStart={handleUserScrollIntent}
         onWheel={handleUserScrollIntent}
         style={{ overflowAnchor: 'none' }}
-        className="agy-chat h-full overflow-y-auto px-3 py-4 sm:px-6"
+        className={`agy-chat h-full overflow-y-auto px-3 py-4 sm:px-6 ${
+          showSwitchPill ? 'opacity-55 transition-opacity duration-150' : 'opacity-100'
+        }`}
       >
         <div
           ref={contentRef}
@@ -1216,26 +1265,33 @@ export function ChatArea({
               <code className="rounded bg-slate-200/80 px-1 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-200">@</code>{' '}
               引用文件。
             </div>
-          ) : (
-            session.messages.map((msg, msgIdx) => (
-              <MessageBubble
-                key={msg.id}
-                sessionId={session.sessionId}
-                message={msg}
-                cwd={session.cwd}
-                clockOffsetMs={clockOffsetMs}
-                isGitRepo={isGitRepo}
-                canRunLiveThoughts={Boolean(
-                  session.isRunning &&
-                    !session.hasNewerMessages &&
-                    msgIdx === session.messages.length - 1
-                )}
-                onOpenFile={onOpenFile}
-                onOpenGitDiff={onOpenGitDiff}
-                onPreviewImage={onPreviewImage}
-              />
-            ))
-          )}
+          ) : (() => {
+            const activeTurnStartIdx = resolveActiveTurnStartIndex(session);
+            return session.messages.map((msg, msgIdx) => {
+              const isLiveTrailingTurn = Boolean(
+                session.isRunning &&
+                  !session.hasNewerMessages &&
+                  msgIdx === session.messages.length - 1
+              );
+              const isInActiveTurn = activeTurnStartIdx >= 0 && msgIdx >= activeTurnStartIdx;
+              return (
+                <MessageBubble
+                  key={msg.id}
+                  sessionId={session.sessionId}
+                  message={msg}
+                  cwd={session.cwd}
+                  clockOffsetMs={clockOffsetMs}
+                  isGitRepo={isGitRepo}
+                  canRunLiveThoughts={isLiveTrailingTurn}
+                  onOpenFile={onOpenFile}
+                  onOpenGitDiff={onOpenGitDiff}
+                  onPreviewImage={onPreviewImage}
+                  forkDisabled={Boolean(sessionLoading || forkingSession || isInActiveTurn)}
+                  onForkFromMessage={onForkFromMessage}
+                />
+              );
+            });
+          })()}
 
           {session.hasNewerMessages && (
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -1359,6 +1415,8 @@ const MessageBubble = React.memo(function MessageBubble({
   onOpenFile,
   onOpenGitDiff,
   onPreviewImage,
+  forkDisabled = false,
+  onForkFromMessage,
 }: {
   sessionId: string;
   message: ChatMessage;
@@ -1369,6 +1427,8 @@ const MessageBubble = React.memo(function MessageBubble({
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onOpenGitDiff?: (filePath: string) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
+  forkDisabled?: boolean;
+  onForkFromMessage?: (acpMessageId: string) => void;
 }) {
   const changedFiles = useMemo(
     () => (message.role === 'assistant' ? extractTurnChangedFiles(message.blocks, cwd) : []),
@@ -1504,6 +1564,14 @@ const MessageBubble = React.memo(function MessageBubble({
   }
 
   const hasFinalTextCard = message.blocks.some((b) => b.kind === 'text' && b.isTurnFinal);
+  let lastTextBlockIdx = -1;
+  for (let i = message.blocks.length - 1; i >= 0; i -= 1) {
+    if (message.blocks[i].kind === 'text') {
+      lastTextBlockIdx = i;
+      break;
+    }
+  }
+  const canForkTurn = Boolean(message.acpMessageId && onForkFromMessage);
   const turnSummaryLabel =
     !hasFinalTextCard && message.durationMs !== undefined
       ? formatAssistantTimingLabel({
@@ -1557,6 +1625,12 @@ const MessageBubble = React.memo(function MessageBubble({
               timingSource={block.timingSource}
               turnStatus={block.isTurnFinal ? message.turnStatus : undefined}
               onOpenFile={onOpenFile}
+              onForkTurn={
+                canForkTurn && blockIdx === lastTextBlockIdx && message.acpMessageId
+                  ? () => onForkFromMessage?.(message.acpMessageId!)
+                  : undefined
+              }
+              forkDisabled={forkDisabled}
             />
           );
         }
@@ -1571,20 +1645,37 @@ const MessageBubble = React.memo(function MessageBubble({
           onOpenGitDiff={onOpenGitDiff}
         />
       )}
-      {turnSummaryLabel && (
-        <div className="flex items-center px-1 pt-0.5">
-          <TimingPopover
-            kind="assistant"
-            align="left"
-            emphasized
-            label={turnSummaryLabel}
-            timestamp={message.completedAt || message.timestamp}
-            durationMs={message.durationMs}
-            waitMs={message.waitMs}
-            isTurnFinal
-            timingSource={message.timingSource}
-            turnStatus={message.turnStatus}
-          />
+      {(turnSummaryLabel || (canForkTurn && lastTextBlockIdx === -1)) && (
+        <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
+          <div>
+            {turnSummaryLabel && (
+              <TimingPopover
+                kind="assistant"
+                align="left"
+                emphasized
+                label={turnSummaryLabel}
+                timestamp={message.completedAt || message.timestamp}
+                durationMs={message.durationMs}
+                waitMs={message.waitMs}
+                isTurnFinal
+                timingSource={message.timingSource}
+                turnStatus={message.turnStatus}
+              />
+            )}
+          </div>
+          {canForkTurn && lastTextBlockIdx === -1 && message.acpMessageId && (
+            <button
+              type="button"
+              disabled={forkDisabled}
+              onClick={() => onForkFromMessage?.(message.acpMessageId!)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-indigo-600 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+              title="从该回合分叉为新会话（共享同一本地工作目录，不会回滚磁盘文件）"
+              aria-label="从该回合分叉为新会话"
+            >
+              <GitFork className="h-3 w-3" />
+              <span>从此分叉</span>
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -1600,6 +1691,8 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   timingSource,
   turnStatus,
   onOpenFile,
+  onForkTurn,
+  forkDisabled = false,
 }: {
   text: string;
   timestamp?: string;
@@ -1609,6 +1702,8 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onForkTurn?: () => void;
+  forkDisabled?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = () => {
@@ -1648,15 +1743,30 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
             />
           )}
         </div>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-          title="复制本条回复"
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? '已复制' : '复制'}</span>
-        </button>
+        <div className="flex items-center gap-1">
+          {onForkTurn && (
+            <button
+              type="button"
+              disabled={forkDisabled}
+              onClick={onForkTurn}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-indigo-600 active:scale-95 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+              title="从该回合分叉为新会话（共享同一本地工作目录，不会回滚磁盘文件）"
+              aria-label="从该回合分叉为新会话"
+            >
+              <GitFork className="h-3 w-3" />
+              <span>从此分叉</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            title="复制本条回复"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

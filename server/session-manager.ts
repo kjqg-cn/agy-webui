@@ -13,6 +13,7 @@ import {
   type ChatBlock,
   type ChatMessage,
   type ContextUsage,
+  type ForkSessionResponse,
   type ImageAttachment,
   type PendingElicitation,
   type PendingPermission,
@@ -62,6 +63,14 @@ import {
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 
 export { WEBUI_BRIDGED_COMMANDS };
+
+export class SessionOperationError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
 
 const MAX_TOOL_OUTPUT_CHARS = 128 * 1024;
 export const CONTIGUOUS_JUMP_MAX_GAP = 20;
@@ -463,12 +472,22 @@ export function applyAcpSessionUpdate(
   const patches: SessionDeltaPatch[] = [];
   const updateType = String(update.sessionUpdate || '');
 
-  const ensureMessage = (role: 'user' | 'assistant'): ChatMessage => {
+  const ensureMessage = (role: 'user' | 'assistant', acpMessageId?: string): ChatMessage => {
     const last = state.messages[state.messages.length - 1];
     if (last && last.role === role) {
       if (role === 'assistant' && !state.isReplaying && state.activeTurn) {
         if (!state.activeTurn.assistantMessageIds.includes(last.id)) {
           state.activeTurn.assistantMessageIds.push(last.id);
+        }
+      }
+      if (acpMessageId && last.acpMessageId !== acpMessageId) {
+        last.acpMessageId = acpMessageId;
+        if (!state.isReplaying) {
+          patches.push({
+            kind: 'message_meta_update',
+            messageId: last.id,
+            messageMeta: { acpMessageId },
+          });
         }
       }
       return last;
@@ -478,6 +497,7 @@ export function applyAcpSessionUpdate(
         ? `msg_r_${state.sessionId.slice(0, 8)}_${state.messages.length}`
         : `msg_${crypto.randomBytes(6).toString('hex')}`,
       role,
+      ...(acpMessageId ? { acpMessageId } : {}),
       ...(state.isReplaying ? {} : { timestamp: new Date().toISOString(), timingSource: 'live' as const }),
       blocks: [],
     };
@@ -489,7 +509,12 @@ export function applyAcpSessionUpdate(
     return msg;
   };
 
-  const appendTextBlock = (role: 'user' | 'assistant', blockKind: 'text' | 'thought', text: string) => {
+  const appendTextBlock = (
+    role: 'user' | 'assistant',
+    blockKind: 'text' | 'thought',
+    text: string,
+    acpMessageId?: string
+  ) => {
     if (!text) return;
     const nowMs = Date.now();
     if (!state.isReplaying) {
@@ -500,7 +525,7 @@ export function applyAcpSessionUpdate(
         finalizeOpenThoughtBlock(state, patches, nowMs);
       }
     }
-    const msg = ensureMessage(role);
+    const msg = ensureMessage(role, acpMessageId);
     const lastBlock = msg.blocks[msg.blocks.length - 1];
     // Never append new thought chunks onto an already-finalized thought block (e.g. after an in-place `plan` update, R24-01)
     const canAppendToLast =
@@ -662,10 +687,14 @@ export function applyAcpSessionUpdate(
     return patches;
   }
 
+  const rawAcpMsgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+  const acpMessageId =
+    rawAcpMsgId && rawAcpMsgId.length <= 128 && !/[\s\0]/.test(rawAcpMsgId) ? rawAcpMsgId : undefined;
+
   if (updateType === 'agent_thought_chunk') {
     const content = update.content as { type?: string; text?: string } | undefined;
     if (typeof content?.text === 'string') {
-      appendTextBlock('assistant', 'thought', content.text);
+      appendTextBlock('assistant', 'thought', content.text, acpMessageId);
     }
     return patches;
   }
@@ -673,7 +702,7 @@ export function applyAcpSessionUpdate(
   if (updateType === 'agent_message_chunk') {
     const content = update.content as { type?: string; text?: string } | undefined;
     if (typeof content?.text === 'string') {
-      appendTextBlock('assistant', 'text', content.text);
+      appendTextBlock('assistant', 'text', content.text, acpMessageId);
     }
     return patches;
   }
@@ -932,11 +961,30 @@ export class SessionManager {
         createdAt: number;
       }
   >();
+  private readonly forkSessionIdempotency = new Map<
+    string,
+    | {
+        status: 'pending';
+        promise: Promise<ForkSessionResponse>;
+      }
+    | {
+        status: 'forked';
+        sessionId: string;
+        cwd: string;
+        forkedFromSessionId: string;
+        forkedAtMessageId?: string;
+        baseMessageCount: number;
+        baseTurnCount: number;
+        forkBoundaryMessageId: string | null;
+        snapshot: ForkSessionResponse;
+        createdAt: number;
+      }
+  >();
   private lastKnownConfigOptions: AcpConfigOption[] | null = null;
   private lastKnownModes: AcpModesState | null = null;
   private inFlightRawList: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>> | null = null;
   private readonly allSockets = new Set<WebSocket>();
-  private readonly subscriberLimits = new WeakMap<WebSocket, SessionMessageLimit>();
+  private readonly subscriberLimits = new WeakMap<WebSocket, Map<string, SessionMessageLimit>>();
   private readonly socketDesiredSubs = new WeakMap<WebSocket, Set<string>>();
   private readonly socketSubSeq = new WeakMap<WebSocket, Map<string, number>>();
 
@@ -1005,6 +1053,7 @@ export class SessionManager {
                 lastError: s.lastError,
                 stateVersion: s.stateVersion,
                 turnStartedAt: null,
+                activeTurnStartMessageId: null,
                 serverNow: disconnectedAt,
               },
             });
@@ -1461,6 +1510,323 @@ export class SessionManager {
       }
 
       return this.buildSnapshot(state);
+    } finally {
+      this.activeCreateSessionCount = Math.max(0, this.activeCreateSessionCount - 1);
+    }
+  }
+
+  private pruneForkSessionIdempotency(nowMs: number): void {
+    const ttlMs = 15 * 60 * 1000;
+    for (const [key, entry] of this.forkSessionIdempotency.entries()) {
+      if (entry.status === 'forked' && nowMs - entry.createdAt > ttlMs) {
+        this.forkSessionIdempotency.delete(key);
+      }
+    }
+    if (this.forkSessionIdempotency.size > 200) {
+      for (const [key, entry] of this.forkSessionIdempotency.entries()) {
+        if (this.forkSessionIdempotency.size <= 150) break;
+        if (entry.status === 'forked') {
+          this.forkSessionIdempotency.delete(key);
+        }
+      }
+    }
+  }
+
+  async forkSession(
+    sourceSessionId: string,
+    opts?: {
+      cwd?: string;
+      messageId?: string;
+      anchor?: 'latest-completed';
+      clientRequestId?: string;
+      model?: string;
+      thoughtLevel?: string;
+      mode?: string;
+      messageLimit?: SessionMessageLimit;
+    }
+  ): Promise<ForkSessionResponse> {
+    const cleanSourceId = sourceSessionId.trim();
+    if (!cleanSourceId) {
+      throw new SessionOperationError('缺少源会话 ID', 400);
+    }
+    const rawMsgId = opts?.messageId !== undefined ? opts.messageId.trim() : '';
+    if (rawMsgId && (rawMsgId.length > 128 || /[\s\0]/.test(rawMsgId))) {
+      throw new SessionOperationError('分叉目标回合 ID 格式无效', 400);
+    }
+    const anchor = !rawMsgId && opts?.anchor === 'latest-completed' ? 'latest-completed' : undefined;
+    const cleanReqId = opts?.clientRequestId?.trim() || undefined;
+
+    if (cleanReqId) {
+      this.pruneForkSessionIdempotency(Date.now());
+      const anchorKey = rawMsgId || (anchor ? `@${anchor}` : '');
+      const idemKey = `${cleanSourceId}:${anchorKey}:${cleanReqId}`;
+      const existing = this.forkSessionIdempotency.get(idemKey);
+      if (existing) {
+        if (existing.status === 'pending') {
+          return existing.promise;
+        }
+        this.workspaces.assertTrusted(existing.cwd);
+        const liveState = this.sessions.get(existing.sessionId);
+        if (liveState && !liveState.isReplaying && !this.loadingPromises.has(existing.sessionId)) {
+          this.assertSessionTrusted(liveState);
+          return {
+            ...this.buildSnapshot(liveState, opts?.messageLimit),
+            forkedFromSessionId: existing.forkedFromSessionId,
+            ...(existing.forkedAtMessageId ? { forkedAtMessageId: existing.forkedAtMessageId } : {}),
+            baseMessageCount: existing.baseMessageCount,
+            baseTurnCount: existing.baseTurnCount,
+            forkBoundaryMessageId: existing.forkBoundaryMessageId,
+          };
+        }
+        return {
+          ...existing.snapshot,
+          messages: existing.snapshot.messages.map((m) => cloneMessage(m, true)),
+        };
+      }
+
+      const task = this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts).then(
+        (result) => {
+          this.forkSessionIdempotency.set(idemKey, {
+            status: 'forked',
+            sessionId: result.sessionId,
+            cwd: result.cwd,
+            forkedFromSessionId: result.forkedFromSessionId,
+            forkedAtMessageId: result.forkedAtMessageId,
+            baseMessageCount: result.baseMessageCount,
+            baseTurnCount: result.baseTurnCount,
+            forkBoundaryMessageId: result.forkBoundaryMessageId,
+            snapshot: result,
+            createdAt: Date.now(),
+          });
+          return result;
+        },
+        (err) => {
+          if (this.forkSessionIdempotency.get(idemKey)?.status === 'pending') {
+            this.forkSessionIdempotency.delete(idemKey);
+          }
+          throw err;
+        }
+      );
+      this.forkSessionIdempotency.set(idemKey, { status: 'pending', promise: task });
+      return task;
+    }
+
+    return this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts);
+  }
+
+  private isMessageInActiveTurn(state: ManagedSessionState, msg: ChatMessage): boolean {
+    if (!state.isRunning && state.activePromptCount <= 0) return false;
+    const active = state.activeTurn;
+    if (active) {
+      if (active.assistantMessageIds.includes(msg.id) || active.userMessageIds.includes(msg.id)) {
+        return true;
+      }
+      const firstActiveUserId = active.userMessageIds[0];
+      if (firstActiveUserId) {
+        const startIdx = state.messages.findIndex((m) => m.id === firstActiveUserId);
+        const targetIdx = state.messages.findIndex((m) => m.id === msg.id);
+        if (startIdx >= 0 && targetIdx >= startIdx) return true;
+      }
+    }
+    const lastMsg = state.messages[state.messages.length - 1];
+    return Boolean(lastMsg && lastMsg.id === msg.id && lastMsg.role === 'assistant');
+  }
+
+  private findLatestCompletedAssistantMessage(state: ManagedSessionState): ChatMessage | null {
+    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+      const m = state.messages[i];
+      if (m.role !== 'assistant' || !m.acpMessageId) continue;
+      if (this.isMessageInActiveTurn(state, m)) continue;
+      return m;
+    }
+    return null;
+  }
+
+  private async executeForkSession(
+    sourceSessionId: string,
+    targetMessageId: string | undefined,
+    opts?: {
+      cwd?: string;
+      anchor?: 'latest-completed';
+      model?: string;
+      thoughtLevel?: string;
+      mode?: string;
+      messageLimit?: SessionMessageLimit;
+    }
+  ): Promise<ForkSessionResponse> {
+    if (this.loadingPromises.has(sourceSessionId) || !this.sessions.has(sourceSessionId)) {
+      await this.loadOrGetSession(sourceSessionId, opts?.cwd, false);
+    }
+    const sourceState = this.sessions.get(sourceSessionId);
+    if (!sourceState) {
+      throw new SessionOperationError(`Session not found: ${sourceSessionId}`, 404);
+    }
+    this.assertSessionTrusted(sourceState);
+    const sourceRunning = sourceState.isRunning || sourceState.activePromptCount > 0;
+    const useLatestCompletedAnchor = !targetMessageId && opts?.anchor === 'latest-completed';
+    if (sourceRunning && !targetMessageId && !useLatestCompletedAnchor) {
+      throw new SessionOperationError('当前会话正在生成回复，请等待本轮结束或先中止后再分叉', 409);
+    }
+
+    // Resolve and validate optional per-turn fork target strictly against source session messages
+    let resolvedTargetMsg: ChatMessage | undefined;
+    let resolvedAcpMessageId: string | undefined;
+    if (targetMessageId) {
+      const byAcpId = sourceState.messages.find((m) => m.acpMessageId === targetMessageId);
+      if (byAcpId?.acpMessageId) {
+        resolvedTargetMsg = byAcpId;
+        resolvedAcpMessageId = byAcpId.acpMessageId;
+      } else {
+        const byInternalId = sourceState.messages.find((m) => m.id === targetMessageId);
+        if (byInternalId) {
+          if (!byInternalId.acpMessageId) {
+            throw new SessionOperationError('目标回合缺少可分叉步骤标识，请先同步会话或从其他助手回合分叉', 400);
+          }
+          resolvedTargetMsg = byInternalId;
+          resolvedAcpMessageId = byInternalId.acpMessageId;
+        } else {
+          throw new SessionOperationError('未找到可分叉的目标回合，请刷新会话后重试', 400);
+        }
+      }
+      if (sourceRunning && resolvedTargetMsg && this.isMessageInActiveTurn(sourceState, resolvedTargetMsg)) {
+        throw new SessionOperationError('该回合仍在生成中，请选择已完成的过往回合或等待本轮结束后再分叉', 409);
+      }
+    } else if (useLatestCompletedAnchor && sourceRunning) {
+      const latestCompleted = this.findLatestCompletedAssistantMessage(sourceState);
+      if (!latestCompleted?.acpMessageId) {
+        throw new SessionOperationError(
+          '主会话首轮回复尚未完成，暂无可继承上下文，请等待首轮完成后再发起侧聊',
+          409
+        );
+      }
+      resolvedTargetMsg = latestCompleted;
+      resolvedAcpMessageId = latestCompleted.acpMessageId;
+    }
+
+    const sourceModel = sourceState.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+    const sourceThought = sourceState.configOptions.find(
+      (o) => o.id === 'thought_level' || o.category === 'thought_level'
+    )?.currentValue;
+    const sourceMode = sourceState.modes?.currentModeId;
+    const inheritedModel = opts?.model?.trim() || sourceModel;
+    const inheritedThought = opts?.thoughtLevel?.trim() || sourceThought;
+    const inheritedMode = opts?.mode?.trim() || sourceMode;
+    const inheritedPrefs: PreferredSessionConfig | undefined =
+      inheritedModel || inheritedThought ? { model: inheritedModel, thoughtLevel: inheritedThought } : undefined;
+
+    this.activeCreateSessionCount += 1;
+    try {
+      await this.ensureSessionLoadedInAcp(sourceState);
+      this.assertSessionTrusted(sourceState);
+      const stillRunning = sourceState.isRunning || sourceState.activePromptCount > 0;
+      if (stillRunning) {
+        if (!resolvedTargetMsg) {
+          if (useLatestCompletedAnchor) {
+            const latestCompleted = this.findLatestCompletedAssistantMessage(sourceState);
+            if (!latestCompleted?.acpMessageId) {
+              throw new SessionOperationError(
+                '主会话首轮回复尚未完成，暂无可继承上下文，请等待首轮完成后再发起侧聊',
+                409
+              );
+            }
+            resolvedTargetMsg = latestCompleted;
+            resolvedAcpMessageId = latestCompleted.acpMessageId;
+          } else {
+            throw new SessionOperationError('当前会话正在生成回复，请等待本轮结束或先中止后再分叉', 409);
+          }
+        } else if (this.isMessageInActiveTurn(sourceState, resolvedTargetMsg)) {
+          throw new SessionOperationError('该回合仍在生成中，请选择已完成的过往回合或等待本轮结束后再分叉', 409);
+        }
+      }
+
+      const forkParams: Record<string, unknown> = {
+        sessionId: sourceState.sessionId,
+        cwd: sourceState.cwd,
+        mcpServers: [],
+      };
+      if (resolvedAcpMessageId) {
+        forkParams._meta = {
+          jetbrains: {
+            air: {
+              fork: {
+                messageId: resolvedAcpMessageId,
+              },
+            },
+          },
+        };
+      }
+
+      let resp: { sessionId?: string; modes?: AcpModesState; configOptions?: unknown[] };
+      try {
+        resp = await this.acp.request<{
+          sessionId?: string;
+          modes?: AcpModesState;
+          configOptions?: unknown[];
+        }>('session/fork', forkParams, 60_000);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/\(-32601\)|method not found/i.test(msg)) {
+          throw new SessionOperationError(
+            '当前本机 agy CLI 版本暂不支持会话分叉（需 v1.5.28 及以上），请先升级 agy CLI 后重试',
+            501
+          );
+        }
+        if (/\(-32602\)/.test(msg)) {
+          throw new SessionOperationError(`分叉参数无效：${msg}`, 400);
+        }
+        if (/\(-32002\)/.test(msg)) {
+          throw new SessionOperationError(`Session not found: ${sourceState.sessionId}`, 404);
+        }
+        throw err;
+      }
+
+      const newSessionId = typeof resp?.sessionId === 'string' ? resp.sessionId.trim() : '';
+      if (!newSessionId) {
+        throw new SessionOperationError('ACP session/fork 未返回新会话 ID', 502);
+      }
+
+      // Hydrate forked session via session/load under loadingPromises barrier so replayed prefix,
+      // step-keyed acpMessageIds, usage, and commands match ACP's authoritative trajectory state.
+      const loadTask = this.loadSessionFromAcp(
+        newSessionId,
+        sourceState.cwd,
+        undefined,
+        inheritedPrefs,
+        Boolean(inheritedPrefs),
+        inheritedMode
+      ).finally(() => {
+        if (this.loadingPromises.get(newSessionId) === loadTask) {
+          this.loadingPromises.delete(newSessionId);
+        }
+      });
+      this.loadingPromises.set(newSessionId, loadTask);
+      const newState = await loadTask;
+
+      if (newState.configOptions.length === 0 && Array.isArray(resp.configOptions)) {
+        newState.configOptions = normalizeConfigOptions(resp.configOptions);
+      }
+      if (!newState.modes && resp.modes) {
+        newState.modes = resp.modes;
+      }
+      if (
+        (!newState.title || newState.title === 'Untitled session') &&
+        sourceState.title &&
+        sourceState.title !== 'Untitled session'
+      ) {
+        newState.title = sourceState.title.endsWith(' (分支)') ? sourceState.title : `${sourceState.title} (分支)`;
+      }
+
+      const baseMessageCount = newState.messages.length;
+      const baseTurnCount = newState.messages.filter((m) => m.role === 'user').length;
+      const forkBoundaryMessageId = baseMessageCount > 0 ? newState.messages[baseMessageCount - 1].id : null;
+      return {
+        ...this.buildSnapshot(newState, opts?.messageLimit),
+        forkedFromSessionId: sourceState.sessionId,
+        ...(resolvedAcpMessageId ? { forkedAtMessageId: resolvedAcpMessageId } : {}),
+        baseMessageCount,
+        baseTurnCount,
+        forkBoundaryMessageId,
+      };
     } finally {
       this.activeCreateSessionCount = Math.max(0, this.activeCreateSessionCount - 1);
     }
@@ -2116,7 +2482,7 @@ export class SessionManager {
             state.subscribers.delete(ws);
             continue;
           }
-          const limit = this.subscriberLimits.get(ws) ?? 'auto';
+          const limit = this.subscriberLimits.get(ws)?.get(sessionId) ?? 'auto';
           const cacheKey = limit === undefined ? 'all' : String(limit);
           let serialized = snapshotCache.get(cacheKey);
           if (!serialized) {
@@ -2237,7 +2603,12 @@ export class SessionManager {
   ): Promise<void> {
     if (ws.readyState !== ws.OPEN) return;
     const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
-    this.subscriberLimits.set(ws, effectiveLimit);
+    let limitMap = this.subscriberLimits.get(ws);
+    if (!limitMap) {
+      limitMap = new Map<string, SessionMessageLimit>();
+      this.subscriberLimits.set(ws, limitMap);
+    }
+    limitMap.set(sessionId, effectiveLimit);
     let desired = this.socketDesiredSubs.get(ws);
     if (!desired) {
       desired = new Set<string>();
@@ -2441,6 +2812,7 @@ export class SessionManager {
 
   unsubscribe(ws: WebSocket, sessionId: string): void {
     this.socketDesiredSubs.get(ws)?.delete(sessionId);
+    this.subscriberLimits.get(ws)?.delete(sessionId);
     this.bumpSocketSubSeq(ws, sessionId);
     this.sessions.get(sessionId)?.subscribers.delete(ws);
   }
@@ -2496,7 +2868,8 @@ export class SessionManager {
     attachmentIds: string[] = [],
     rawCwd?: string,
     preferredConfig?: PreferredSessionConfig,
-    clientMessageId?: string
+    clientMessageId?: string,
+    preferredMode?: string
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const cleanIdemId = clientMessageId?.trim() || undefined;
     if (cleanIdemId) {
@@ -2531,7 +2904,8 @@ export class SessionManager {
         attachmentIds,
         rawCwd,
         preferredConfig,
-        cleanIdemId
+        cleanIdemId,
+        preferredMode
       ).then(
         (res) => {
           const runningEntry = {
@@ -2581,7 +2955,9 @@ export class SessionManager {
       images,
       attachmentIds,
       rawCwd,
-      preferredConfig
+      preferredConfig,
+      undefined,
+      preferredMode
     );
   }
 
@@ -2592,7 +2968,8 @@ export class SessionManager {
     attachmentIds: string[] = [],
     rawCwd?: string,
     preferredConfig?: PreferredSessionConfig,
-    clientMessageId?: string
+    clientMessageId?: string,
+    preferredMode?: string
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
     const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
@@ -2664,6 +3041,18 @@ export class SessionManager {
 
       // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
       await this.ensureSessionLoadedInAcp(state);
+
+      // Re-enforce caller-requested mode (e.g. unpromoted side chat's read-only `plan` mode)
+      // before starting a turn, failing closed if ACP rejects the mode transition.
+      if (
+        preferredMode &&
+        !state.isRunning &&
+        state.modes &&
+        state.modes.currentModeId !== preferredMode &&
+        state.modes.availableModes.some((m) => m.id === preferredMode)
+      ) {
+        await this.applyModeOnAcp(state, preferredMode, true);
+      }
 
       // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
       // so future changes to global settings.json won't silently alter this session's configuration.
@@ -2847,6 +3236,7 @@ export class SessionManager {
           lastError: null,
           stateVersion: acceptedStateVersion,
           turnStartedAt: state.turnStartedAt ?? promptStartIso,
+          activeTurnStartMessageId: state.activeTurn?.userMessageIds[0] ?? userMsg.id,
           serverNow: promptStartIso,
         },
       });
@@ -2899,6 +3289,7 @@ export class SessionManager {
               lastError: state.lastError,
               stateVersion: state.stateVersion,
               turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+              activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
               serverNow: finishedAtIso,
             },
           });
@@ -3117,13 +3508,20 @@ export class SessionManager {
     }
   }
 
-  async setMode(sessionId: string, modeId: string): Promise<void> {
+  async setMode(sessionId: string, modeId: string): Promise<AcpModesState | null> {
     await this.waitForInFlightLoad(sessionId);
     const state = this.sessions.get(sessionId);
-    if (!state) throw new Error(`Session not loaded: ${sessionId}`);
+    if (!state) throw new SessionOperationError(`Session not loaded: ${sessionId}`, 404);
     this.assertSessionTrusted(state);
+    if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
+      throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
+    }
     await this.ensureSessionLoadedInAcp(state);
+    if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
+      throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
+    }
     await this.applyModeOnAcp(state, modeId, true);
+    return state.modes ? { ...state.modes, availableModes: [...state.modes.availableModes] } : null;
   }
 
   respondPermission(
@@ -4081,6 +4479,7 @@ export class SessionManager {
       title: state.title,
       isRunning: state.isRunning,
       turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+      activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
       serverNow: new Date().toISOString(),
       stateVersion: state.stateVersion,
       ...(this.bootId ? { bootId: this.bootId } : {}),

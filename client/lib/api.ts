@@ -1,4 +1,5 @@
 import type {
+  AcpModesState,
   AppearanceConfig,
   AppearanceResponse,
   AttachmentMeta,
@@ -6,6 +7,8 @@ import type {
   CliCommandResult,
   ClientWsMessage,
   FilePreviewResponse,
+  ForkSessionRequest,
+  ForkSessionResponse,
   GitStatusSummary,
   McpListResponse,
   McpToggleResponse,
@@ -248,6 +251,26 @@ export const api = {
         ...(clientRequestId ? { clientRequestId } : {}),
       }),
     }),
+  forkSession: (
+    sessionId: string,
+    payload: ForkSessionRequest = {},
+    limit: number | 'auto' | 'auto-desktop' = 'auto'
+  ) => {
+    const params = new URLSearchParams();
+    if (limit === 'auto' || limit === 'auto-desktop') {
+      params.set('limit', limit);
+    } else if (typeof limit === 'number' && limit >= 0) {
+      params.set('limit', String(limit));
+    }
+    const qs = params.toString();
+    return fetchJson<ForkSessionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fork${qs ? `?${qs}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
   loadSession: (
     sessionId: string,
     cwd?: string,
@@ -333,6 +356,7 @@ export const api = {
       attachmentIds?: string[];
       cwd?: string;
       preferredConfig?: { model?: string; thoughtLevel?: string };
+      preferredMode?: string;
       clientMessageId?: string;
     },
     timeoutMs = 45_000,
@@ -378,6 +402,31 @@ export const api = {
     } finally {
       window.clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  },
+  setMode: async (
+    sessionId: string,
+    modeId: string,
+    timeoutMs = 15_000
+  ): Promise<{ ok: true; modes: AcpModesState | null }> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<{ ok: true; modes: AcpModesState | null }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/mode`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ modeId }),
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('切换会话模式超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
     }
   },
   cancelTurn: async (sessionId: string, timeoutMs = 15_000): Promise<{ ok: true }> => {

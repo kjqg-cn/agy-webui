@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { AlertCircle, CheckCircle2, Loader2, ShieldAlert, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, GitFork, Loader2, ShieldAlert, X } from 'lucide-react';
 import {
   type AppearanceConfig,
   type ColorModePreference,
@@ -21,6 +21,7 @@ import { PermissionBar } from './components/PermissionBar';
 import { PromptSnippetsModal } from './components/PromptSnippetsModal';
 import { RightWorkspacePanel } from './components/RightWorkspacePanel';
 import type { SessionNavigatorModeRequest } from './components/SessionOutlineDrawer';
+import type { SideChatPromptRequest } from './components/SideChatPane';
 import type { WorkspaceFileQueryRequest } from './components/WorkspaceFileTreePane';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -29,6 +30,7 @@ import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
+import { hasCompletedTurnBeforeActiveTurn } from './lib/sessionWindow';
 import {
   readStoredWorkspacePanelTab,
   readStoredWorkspacePanelWide,
@@ -124,6 +126,8 @@ export default function App() {
   const outlineModeSeqRef = useRef(0);
   const [fileQueryReq, setFileQueryReq] = useState<WorkspaceFileQueryRequest | null>(null);
   const fileQuerySeqRef = useRef(0);
+  const [sideChatPromptReq, setSideChatPromptReq] = useState<SideChatPromptRequest | null>(null);
+  const sideChatPromptSeqRef = useRef(0);
   const workspacePanelStateRef = useRef({ open: false, tab: workspacePanelTab });
   const [chatJumpTarget, setChatJumpTarget] = useState<ChatJumpTarget | null>(null);
   const [activeJumpMessageId, setActiveJumpMessageId] = useState<string | null>(null);
@@ -179,15 +183,24 @@ export default function App() {
     [clearFileReturnFlash]
   );
   const refreshGitStatus = ui.refreshGitStatus;
-  const setWorkspacePanelSync = React.useCallback((open: boolean, tab?: WorkspacePanelTab) => {
-    const nextTab = tab ?? workspacePanelStateRef.current.tab;
-    workspacePanelStateRef.current = { open, tab: nextTab };
-    setWorkspacePanelOpen(open);
-    if (tab !== undefined) {
-      setWorkspacePanelTab(tab);
-      writeStoredWorkspacePanelTab(tab);
-    }
-  }, []);
+  const setSideChatVisible = ui.setSideChatVisible;
+  const setWorkspacePanelSync = React.useCallback(
+    (open: boolean, tab?: WorkspacePanelTab) => {
+      const nextTab = tab ?? workspacePanelStateRef.current.tab;
+      workspacePanelStateRef.current = { open, tab: nextTab };
+      setSideChatVisible(open && nextTab === 'sidechat');
+      setWorkspacePanelOpen(open);
+      if (tab !== undefined) {
+        setWorkspacePanelTab(tab);
+        writeStoredWorkspacePanelTab(tab);
+      }
+    },
+    [setSideChatVisible]
+  );
+
+  React.useLayoutEffect(() => {
+    setSideChatVisible(ui.authenticated && workspacePanelOpen && workspacePanelTab === 'sidechat');
+  }, [setSideChatVisible, ui.authenticated, workspacePanelOpen, workspacePanelTab]);
 
   const selectWorkspacePanelTab = React.useCallback(
     (tab: WorkspacePanelTab) => {
@@ -206,6 +219,10 @@ export default function App() {
       if (tab === 'files' && opts?.query !== undefined) {
         fileQuerySeqRef.current += 1;
         setFileQueryReq({ query: opts.query, seq: fileQuerySeqRef.current });
+      }
+      if (tab === 'sidechat' && opts?.query !== undefined) {
+        sideChatPromptSeqRef.current += 1;
+        setSideChatPromptReq({ prompt: opts.query, seq: sideChatPromptSeqRef.current });
       }
       if (tab === 'outline' && (opts?.outlineMode || opts?.query !== undefined)) {
         outlineModeSeqRef.current += 1;
@@ -837,6 +854,14 @@ export default function App() {
   }, [ui.authenticated, setWorkspacePanelSync]);
 
   const activeSessionId = ui.activeSession?.sessionId || null;
+  const parentHasCompletedTurn = useMemo(
+    () => hasCompletedTurnBeforeActiveTurn(ui.activeSession),
+    [ui.activeSession]
+  );
+  const parentHasPlanMode = useMemo(
+    () => Boolean(ui.activeSession?.modes?.availableModes.some((m) => m.id === 'plan')),
+    [ui.activeSession?.modes]
+  );
   const activeSessionMessages = ui.activeSession?.messages;
   const loadedMessageIds = useMemo(
     () => new Set((activeSessionMessages || []).map((m) => m.id)),
@@ -1113,6 +1138,42 @@ export default function App() {
     [runWorkspaceVisualTransition, startDraftUiSession]
   );
 
+  const forkActiveUiSession = ui.forkActiveSession;
+  const promoteSideChatUi = ui.promoteSideChatToMain;
+
+  const handleForkSession = React.useCallback(
+    async (opts?: { messageId?: string; initialPrompt?: string }): Promise<boolean> => {
+      const res = await forkActiveUiSession({
+        messageId: opts?.messageId,
+        initialPrompt: opts?.initialPrompt,
+        wrapSessionCommit: (commit) => {
+          const ctx = wsTransitionCtxRef.current;
+          runWorkspaceVisualTransition(activeCwdRef.current || ctx.selectedWorkspace, commit, {
+            direction: 'forward',
+          });
+        },
+      });
+      return res.ok;
+    },
+    [forkActiveUiSession, runWorkspaceVisualTransition]
+  );
+
+  const handlePromoteSideChat = React.useCallback(() => {
+    void promoteSideChatUi({
+      wrapSessionCommit: (commit) => {
+        const ctx = wsTransitionCtxRef.current;
+        runWorkspaceVisualTransition(activeCwdRef.current || ctx.selectedWorkspace, commit, {
+          direction: 'forward',
+        });
+      },
+      onPromoted: () => {
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          setWorkspacePanelSync(false);
+        }
+      },
+    });
+  }, [promoteSideChatUi, runWorkspaceVisualTransition, setWorkspacePanelSync]);
+
   if (!ui.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
@@ -1171,6 +1232,7 @@ export default function App() {
         sessionsLoading={ui.sessionsLoading}
         runningSessionIds={ui.runningSessionIds}
         unreadBySession={ui.unreadBySession}
+        sideChatBadgeIds={ui.sideChatBadgeIds}
         activeSessionId={activeSessionId}
         pendingSessionId={ui.pendingSessionId}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
@@ -1189,6 +1251,8 @@ export default function App() {
           usage={displayUsageState.usage}
           usageLoading={ui.usageLoading}
           sessionLoading={ui.sessionLoading}
+          sessionRunning={Boolean(ui.activeSession?.isRunning)}
+          forkingSession={ui.forkingSession}
           contextUsage={ui.activeSession?.usage || null}
           gitStatus={ui.gitStatus}
           selectedWorkspaceName={selectedWorkspaceName}
@@ -1223,6 +1287,7 @@ export default function App() {
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
+          onForkSession={() => handleForkSession()}
           onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
 
@@ -1265,57 +1330,21 @@ export default function App() {
           </div>
         )}
 
-        {ui.backgroundNotice && (
+        {ui.forkNotice && (
           <div
             role="status"
             aria-live="polite"
-            className="agy-pop-down pointer-events-auto absolute top-21 right-3 left-3 z-40 flex items-center gap-2.5 rounded-2xl border border-slate-300/90 bg-white/95 px-3.5 py-2.5 text-xs shadow-xl shadow-slate-900/15 backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-black/50 sm:top-14 sm:right-4 sm:left-auto sm:w-96"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200"
           >
-            {ui.backgroundNotice.status === 'failed' ? (
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
-            ) : (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                <span>
-                  {ui.backgroundNotice.status === 'failed' ? '后台会话执行出错' : '后台会话已完成'}
-                </span>
-                {ui.backgroundNotice.workspaceName && (
-                  <span className="truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                    {ui.backgroundNotice.workspaceName}
-                  </span>
-                )}
-              </div>
-              <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                {ui.backgroundNotice.title}
-              </div>
-            </div>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <GitFork className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{ui.forkNotice.message}</span>
+            </span>
             <button
               type="button"
-              onClick={(e) => {
-                const target = ui.backgroundNotice;
-                const rect = e.currentTarget.getBoundingClientRect();
-                const origin =
-                  e.clientX || e.clientY
-                    ? { x: e.clientX, y: e.clientY }
-                    : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-                ui.dismissBackgroundNotice();
-                if (target) handleOpenSession(target.sessionId, target.cwd, origin);
-              }}
-              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white transition active:scale-95 ${
-                ui.backgroundNotice.status === 'failed'
-                  ? 'bg-rose-600 hover:bg-rose-500'
-                  : 'bg-indigo-600 hover:bg-indigo-500'
-              }`}
-            >
-              查看
-            </button>
-            <button
-              type="button"
-              onClick={ui.dismissBackgroundNotice}
-              className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              aria-label="关闭后台完成提示"
+              onClick={ui.dismissForkNotice}
+              className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
+              aria-label="关闭分叉提示"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1323,7 +1352,68 @@ export default function App() {
         )}
 
         <div className="flex min-h-0 flex-1">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {ui.backgroundNotice && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="agy-pop-down pointer-events-auto absolute top-2 right-3 left-3 z-40 flex items-center gap-2.5 rounded-2xl border border-slate-300/90 bg-white/95 px-3.5 py-2.5 text-xs shadow-xl shadow-slate-900/15 backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-black/50 sm:top-3 sm:right-4 sm:left-auto sm:w-96 sm:max-w-[calc(100%-2rem)]"
+              >
+                {ui.backgroundNotice.status === 'failed' ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                    <span className="truncate">
+                      {ui.backgroundNotice.status === 'failed' ? '后台会话执行出错' : '后台会话已完成'}
+                    </span>
+                    {ui.backgroundNotice.workspaceName && (
+                      <span className="min-w-0 truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        {ui.backgroundNotice.workspaceName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    {ui.backgroundNotice.title}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const target = ui.backgroundNotice;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const origin =
+                      e.clientX || e.clientY
+                        ? { x: e.clientX, y: e.clientY }
+                        : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                    ui.dismissBackgroundNotice();
+                    if (!target) return;
+                    if (ui.sideChatBinding?.sideSessionId === target.sessionId) {
+                      openWorkspacePanel('sidechat');
+                    } else {
+                      handleOpenSession(target.sessionId, target.cwd, origin);
+                    }
+                  }}
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white transition active:scale-95 ${
+                    ui.backgroundNotice.status === 'failed'
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
+                >
+                  查看
+                </button>
+                <button
+                  type="button"
+                  onClick={ui.dismissBackgroundNotice}
+                  className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  aria-label="关闭后台完成提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             <div className="agy-chat-stage relative flex min-h-0 flex-1 flex-col overflow-hidden">
               {wsCurtainFx && (
                 <div
@@ -1351,6 +1441,7 @@ export default function App() {
                 selectedWorkspaceName={selectedWorkspaceName}
                 selectedWorkspacePath={activeCwd}
                 recentSessions={ui.sessions}
+                sideChatBadgeIds={ui.sideChatBadgeIds}
                 draftEnteredViaVt={draftEnteredViaVt}
                 jumpTarget={chatJumpTarget}
                 pinBottomSeq={ui.pinBottomSeq}
@@ -1363,21 +1454,43 @@ export default function App() {
                 onPreviewImage={setPreviewImage}
                 isGitRepo={Boolean(ui.gitStatus?.isRepo)}
                 onOpenGitDiff={openGitDrawer}
+                forkingSession={ui.forkingSession}
+                onForkFromMessage={(acpMessageId) => handleForkSession({ messageId: acpMessageId })}
               />
             </div>
 
             <PermissionBar
               currentSessionId={ui.activeSession?.sessionId || null}
-              allPermissions={ui.globalPermissions}
+              allPermissions={
+                workspacePanelOpen && workspacePanelTab === 'sidechat' && ui.sideChatSession
+                  ? ui.globalPermissions.filter((p) => p.sessionId !== ui.sideChatSession?.sessionId)
+                  : ui.globalPermissions
+              }
               onRespond={ui.respondPermission}
-              onJumpToSession={(sid) => handleOpenSession(sid)}
+              onJumpToSession={(sid) => {
+                if (ui.sideChatBinding?.sideSessionId === sid) {
+                  openWorkspacePanel('sidechat');
+                } else {
+                  handleOpenSession(sid);
+                }
+              }}
             />
 
             <ElicitationBar
               currentSessionId={ui.activeSession?.sessionId || null}
-              allElicitations={ui.globalElicitations}
+              allElicitations={
+                workspacePanelOpen && workspacePanelTab === 'sidechat' && ui.sideChatSession
+                  ? ui.globalElicitations.filter((e) => e.sessionId !== ui.sideChatSession?.sessionId)
+                  : ui.globalElicitations
+              }
               onRespond={ui.respondElicitation}
-              onJumpToSession={(sid) => handleOpenSession(sid)}
+              onJumpToSession={(sid) => {
+                if (ui.sideChatBinding?.sideSessionId === sid) {
+                  openWorkspacePanel('sidechat');
+                } else {
+                  handleOpenSession(sid);
+                }
+              }}
             />
 
             <Composer
@@ -1401,6 +1514,7 @@ export default function App() {
               onSetConfig={ui.setConfigOption}
               onSetMode={ui.setMode}
               onOpenResume={handleOpenResume}
+              onForkSession={(initialPrompt) => handleForkSession({ initialPrompt })}
               onOpenWorkspacePanel={openWorkspacePanel}
               onPreviewImage={setPreviewImage}
               onOpenFile={openFilePreview}
@@ -1418,6 +1532,10 @@ export default function App() {
             cwd={activeCwd}
             workspaceName={selectedWorkspaceName}
             sessionId={activeSessionId}
+            sessionTitle={ui.activeSession?.title || ''}
+            sessionIsRunning={Boolean(ui.activeSession?.isRunning)}
+            sessionHasCompletedTurn={parentHasCompletedTurn}
+            sessionHasPlanMode={parentHasPlanMode}
             totalMessages={ui.activeSession?.totalMessages ?? ui.activeSession?.messages.length ?? 0}
             loadedMessageIds={loadedMessageIds}
             activeJumpMessageId={activeJumpMessageId}
@@ -1425,6 +1543,14 @@ export default function App() {
             jumpError={jumpError}
             outlineModeReq={outlineModeReq}
             fileQueryReq={fileQueryReq}
+            sideChatPromptReq={sideChatPromptReq}
+            sideChatSession={ui.sideChatSession}
+            sideChatBinding={ui.sideChatBinding}
+            sideChatLoading={ui.sideChatLoading}
+            sideChatSending={ui.sideChatSending}
+            sideChatError={ui.sideChatError}
+            pendingPermissions={ui.globalPermissions}
+            pendingElicitations={ui.globalElicitations}
             gitStatus={ui.gitStatus}
             gitTargetFile={gitTargetFile}
             onSelectTab={selectWorkspacePanelTab}
@@ -1436,6 +1562,13 @@ export default function App() {
             onOpenFile={openFilePreview}
             onPreviewImage={setPreviewImage}
             onOpenGitDiff={openGitDrawer}
+            onEnsureSideChatLoaded={ui.ensureSideChatLoaded}
+            onSendSideChatPrompt={ui.sendSideChatPrompt}
+            onCancelSideChatTurn={ui.cancelSideChatTurn}
+            onResetSideChat={ui.resetSideChat}
+            onPromoteSideChat={handlePromoteSideChat}
+            onRespondPermission={ui.respondPermission}
+            onRespondElicitation={ui.respondElicitation}
             onClose={closeWorkspacePanel}
           />
         </div>

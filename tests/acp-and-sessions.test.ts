@@ -6700,3 +6700,610 @@ test('R49-02 & R50-02: post-HTTP and new-session subscribe snapshots close HTTP-
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('P3-2: SessionManager.forkSession & POST /api/sessions/:id/fork enforce trust, running 409, per-turn _meta, idempotency, CSRF, maintenance lock, and per-session WS limits', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p32-fork-'));
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const wsDir = path.join(tmpDir, 'repo-fork');
+  const fallbackDir = path.join(tmpDir, 'fallback-root');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(fallbackDir, { recursive: true });
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+
+  try {
+    const parentId = '11111111-1111-4111-8111-111111111111';
+    const forkCalls: Array<Record<string, unknown>> = [];
+    const setModeCalls: Array<Record<string, unknown>> = [];
+    let forkCounter = 0;
+    let simulateForkUnsupported = false;
+    const forkHistories = new Map<string, Array<{ role: 'user' | 'assistant'; text: string; stepId?: string }>>();
+    const pendingPromptResolvers: Array<(v: unknown) => void> = [];
+    const flushPendingPrompts = (result: unknown = { stopReason: 'end_turn' }) => {
+      while (pendingPromptResolvers.length > 0) {
+        pendingPromptResolvers.shift()?.(result);
+      }
+    };
+    const promptOrderLog: Array<{ method: string; sessionId?: string; modeId?: string }> = [];
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      getStatus: () => ({ connected: true, version: '1.5.32', serverName: 'mock-acp', stderrTail: [] }),
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown> = {}) {
+        if (method === 'session/load') {
+          const sid = String(params.sessionId || '');
+          const entries =
+            sid === parentId
+              ? [
+                  { role: 'user' as const, text: 'Turn 1 question' },
+                  { role: 'assistant' as const, text: 'Turn 1 answer', stepId: 'step-3' },
+                  { role: 'user' as const, text: 'Turn 2 question' },
+                  { role: 'assistant' as const, text: 'Turn 2 answer', stepId: 'step-7' },
+                ]
+              : forkHistories.get(sid) || [];
+          for (const item of entries) {
+            if (item.role === 'user') {
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: item.text } },
+                },
+              });
+            } else {
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_thought_chunk',
+                    messageId: item.stepId ? item.stepId.replace(/\d+$/, (n) => String(Math.max(1, Number(n) - 1))) : undefined,
+                    content: { type: 'text', text: 'thinking...' },
+                  },
+                },
+              });
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    messageId: item.stepId,
+                    content: { type: 'text', text: item.text },
+                  },
+                },
+              });
+            }
+          }
+          fakeAcp.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'session_info_update', title: sid === parentId ? 'Original Session' : '' },
+            },
+          });
+          return {
+            sessionId: sid,
+            modes: {
+              currentModeId: 'accept-edits',
+              availableModes: [
+                { id: 'default', name: 'Default' },
+                { id: 'accept-edits', name: 'Accept edits' },
+                { id: 'plan', name: 'Plan' },
+              ],
+            },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [
+                  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                  { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+                ],
+              },
+              {
+                id: 'thought_level',
+                name: 'Thinking Level',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [
+                  { value: 'medium', name: 'Medium' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          };
+        }
+        if (method === 'session/fork') {
+          if (simulateForkUnsupported) {
+            const err = new Error('Method not found: session/fork') as Error & { code?: number };
+            err.code = -32601;
+            throw err;
+          }
+          forkCalls.push(params);
+          const meta = params._meta as { jetbrains?: { air?: { fork?: { messageId?: string } } } } | undefined;
+          const targetStep = meta?.jetbrains?.air?.fork?.messageId;
+          const newSid = `22222222-2222-4222-8222-00000000000${++forkCounter}`;
+          if (targetStep === 'step-3') {
+            forkHistories.set(newSid, [
+              { role: 'user', text: 'Turn 1 question' },
+              { role: 'assistant', text: 'Turn 1 answer', stepId: 'step-3' },
+            ]);
+          } else {
+            forkHistories.set(newSid, [
+              { role: 'user', text: 'Turn 1 question' },
+              { role: 'assistant', text: 'Turn 1 answer', stepId: 'step-3' },
+              { role: 'user', text: 'Turn 2 question' },
+              { role: 'assistant', text: 'Turn 2 answer', stepId: 'step-7' },
+            ]);
+          }
+          return { sessionId: newSid };
+        }
+        if (method === 'session/set_config_option') {
+          return {};
+        }
+        if (method === 'session/set_mode') {
+          setModeCalls.push(params);
+          promptOrderLog.push({
+            method: 'session/set_mode',
+            sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
+            modeId: typeof params.modeId === 'string' ? params.modeId : undefined,
+          });
+          return {};
+        }
+        if (method === 'session/prompt') {
+          promptOrderLog.push({
+            method: 'session/prompt',
+            sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
+          });
+          return new Promise((resolve) => {
+            pendingPromptResolvers.push(resolve);
+          });
+        }
+        return {};
+      },
+    });
+
+    const cfg = {
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'test-token-p32-fork-0001',
+      allowedOrigins: [],
+      trustProxy: 'loopback',
+      authGlobalMaxFailures: 60,
+      authGlobalWindowSec: 60,
+      sessionSizeWaitMs: 0,
+      sessionSizeRefreshWaitMs: 0,
+      agyBin: 'agy',
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+      extraWorkspaces: [],
+      extraLogDirs: [],
+      processPerSession: false,
+      quotaCacheTtlSec: 300,
+      updateCheckCacheTtlSec: 1800,
+      agyProxy: 'direct',
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit',
+      projectRoot: fallbackDir,
+      runtimeRoot: fallbackDir,
+      clientDistDir: fallbackDir,
+    } as unknown as ServerConfig;
+
+    const workspaces = new WorkspaceService(cfg);
+    const mgr = new SessionManager(fakeAcp as never, workspaces, {
+      initialMetaWaitMs: 0,
+      bootId: 'boot-p32',
+    });
+
+    // 1) Replay captures latest step-keyed acpMessageId on every assistant turn
+    const loadedParent = await mgr.loadOrGetSession(parentId, wsDir, false);
+    assert.equal(loadedParent.messages.length, 4);
+    assert.equal(loadedParent.messages[1].acpMessageId, 'step-3');
+    assert.equal(loadedParent.messages[3].acpMessageId, 'step-7');
+
+    // Live streaming also emits message_meta_update when acpMessageId advances
+    const liveState = makeEmptyManagedState({ sessionId: 'live-step-check', cwd: wsDir });
+    const livePatches1 = applyAcpSessionUpdate(liveState, {
+      sessionUpdate: 'agent_thought_chunk',
+      messageId: 'step-10',
+      content: { type: 'text', text: 'plan' },
+    });
+    assert.equal(liveState.messages[0]?.acpMessageId, 'step-10');
+    assert.equal(livePatches1.some((p) => p.kind === 'message_append' && p.message.acpMessageId === 'step-10'), true);
+    const livePatches2 = applyAcpSessionUpdate(liveState, {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'step-12',
+      content: { type: 'text', text: 'answer' },
+    });
+    assert.equal(liveState.messages[0]?.acpMessageId, 'step-12');
+    assert.equal(
+      livePatches2.some(
+        (p) => p.kind === 'message_meta_update' && p.messageMeta?.acpMessageId === 'step-12'
+      ),
+      true
+    );
+
+    // 2) Express route tests (tail fork, per-turn fork, idempotency, invalid messageId, 409 running, 503 maintenance, 403 CSRF, 403 untrusted)
+    const auth = new AuthService(cfg.authToken);
+    let isUpdating = false;
+    const fakeUpdates = {
+      isUpdating: () => isUpdating,
+      isCliMaintenanceActive: () => false,
+    };
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: cfg,
+        auth,
+        acp: fakeAcp as never,
+        workspaces,
+        sessions: mgr,
+        cli: {} as never,
+        updates: fakeUpdates as never,
+        bootId: 'boot-p32',
+      })
+    );
+    const srv = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = srv.address();
+      assert.ok(addr && typeof addr === 'object');
+      const base = `http://127.0.0.1:${addr.port}`;
+      const headers = {
+        Authorization: `Bearer ${cfg.authToken}`,
+        'Content-Type': 'application/json',
+      };
+
+      // Tail fork + idempotency (with ?limit=2 verifying full unpaginated baseTurnCount=2)
+      const r1 = await fetch(`${base}/api/sessions/${parentId}/fork?limit=2`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, clientRequestId: 'fork_req_idem_001' }),
+      });
+      assert.equal(r1.status, 201);
+      const j1 = (await r1.json()) as {
+        sessionId: string;
+        title: string;
+        forkedFromSessionId: string;
+        forkedAtMessageId?: string;
+        baseMessageCount: number;
+        baseTurnCount: number;
+        messages: ChatMessage[];
+        forkBoundaryMessageId: string | null;
+        bootId: string;
+      };
+      assert.equal(j1.forkedFromSessionId, parentId);
+      assert.equal(j1.forkedAtMessageId, undefined);
+      assert.equal(j1.baseMessageCount, 4);
+      assert.equal(j1.baseTurnCount, 2);
+      assert.equal(j1.messages.length, 2);
+      assert.ok(j1.forkBoundaryMessageId);
+      assert.equal(j1.title, 'Original Session (分支)');
+      assert.equal(j1.bootId, 'boot-p32');
+      assert.equal(forkCalls.length, 1);
+      assert.equal(forkCalls[0]._meta, undefined);
+
+      // Same clientRequestId returns same fork & exact baseTurnCount without invoking ACP again
+      const r1Dup = await fetch(`${base}/api/sessions/${parentId}/fork?limit=2`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, clientRequestId: 'fork_req_idem_001' }),
+      });
+      assert.equal(r1Dup.status, 201);
+      const j1Dup = (await r1Dup.json()) as { sessionId: string; baseTurnCount: number };
+      assert.equal(j1Dup.sessionId, j1.sessionId);
+      assert.equal(j1Dup.baseTurnCount, 2);
+      assert.equal(forkCalls.length, 1);
+
+      // Per-turn fork at step-3 (passes _meta.jetbrains.air.fork.messageId)
+      const rTurn = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, messageId: 'step-3' }),
+      });
+      assert.equal(rTurn.status, 201);
+      const jTurn = (await rTurn.json()) as {
+        sessionId: string;
+        forkedAtMessageId?: string;
+        baseMessageCount: number;
+        baseTurnCount: number;
+        messages: ChatMessage[];
+      };
+      assert.equal(jTurn.forkedAtMessageId, 'step-3');
+      assert.equal(jTurn.baseMessageCount, 2);
+      assert.equal(jTurn.baseTurnCount, 1);
+      assert.equal(jTurn.messages.length, 2);
+      assert.deepEqual(forkCalls[1]._meta, {
+        jetbrains: { air: { fork: { messageId: 'step-3' } } },
+      });
+
+      // Unknown messageId rejected fail-closed with 400
+      const rBadMsg = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, messageId: 'step-999' }),
+      });
+      assert.equal(rBadMsg.status, 400);
+
+      // Concurrent dual-session WS subscribe isolates per-(ws, sessionId) subscriberLimits
+      const receivedSnapshots = new Map<string, number>();
+      const receivedDeltas: string[] = [];
+      const mockWs = {
+        readyState: 1,
+        OPEN: 1,
+        send(raw: string) {
+          const parsed = JSON.parse(raw) as ServerWsMessage;
+          if (parsed.type === 'session_snapshot') {
+            receivedSnapshots.set(parsed.snapshot.sessionId, parsed.snapshot.messages.length);
+          } else if (parsed.type === 'session_delta') {
+            receivedDeltas.push(parsed.sessionId);
+          }
+        },
+      };
+      await mgr.subscribe(mockWs as never, parentId, false, undefined, 2);
+      await mgr.subscribe(mockWs as never, j1.sessionId, false, undefined, 4);
+      assert.equal(receivedSnapshots.get(parentId), 2);
+      assert.equal(receivedSnapshots.get(j1.sessionId), 4);
+      // Both sessions concurrently deliver deltas to the same socket
+      fakeAcp.emit('notification', {
+        method: 'session/update',
+        params: {
+          sessionId: j1.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'side delta' } },
+        },
+      });
+      assert.ok(receivedDeltas.includes(j1.sessionId));
+      mgr.unsubscribe(mockWs as never, j1.sessionId);
+      mgr.unsubscribe(mockWs as never, parentId);
+
+      // Update maintenance lock returns 503
+      isUpdating = true;
+      const rMaint = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir }),
+      });
+      assert.equal(rMaint.status, 503);
+      isUpdating = false;
+
+      // Cookie-authenticated cross-origin POST is blocked by CSRF guard (403)
+      const loginRes = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: cfg.authToken }),
+      });
+      const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+      assert.ok(cookieHeader.includes('agy_webui_session='));
+      const rCsrf = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookieHeader,
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ cwd: wsDir }),
+      });
+      assert.equal(rCsrf.status, 403);
+
+      // Running parent session:
+      // - tail fork (no messageId/anchor) still returns 409 Conflict
+      // - invalid anchor returns 400
+      // - explicit completed messageId ('step-3') succeeds 201 mid-turn
+      // - anchor:'latest-completed' resolves to prior completed 'step-7' (excluding active streaming 'step-99') & applies mode:'plan'
+      // - active in-flight turn's messageId ('step-99') returns 409 Conflict
+      const activeTurn = await mgr.acceptAndStartPrompt(parentId, 'still working');
+      fakeAcp.emit('notification', {
+        method: 'session/update',
+        params: {
+          sessionId: parentId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'step-99',
+            content: { type: 'text', text: 'partial turn 3 answer' },
+          },
+        },
+      });
+      const rRunningTail = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir }),
+      });
+      assert.equal(rRunningTail.status, 409);
+
+      const rBadAnchor = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, anchor: 'bogus-anchor' }),
+      });
+      assert.equal(rBadAnchor.status, 400);
+
+      const rActiveTurnMsg = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, messageId: 'step-99' }),
+      });
+      assert.equal(rActiveTurnMsg.status, 409);
+
+      const rPriorCompleted = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, messageId: 'step-3' }),
+      });
+      assert.equal(rPriorCompleted.status, 201);
+      const jPriorCompleted = (await rPriorCompleted.json()) as {
+        forkedAtMessageId?: string;
+        baseTurnCount: number;
+      };
+      assert.equal(jPriorCompleted.forkedAtMessageId, 'step-3');
+      assert.equal(jPriorCompleted.baseTurnCount, 1);
+
+      const rMidTurnBtw = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, anchor: 'latest-completed', mode: 'plan' }),
+      });
+      assert.equal(rMidTurnBtw.status, 201);
+      const jMidTurnBtw = (await rMidTurnBtw.json()) as {
+        sessionId: string;
+        forkedAtMessageId?: string;
+        baseTurnCount: number;
+      };
+      assert.equal(jMidTurnBtw.forkedAtMessageId, 'step-7');
+      assert.equal(jMidTurnBtw.baseTurnCount, 2);
+      assert.equal(
+        setModeCalls.some((c) => c.sessionId === jMidTurnBtw.sessionId && c.modeId === 'plan'),
+        true,
+        'mid-turn /btw fork must apply requested plan mode'
+      );
+
+      flushPendingPrompts({ stopReason: 'end_turn' });
+      await activeTurn.completion;
+
+      // Turn-1 running session + steering:
+      // - activeTurnStartMessageId stays pinned to Turn 1's opening user message across steering
+      // - anchor:'latest-completed' rejects with 409 even when steering follows a partial assistant chunk
+      const freshId = '33333333-3333-4333-8333-000000000001';
+      forkHistories.set(freshId, []);
+      await mgr.loadOrGetSession(freshId, wsDir, false);
+      const freshTurn = await mgr.acceptAndStartPrompt(freshId, 'first turn still running');
+      fakeAcp.emit('notification', {
+        method: 'session/update',
+        params: {
+          sessionId: freshId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'step-2',
+            content: { type: 'text', text: 'partial turn 1 before steer' },
+          },
+        },
+      });
+      const steerTurn = await mgr.acceptAndStartPrompt(freshId, 'steering during turn 1');
+      const snapDuringSteer = await mgr.loadOrGetSession(freshId, wsDir, false);
+      assert.equal(snapDuringSteer.isRunning, true);
+      assert.equal(
+        snapDuringSteer.activeTurnStartMessageId,
+        freshTurn.message.id,
+        'activeTurnStartMessageId must remain pinned to the opening user message of Turn 1 across steering'
+      );
+      const rTurn1Btw = await fetch(`${base}/api/sessions/${freshId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir, anchor: 'latest-completed', mode: 'plan' }),
+      });
+      assert.equal(rTurn1Btw.status, 409);
+      flushPendingPrompts({ stopReason: 'end_turn' });
+      await Promise.all([freshTurn.completion, steerTurn.completion]);
+      const snapAfterSteer = await mgr.loadOrGetSession(freshId, wsDir, false);
+      assert.equal(snapAfterSteer.isRunning, false);
+      assert.equal(snapAfterSteer.activeTurnStartMessageId, null);
+
+      // REVIEW_20261220_01 P2-01:
+      // 1) POST /api/sessions/:id/mode enforces CSRF, validates modeId/loaded state, and restores plan mode
+      const rModeCsrf = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/mode`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookieHeader,
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ modeId: 'plan' }),
+      });
+      assert.equal(rModeCsrf.status, 403);
+
+      const rModeBad = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ modeId: 'nonexistent-mode' }),
+      });
+      assert.equal(rModeBad.status, 400);
+
+      const rModeMissing = await fetch(`${base}/api/sessions/99999999-9999-4999-8999-999999999999/mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ modeId: 'plan' }),
+      });
+      assert.equal(rModeMissing.status, 404);
+
+      // Simulate side chat drifting to accept-edits (e.g. after server restart / settings.json sync)
+      const rSetWritable = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ modeId: 'accept-edits' }),
+      });
+      assert.equal(rSetWritable.status, 200);
+      const jWritable = (await rSetWritable.json()) as { ok: boolean; modes?: { currentModeId: string } };
+      assert.equal(jWritable.modes?.currentModeId, 'accept-edits');
+
+      const rRestorePlan = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ modeId: 'plan' }),
+      });
+      assert.equal(rRestorePlan.status, 200);
+      const jRestoredPlan = (await rRestorePlan.json()) as { ok: boolean; modes?: { currentModeId: string } };
+      assert.equal(jRestoredPlan.modes?.currentModeId, 'plan');
+
+      // 2) POST /api/sessions/:id/prompt with preferredMode:'plan' restores plan BEFORE session/prompt
+      await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/mode`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ modeId: 'accept-edits' }),
+      });
+      promptOrderLog.length = 0;
+      const rBadPrefMode = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'bad mode', cwd: wsDir, preferredMode: 'bad mode with space' }),
+      });
+      assert.equal(rBadPrefMode.status, 400);
+
+      const rSidePrompt = await fetch(`${base}/api/sessions/${jMidTurnBtw.sessionId}/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'follow-up in plan mode', cwd: wsDir, preferredMode: 'plan' }),
+      });
+      assert.equal(rSidePrompt.status, 202);
+      const sideEvents = promptOrderLog.filter((e) => e.sessionId === jMidTurnBtw.sessionId);
+      assert.ok(sideEvents.length >= 2, `expected set_mode before prompt, got ${JSON.stringify(sideEvents)}`);
+      assert.equal(sideEvents[0].method, 'session/set_mode');
+      assert.equal(sideEvents[0].modeId, 'plan');
+      assert.equal(sideEvents[1].method, 'session/prompt');
+      flushPendingPrompts({ stopReason: 'end_turn' });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Older CLI returning JSON-RPC -32601 (Method not found) maps cleanly to 501 with upgrade hint
+      simulateForkUnsupported = true;
+      const rUnsupported = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir }),
+      });
+      assert.equal(rUnsupported.status, 501);
+      const jUnsupported = (await rUnsupported.json()) as { error?: string };
+      assert.match(jUnsupported.error || '', /升级/);
+      simulateForkUnsupported = false;
+
+      // Live workspace trust revocation blocks fork with 403
+      await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [] }), 'utf8');
+      const rUntrusted = await fetch(`${base}/api/sessions/${parentId}/fork`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: wsDir }),
+      });
+      assert.equal(rUntrusted.status, 403);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

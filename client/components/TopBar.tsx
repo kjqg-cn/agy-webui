@@ -7,6 +7,7 @@ import {
   Copy,
   FolderGit2,
   GitBranch,
+  GitFork,
   Loader2,
   LogOut,
   Menu,
@@ -68,6 +69,8 @@ interface TopBarProps {
   usage: UsageSummary | null;
   usageLoading: boolean;
   sessionLoading: boolean;
+  sessionRunning?: boolean;
+  forkingSession?: boolean;
   contextUsage: ContextUsage | null;
   gitStatus: GitStatusSummary | null;
   selectedWorkspaceName: string;
@@ -99,6 +102,7 @@ interface TopBarProps {
   onOpenInfoModal: (tab: InfoModalTab) => void;
   onRefreshUsage: () => void;
   onSyncSession: () => void;
+  onForkSession?: () => void;
   onLogout: (
     scope: 'current' | 'all',
     signal?: AbortSignal
@@ -110,6 +114,8 @@ export function TopBar({
   usage,
   usageLoading,
   sessionLoading,
+  sessionRunning = false,
+  forkingSession = false,
   contextUsage,
   gitStatus,
   selectedWorkspaceName,
@@ -141,6 +147,7 @@ export function TopBar({
   onOpenInfoModal,
   onRefreshUsage,
   onSyncSession,
+  onForkSession,
   onLogout,
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
@@ -850,7 +857,7 @@ export function TopBar({
                       {sessionId}
                     </div>
                   </div>
-                  <div className="border-t border-slate-200 pt-2.5 dark:border-slate-700">
+                  <div className="space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-700">
                     <button
                       type="button"
                       disabled={sessionLoading}
@@ -863,9 +870,29 @@ export function TopBar({
                       <RefreshCw className={`h-3.5 w-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
                       <span>从本地 CLI 同步最新记录</span>
                     </button>
-                    <div className="mt-1 text-center text-[10px] text-slate-400">
-                      若在电脑终端继续了本会话，点击此处重新从磁盘同步最新消息
-                    </div>
+                    {onForkSession && (
+                      <div>
+                        <button
+                          type="button"
+                          disabled={sessionLoading || sessionRunning || forkingSession}
+                          onClick={() => {
+                            setInfoPopoverOpen(false);
+                            onForkSession();
+                          }}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 hover:bg-indigo-500/5 hover:text-indigo-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:border-sky-400/50 dark:hover:text-sky-300"
+                        >
+                          {forkingSession ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <GitFork className="h-3.5 w-3.5" />
+                          )}
+                          <span>{sessionRunning ? '分叉当前会话（等待回复结束）' : '分叉当前会话 (/fork)'}</span>
+                        </button>
+                        <div className="mt-1 text-center text-[10px] text-slate-400">
+                          仅复制对话上下文，不改动原会话，共享同一本地工作目录（不回滚磁盘文件）
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </>
               )}

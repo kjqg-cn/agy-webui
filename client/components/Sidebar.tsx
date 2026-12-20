@@ -64,6 +64,7 @@ interface SidebarProps {
   sessionsLoading: boolean;
   runningSessionIds: Record<string, true>;
   unreadBySession: Record<string, UnreadFinishStatus>;
+  sideChatBadgeIds?: ReadonlySet<string>;
   activeSessionId: string | null;
   pendingSessionId?: string | null;
   onRefreshSessions: () => void;
@@ -108,6 +109,7 @@ export function Sidebar({
   sessionsLoading,
   runningSessionIds,
   unreadBySession,
+  sideChatBadgeIds,
   activeSessionId,
   pendingSessionId = null,
   onRefreshSessions,
@@ -121,6 +123,7 @@ export function Sidebar({
 }: SidebarProps) {
   const isDesktop = useIsDesktop();
   const [query, setQuery] = useState('');
+  const [showSideChatSessions, setShowSideChatSessions] = useState(false);
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const internalRef = useRef<HTMLInputElement | null>(null);
   const wsDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -180,16 +183,48 @@ export function Sidebar({
     };
   }, [wsDropdownVisible]);
 
+  const { sideChatCount, hiddenSideChatActivity } = useMemo(() => {
+    if (!sideChatBadgeIds || sideChatBadgeIds.size === 0) {
+      return { sideChatCount: 0, hiddenSideChatActivity: null as 'failed' | 'completed' | 'running' | null };
+    }
+    let count = 0;
+    let hasCompleted = false;
+    let hasRunning = false;
+    let hasFailed = false;
+    for (const s of sessions) {
+      if (!sideChatBadgeIds.has(s.sessionId)) continue;
+      count += 1;
+      if (s.sessionId === activeSessionId || s.sessionId === pendingSessionId) continue;
+      const running = Boolean(runningSessionIds[s.sessionId] ?? s.isRunning);
+      const pending = (s.pendingPermissionCount || 0) + (s.pendingElicitationCount || 0) > 0;
+      const unread = !running ? unreadBySession[s.sessionId] : undefined;
+      if (unread === 'failed') hasFailed = true;
+      else if (unread === 'completed') hasCompleted = true;
+      if (running || pending) hasRunning = true;
+    }
+    const activity = hasFailed ? 'failed' : hasCompleted ? 'completed' : hasRunning ? 'running' : null;
+    return { sideChatCount: count, hiddenSideChatActivity: activity };
+  }, [sessions, sideChatBadgeIds, activeSessionId, pendingSessionId, runningSessionIds, unreadBySession]);
+
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter(
+    const visibleBase =
+      showSideChatSessions || !sideChatBadgeIds || sideChatBadgeIds.size === 0
+        ? sessions
+        : sessions.filter(
+            (s) =>
+              !sideChatBadgeIds.has(s.sessionId) ||
+              s.sessionId === activeSessionId ||
+              s.sessionId === pendingSessionId
+          );
+    if (!q) return visibleBase;
+    return visibleBase.filter(
       (s) =>
         s.title.toLowerCase().includes(q) ||
         s.workspaceName.toLowerCase().includes(q) ||
         s.sessionId.toLowerCase().includes(q)
     );
-  }, [sessions, query]);
+  }, [sessions, query, showSideChatSessions, sideChatBadgeIds, activeSessionId, pendingSessionId]);
 
   const activeWs = workspaces.find((w) => w.path === selectedWorkspace || w.normalizedPath === selectedWorkspace);
   const resolveWsAccentMeta = (ws: WorkspaceInfo | undefined) => {
@@ -454,14 +489,49 @@ export function Sidebar({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onRefreshSessions}
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
-            title="刷新历史会话"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${sessionsLoading ? 'animate-spin' : ''}`} />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {sideChatCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSideChatSessions((v) => !v)}
+                aria-pressed={showSideChatSessions}
+                aria-label={showSideChatSessions ? '隐藏侧聊会话' : '显示侧聊会话'}
+                title={
+                  showSideChatSessions
+                    ? `隐藏 ${sideChatCount} 条未转正的侧聊会话`
+                    : `显示已隐藏的 ${sideChatCount} 条侧聊会话`
+                }
+                className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                  showSideChatSessions
+                    ? 'bg-indigo-600/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-sky-500/20 dark:text-sky-300 dark:ring-sky-400/30'
+                    : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <span>侧聊</span>
+                <span className="font-mono text-[10px] opacity-80">{sideChatCount}</span>
+                {!showSideChatSessions && hiddenSideChatActivity && (
+                  <span
+                    aria-label="隐藏的侧聊有新动态"
+                    className={`absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full ${
+                      hiddenSideChatActivity === 'failed'
+                        ? 'bg-rose-500'
+                        : hiddenSideChatActivity === 'completed'
+                          ? 'bg-emerald-500'
+                          : 'motion-safe:animate-pulse bg-sky-400'
+                    }`}
+                  />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRefreshSessions}
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+              title="刷新历史会话"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${sessionsLoading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
         </div>
 
         <div className="relative">
@@ -499,8 +569,21 @@ export function Sidebar({
             ))}
           </div>
         ) : filteredSessions.length === 0 ? (
-          <div className="agy-fade-in py-8 text-center text-xs text-slate-400">
-            暂无匹配的历史会话
+          <div className="agy-fade-in space-y-2 py-8 text-center text-xs text-slate-400">
+            <div>
+              {!query.trim() && sideChatCount > 0 && !showSideChatSessions
+                ? `暂无主会话（已隐藏 ${sideChatCount} 条侧聊）`
+                : '暂无匹配的历史会话'}
+            </div>
+            {!query.trim() && sideChatCount > 0 && !showSideChatSessions && (
+              <button
+                type="button"
+                onClick={() => setShowSideChatSessions(true)}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:border-slate-800 dark:text-sky-300"
+              >
+                展开查看侧聊
+              </button>
+            )}
           </div>
         ) : (
           <div
@@ -542,7 +625,9 @@ export function Sidebar({
                     idx < 8 ? 'agy-item-in' : ''
                   } ${
                     isActive
-                      ? 'bg-indigo-600/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-200'
+                      ? isSwitchingTo
+                        ? 'bg-indigo-600/15 text-indigo-700 ring-1 ring-indigo-500/55 dark:bg-indigo-500/20 dark:text-indigo-200 dark:ring-indigo-400/55'
+                        : 'bg-indigo-600/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-200'
                       : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/80'
                   }`}
                 >
@@ -555,6 +640,11 @@ export function Sidebar({
                       {s.title}
                     </span>
                     <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                      {isSwitchingTo && (
+                        <span className="inline-flex shrink-0 items-center rounded-md bg-indigo-600/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 motion-safe:animate-pulse dark:bg-indigo-400/20 dark:text-indigo-200">
+                          切换中
+                        </span>
+                      )}
                       {pendingCount > 0 && (
                         <span
                           title={`有 ${pendingCount} 项待审批或待回答`}
@@ -585,7 +675,17 @@ export function Sidebar({
                     </div>
                   </div>
                   <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-400">
-                    <span className="min-w-0 truncate">{s.workspaceName}</span>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">{s.workspaceName}</span>
+                      {sideChatBadgeIds?.has(s.sessionId) && (
+                        <span
+                          className="shrink-0 rounded bg-indigo-500/12 px-1 py-0.2 text-[9px] font-medium text-indigo-600 dark:bg-sky-500/15 dark:text-sky-300"
+                          title="由侧聊 (/btw) 派生的分叉会话"
+                        >
+                          侧聊
+                        </span>
+                      )}
+                    </div>
                     <span className="flex shrink-0 items-center gap-1 font-mono">
                       {s.size && (
                         <>

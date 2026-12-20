@@ -149,6 +149,11 @@
   to { opacity: 1; }
 }
 
+@keyframes agy-switch-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+
 @keyframes agy-return-flash {
   0% {
     background-color: rgba(245, 158, 11, 0.42);
@@ -202,9 +207,31 @@ html[data-ws-transition="none"] .agy-chrome-in,
 html[data-ws-transition="none"] .agy-control-in,
 html[data-ws-transition="none"] .agy-icon-pop,
 html[data-ws-transition="none"] .agy-item-in,
+html[data-ws-transition="none"] .agy-switch-pill,
 [data-motion-anim="none"],
 [data-motion-done="1"] {
   animation: none !important;
+}
+
+.agy-switch-progress-bar {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--agy-accent, #4f46e5) 28%,
+    color-mix(in srgb, var(--agy-accent, #4f46e5) 68%, white) 50%,
+    var(--agy-accent, #4f46e5) 72%,
+    transparent 100%
+  );
+  box-shadow: 0 0 8px var(--agy-accent-glow, rgba(79, 70, 229, 0.35));
+  animation: agy-switch-indeterminate 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+html[data-ws-transition="none"] .agy-switch-progress-bar {
+  width: 100% !important;
+  transform: none !important;
+  animation: none !important;
+  background: var(--agy-accent, #4f46e5);
 }
 
 html[data-ws-transition="none"] .agy-collapse-grid,
@@ -408,6 +435,13 @@ html[data-ws-morph="1"] .agy-composer-box {
   .agy-return-flash {
     animation: none !important;
     box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.7);
+  }
+
+  .agy-switch-progress-bar {
+    width: 100% !important;
+    transform: none !important;
+    animation: none !important;
+    background: var(--agy-accent, #4f46e5);
   }
 }
 

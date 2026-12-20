@@ -208,6 +208,12 @@ export function applySessionDelta(
             : patch.isRunning
               ? (prev.turnStartedAt ?? null)
               : null,
+        activeTurnStartMessageId:
+          patch.activeTurnStartMessageId !== undefined
+            ? patch.activeTurnStartMessageId
+            : patch.isRunning
+              ? (prev.activeTurnStartMessageId ?? null)
+              : null,
       };
 
     case 'message_meta_update': {
@@ -241,6 +247,7 @@ export function applySessionDelta(
         }
         return {
           ...m,
+          ...(patch.messageMeta?.acpMessageId !== undefined ? { acpMessageId: patch.messageMeta.acpMessageId } : {}),
           ...(patch.messageMeta?.timestamp !== undefined ? { timestamp: patch.messageMeta.timestamp } : {}),
           ...(patch.messageMeta?.completedAt !== undefined ? { completedAt: patch.messageMeta.completedAt } : {}),
           ...(patch.messageMeta?.durationMs !== undefined ? { durationMs: patch.messageMeta.durationMs } : {}),
@@ -469,4 +476,66 @@ export function shouldApplyRunningFromPromptAck(
 ): boolean {
   if (ack.fromWs) return false;
   return tracker.shouldApplyPromptAck(sessionId, ack.stateVersion, ack.bootId);
+}
+
+/**
+ * Returns the start index in `session.messages` of the currently active running turn
+ * (including any steering prompts and intermediate assistant messages), or `-1` when
+ * the session is idle or the active turn lies outside the currently loaded window.
+ */
+export function resolveActiveTurnStartIndex(session: SessionSnapshot | null | undefined): number {
+  if (!session?.isRunning || session.messages.length === 0) return -1;
+  const startId = session.activeTurnStartMessageId;
+  if (startId) {
+    const idx = session.messages.findIndex((m) => m.id === startId);
+    if (idx >= 0) return idx;
+    if (session.hasNewerMessages) return -1;
+    if (session.hasMoreMessages) return 0;
+  }
+  if (session.hasNewerMessages) return -1;
+  // Fallback when `activeTurnStartMessageId` is absent (e.g. legacy snapshot): walk backward
+  // from the live tail over messages belonging to the in-flight turn (including steering).
+  const turnStartMs = session.turnStartedAt ? Date.parse(session.turnStartedAt) : Number.NaN;
+  const lastIdx = session.messages.length - 1;
+  let fallbackIdx = lastIdx;
+  for (let i = lastIdx; i >= 0; i -= 1) {
+    const m = session.messages[i];
+    const msgMs = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
+    const afterTurnStart =
+      Number.isFinite(turnStartMs) && Number.isFinite(msgMs) && msgMs >= turnStartMs - 1000;
+    const isLiveUnfinishedAssistant =
+      m.role === 'assistant' &&
+      !m.completedAt &&
+      typeof m.durationMs !== 'number' &&
+      !m.turnStatus &&
+      (i === lastIdx || afterTurnStart || m.timingSource === 'live');
+    if (i === lastIdx || afterTurnStart || isLiveUnfinishedAssistant) {
+      fallbackIdx = i;
+      continue;
+    }
+    if (m.role === 'user' && i === fallbackIdx - 1) {
+      fallbackIdx = i;
+    }
+    break;
+  }
+  return fallbackIdx;
+}
+
+/**
+ * Returns true when a session can anchor a mid-turn `/btw` fork onto a previously completed
+ * assistant turn (always true when idle or when older paginated turns exist before the slice).
+ */
+export function hasCompletedTurnBeforeActiveTurn(session: SessionSnapshot | null | undefined): boolean {
+  if (!session) return false;
+  if (!session.isRunning) return true;
+  if (session.hasMoreMessages) return true;
+  const activeStartIdx = resolveActiveTurnStartIndex(session);
+  const limit = activeStartIdx >= 0 ? activeStartIdx : session.messages.length;
+  for (let i = 0; i < limit; i += 1) {
+    const m = session.messages[i];
+    if (m.role === 'assistant' && m.acpMessageId) {
+      return true;
+    }
+  }
+  return false;
 }

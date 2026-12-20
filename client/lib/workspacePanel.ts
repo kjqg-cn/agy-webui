@@ -1,12 +1,13 @@
-import type { GitStatusSummary, WorkspaceTreeEntry } from '@shared/protocol';
+import type { ChatMessage, GitStatusSummary, WorkspaceTreeEntry } from '@shared/protocol';
 import { isCaseInsensitiveWorkspace } from './fileLinks';
 
-export type WorkspacePanelTab = 'files' | 'outline' | 'git';
+export type WorkspacePanelTab = 'files' | 'outline' | 'git' | 'sidechat';
 
 export const MAX_RENDER_TREE_DEPTH = 32;
 
 export type LocalPanelSlashAction =
   | { kind: 'resume' }
+  | { kind: 'fork'; prompt?: string }
   | {
       kind: 'panel';
       tab: WorkspacePanelTab;
@@ -15,9 +16,9 @@ export type LocalPanelSlashAction =
     };
 
 /**
- * Parses first-token WebUI panel/navigation slash commands (e.g. `/resume`, `/files foo`,
- * `/outline bar`, `/search hello`) consistently with `useAgyWebUI.ts` so arguments never leak
- * through to ACP as ordinary user prompts.
+ * Parses first-token WebUI panel/navigation slash commands (e.g. `/resume`, `/fork`, `/btw question`,
+ * `/files foo`, `/outline bar`, `/search hello`) consistently with `useAgyWebUI.ts` so arguments
+ * never leak through to ACP as ordinary user prompts.
  */
 export function parseLocalPanelSlashCommand(rawInput: string): LocalPanelSlashAction | null {
   const trimmed = rawInput.trim();
@@ -27,6 +28,8 @@ export function parseLocalPanelSlashCommand(rawInput: string): LocalPanelSlashAc
   const cmd = match[1].toLowerCase();
   const arg = (match[2] || '').trim() || undefined;
   if (cmd === 'resume') return { kind: 'resume' };
+  if (cmd === 'fork') return { kind: 'fork', prompt: arg };
+  if (cmd === 'btw') return { kind: 'panel', tab: 'sidechat', query: arg };
   if (cmd === 'files') return { kind: 'panel', tab: 'files', query: arg };
   if (cmd === 'outline') return { kind: 'panel', tab: 'outline', outlineMode: 'outline', query: arg };
   if (cmd === 'search') return { kind: 'panel', tab: 'outline', outlineMode: 'search', query: arg };
@@ -82,8 +85,192 @@ export function mergeFileTreeSearchMatches(
 
 export const WORKSPACE_PANEL_TAB_STORAGE_KEY = 'agy_webui_right_panel_tab_v1';
 export const WORKSPACE_PANEL_WIDE_STORAGE_KEY = 'agy_webui_right_panel_wide_v1';
+export const SIDECHAT_BINDINGS_STORAGE_KEY = 'agy_webui_sidechat_bindings_v1';
 
-const VALID_PANEL_TABS = new Set<string>(['files', 'outline', 'git']);
+const VALID_PANEL_TABS = new Set<string>(['files', 'outline', 'git', 'sidechat']);
+const MAX_STORED_SIDECHAT_ENTRIES = 60;
+
+export interface SideChatBinding {
+  parentSessionId: string;
+  sideSessionId: string;
+  cwd: string;
+  forkBoundaryMessageId: string | null;
+  baseMessageCount: number;
+  baseTurnCount: number;
+  createdAt: string;
+}
+
+export interface SideChatStoreData {
+  byParent: Record<string, SideChatBinding>;
+  sideSessionIds: Record<string, { parentSessionId: string; createdAt: string }>;
+}
+
+const EMPTY_SIDECHAT_STORE: SideChatStoreData = {
+  byParent: {},
+  sideSessionIds: {},
+};
+
+export function parseSideChatStore(raw: string | null | undefined): SideChatStoreData {
+  if (!raw) return { byParent: {}, sideSessionIds: {} };
+  try {
+    const parsed = JSON.parse(raw) as Partial<SideChatStoreData>;
+    const byParent: Record<string, SideChatBinding> = {};
+    const sideSessionIds: Record<string, { parentSessionId: string; createdAt: string }> = {};
+    if (parsed.byParent && typeof parsed.byParent === 'object') {
+      for (const [parentId, val] of Object.entries(parsed.byParent)) {
+        if (
+          val &&
+          typeof val === 'object' &&
+          typeof val.parentSessionId === 'string' &&
+          typeof val.sideSessionId === 'string' &&
+          val.parentSessionId &&
+          val.sideSessionId &&
+          val.parentSessionId === parentId
+        ) {
+          byParent[parentId] = {
+            parentSessionId: val.parentSessionId,
+            sideSessionId: val.sideSessionId,
+            cwd: typeof val.cwd === 'string' ? val.cwd : '',
+            forkBoundaryMessageId:
+              typeof val.forkBoundaryMessageId === 'string' && val.forkBoundaryMessageId
+                ? val.forkBoundaryMessageId
+                : null,
+            baseMessageCount:
+              typeof val.baseMessageCount === 'number' && Number.isFinite(val.baseMessageCount) && val.baseMessageCount >= 0
+                ? Math.floor(val.baseMessageCount)
+                : 0,
+            baseTurnCount:
+              typeof val.baseTurnCount === 'number' && Number.isFinite(val.baseTurnCount) && val.baseTurnCount >= 0
+                ? Math.floor(val.baseTurnCount)
+                : 0,
+            createdAt: typeof val.createdAt === 'string' ? val.createdAt : '',
+          };
+        }
+      }
+    }
+    if (parsed.sideSessionIds && typeof parsed.sideSessionIds === 'object') {
+      for (const [sideId, meta] of Object.entries(parsed.sideSessionIds)) {
+        if (sideId && meta && typeof meta === 'object' && typeof meta.parentSessionId === 'string') {
+          sideSessionIds[sideId] = {
+            parentSessionId: meta.parentSessionId,
+            createdAt: typeof meta.createdAt === 'string' ? meta.createdAt : '',
+          };
+        }
+      }
+    }
+    return { byParent, sideSessionIds };
+  } catch {
+    return { ...EMPTY_SIDECHAT_STORE, byParent: {}, sideSessionIds: {} };
+  }
+}
+
+function pruneSideChatStore(data: SideChatStoreData): SideChatStoreData {
+  const parentEntries = Object.entries(data.byParent);
+  const byParent: Record<string, SideChatBinding> = {};
+  const keptParents =
+    parentEntries.length > MAX_STORED_SIDECHAT_ENTRIES
+      ? parentEntries
+          .sort((a, b) => (b[1].createdAt || '').localeCompare(a[1].createdAt || ''))
+          .slice(0, MAX_STORED_SIDECHAT_ENTRIES)
+      : parentEntries;
+  for (const [k, v] of keptParents) byParent[k] = v;
+
+  const sideEntries = Object.entries(data.sideSessionIds);
+  const sideSessionIds: Record<string, { parentSessionId: string; createdAt: string }> = {};
+  const keptSides =
+    sideEntries.length > MAX_STORED_SIDECHAT_ENTRIES * 2
+      ? sideEntries
+          .sort((a, b) => (b[1].createdAt || '').localeCompare(a[1].createdAt || ''))
+          .slice(0, MAX_STORED_SIDECHAT_ENTRIES * 2)
+      : sideEntries;
+  for (const [k, v] of keptSides) sideSessionIds[k] = v;
+  return { byParent, sideSessionIds };
+}
+
+export function readSideChatStore(): SideChatStoreData {
+  if (typeof window === 'undefined') return { byParent: {}, sideSessionIds: {} };
+  try {
+    return parseSideChatStore(window.localStorage.getItem(SIDECHAT_BINDINGS_STORAGE_KEY));
+  } catch {
+    return { byParent: {}, sideSessionIds: {} };
+  }
+}
+
+export function writeSideChatStore(data: SideChatStoreData): SideChatStoreData {
+  const pruned = pruneSideChatStore(data);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SIDECHAT_BINDINGS_STORAGE_KEY, JSON.stringify(pruned));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return pruned;
+}
+
+export function recordSideChatBinding(binding: SideChatBinding, current?: SideChatStoreData): SideChatStoreData {
+  const base = current ?? readSideChatStore();
+  const next: SideChatStoreData = {
+    byParent: { ...base.byParent, [binding.parentSessionId]: binding },
+    sideSessionIds: {
+      ...base.sideSessionIds,
+      [binding.sideSessionId]: {
+        parentSessionId: binding.parentSessionId,
+        createdAt: binding.createdAt,
+      },
+    },
+  };
+  return current ? pruneSideChatStore(next) : writeSideChatStore(next);
+}
+
+export function unbindSideChatForParent(parentSessionId: string, current?: SideChatStoreData): SideChatStoreData {
+  const base = current ?? readSideChatStore();
+  if (!base.byParent[parentSessionId]) return base;
+  const byParent = { ...base.byParent };
+  delete byParent[parentSessionId];
+  const next: SideChatStoreData = { byParent, sideSessionIds: { ...base.sideSessionIds } };
+  return current ? next : writeSideChatStore(next);
+}
+
+export function promoteSideChatSession(sideSessionId: string, current?: SideChatStoreData): SideChatStoreData {
+  const base = current ?? readSideChatStore();
+  const byParent: Record<string, SideChatBinding> = {};
+  for (const [parentId, binding] of Object.entries(base.byParent)) {
+    if (binding.sideSessionId !== sideSessionId) {
+      byParent[parentId] = binding;
+    }
+  }
+  const sideSessionIds = { ...base.sideSessionIds };
+  delete sideSessionIds[sideSessionId];
+  const next: SideChatStoreData = { byParent, sideSessionIds };
+  return current ? next : writeSideChatStore(next);
+}
+
+/**
+ * Extracts only the messages added AFTER a side chat was forked from its parent session,
+ * working reliably across both full histories and paginated adaptive windows.
+ */
+export function extractSideChatMessages(
+  messages: readonly ChatMessage[],
+  forkBoundaryMessageId: string | null,
+  baseMessageCount: number,
+  totalMessages?: number
+): ChatMessage[] {
+  if (messages.length === 0) return [];
+  if (forkBoundaryMessageId) {
+    const boundaryIdx = messages.findIndex((m) => m.id === forkBoundaryMessageId);
+    if (boundaryIdx >= 0) {
+      return messages.slice(boundaryIdx + 1);
+    }
+  }
+  if (forkBoundaryMessageId === null && baseMessageCount <= 0) {
+    return [...messages];
+  }
+  const total = typeof totalMessages === 'number' && totalMessages >= messages.length ? totalMessages : messages.length;
+  const omittedOlder = Math.max(0, total - messages.length);
+  const skipInWindow = Math.max(0, baseMessageCount - omittedOlder);
+  return messages.slice(skipInWindow);
+}
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.ico', '.svg']);
 

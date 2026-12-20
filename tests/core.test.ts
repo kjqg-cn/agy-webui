@@ -16,6 +16,7 @@ import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   buildTreeGitBadges,
+  extractSideChatMessages,
   formatTreeFileSize,
   isTreeDirDirty,
   isWorkspaceImagePath,
@@ -23,8 +24,12 @@ import {
   MAX_RENDER_TREE_DEPTH,
   mergeFileTreeSearchMatches,
   parseLocalPanelSlashCommand,
+  parseSideChatStore,
   parseStoredWorkspacePanelTab,
+  promoteSideChatSession,
+  recordSideChatBinding,
   shouldAllowTreeDirectoryRecursion,
+  unbindSideChatForParent,
 } from '../client/lib/workspacePanel.js';
 import { api, ApiError } from '../client/lib/api.js';
 import {
@@ -138,11 +143,13 @@ import {
 } from '../client/lib/sessionActivity.js';
 import {
   applySessionDelta,
+  hasCompletedTurnBeforeActiveTurn,
   mergeAroundMessagesPage,
   mergeIncomingSessionSnapshot,
   mergeNewerMessagesPage,
   mergeOlderMessagesPage,
   mergeReturnToLatestSnapshot,
+  resolveActiveTurnStartIndex,
   shouldApplyRunningFromPromptAck,
   type ClientSessionSnapshot,
 } from '../client/lib/sessionWindow.js';
@@ -9115,4 +9122,282 @@ test('P3-1: RightWorkspacePanel helpers, Git dirty-dir bubbling, and overlay/z-i
   assert.ok(sidebarSource.includes('useChatOverlayGuard(wsDropdownVisible)'));
   assert.ok(chatAreaSource.includes('useChatOverlayGuard(pinnedVisible)'));
   assert.ok(appSource.includes('(workspacePanelOpen && isMobileViewport)'), 'Desktop docked panel must not hold chat overlay lock');
+});
+
+test('P3-2: /fork & /btw slash parsing, SideChat binding lifecycle, extractSideChatMessages, and acpMessageId delta sync', () => {
+  // Tab parsing accepts sidechat
+  assert.equal(parseStoredWorkspacePanelTab('sidechat'), 'sidechat');
+
+  // Slash parser handles /fork & /btw with optional arguments
+  assert.deepEqual(parseLocalPanelSlashCommand('/fork'), { kind: 'fork', prompt: undefined });
+  assert.deepEqual(parseLocalPanelSlashCommand('/fork try approach B'), {
+    kind: 'fork',
+    prompt: 'try approach B',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('  /FORK  check edge case '), {
+    kind: 'fork',
+    prompt: 'check edge case',
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/btw'), {
+    kind: 'panel',
+    tab: 'sidechat',
+    query: undefined,
+  });
+  assert.deepEqual(parseLocalPanelSlashCommand('/btw explain this regex'), {
+    kind: 'panel',
+    tab: 'sidechat',
+    query: 'explain this regex',
+  });
+
+  // SideChat store lifecycle: record -> unbind (keeps badge in sidebar) -> promote (removes badge + binding)
+  const initial = parseSideChatStore(null);
+  const binding = {
+    parentSessionId: 'parent-1',
+    sideSessionId: 'side-1',
+    cwd: '/workspace/demo',
+    forkBoundaryMessageId: 'msg_r_side_3',
+    baseMessageCount: 4,
+    baseTurnCount: 2,
+    createdAt: '2026-12-17T12:00:00.000Z',
+  };
+  const recorded = recordSideChatBinding(binding, initial);
+  assert.equal(recorded.byParent['parent-1']?.sideSessionId, 'side-1');
+  assert.equal(recorded.sideSessionIds['side-1']?.parentSessionId, 'parent-1');
+
+  const roundTripped = parseSideChatStore(JSON.stringify(recorded));
+  assert.deepEqual(roundTripped, recorded);
+
+  const unbound = unbindSideChatForParent('parent-1', recorded);
+  assert.equal(unbound.byParent['parent-1'], undefined, 'reset must unbind active side chat for parent');
+  assert.equal(
+    unbound.sideSessionIds['side-1']?.parentSessionId,
+    'parent-1',
+    'reset must preserve history sidebar badge'
+  );
+
+  const promoted = promoteSideChatSession('side-1', recorded);
+  assert.equal(promoted.byParent['parent-1'], undefined);
+  assert.equal(promoted.sideSessionIds['side-1'], undefined, 'promoting to main must remove side-chat badge');
+
+  // extractSideChatMessages: boundary present in window
+  const fullMsgs = [
+    { id: 'm0', role: 'user' as const, blocks: [{ id: 'b0', kind: 'text' as const, text: 'parent q1' }] },
+    { id: 'm1', role: 'assistant' as const, acpMessageId: 'step-1', blocks: [{ id: 'b1', kind: 'text' as const, text: 'parent a1' }] },
+    { id: 'm2', role: 'user' as const, blocks: [{ id: 'b2', kind: 'text' as const, text: 'btw q1' }] },
+    { id: 'm3', role: 'assistant' as const, acpMessageId: 'step-3', blocks: [{ id: 'b3', kind: 'text' as const, text: 'btw a1' }] },
+  ];
+  assert.deepEqual(
+    extractSideChatMessages(fullMsgs, 'm1', 2, 4).map((m) => m.id),
+    ['m2', 'm3']
+  );
+  // Empty parent fork (null boundary, baseMessageCount 0)
+  assert.deepEqual(
+    extractSideChatMessages(fullMsgs.slice(2), null, 0, 2).map((m) => m.id),
+    ['m2', 'm3']
+  );
+  // Paginated tail window where boundary scrolled above messages[0] (totalMessages=20, window=last 4, baseMessageCount=18 -> skip 2)
+  assert.deepEqual(
+    extractSideChatMessages(fullMsgs, 'm_old_boundary', 18, 20).map((m) => m.id),
+    ['m2', 'm3']
+  );
+
+  // applySessionDelta propagates acpMessageId via message_meta_update
+  const snap: ClientSessionSnapshot = {
+    sessionId: 'sess-delta-1',
+    cwd: '/workspace/demo',
+    title: 'Demo',
+    isRunning: true,
+    usage: null,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    messages: [
+      { id: 'a1', role: 'assistant', acpMessageId: 'step-1', blocks: [{ id: 'b1', kind: 'text', text: 'hi' }] },
+    ],
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+  const updated = applySessionDelta(snap, {
+    kind: 'message_meta_update',
+    messageId: 'a1',
+    messageMeta: { acpMessageId: 'step-5' },
+  });
+  assert.equal(updated.messages[0]?.acpMessageId, 'step-5');
+});
+
+test('REVIEW_20261218_01 regression guards: SideChat single-flight, fork loading guard, tab single-line, promote defer, and textarea resize', async () => {
+  const [hookSrc, appSrc, panelSrc, sideChatSrc, chatAreaSrc, composerSrc] = await Promise.all([
+    fs.readFile(path.resolve('client/hooks/useAgyWebUI.ts'), 'utf8'),
+    fs.readFile(path.resolve('client/App.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/RightWorkspacePanel.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/SideChatPane.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/ChatArea.tsx'), 'utf8'),
+    fs.readFile(path.resolve('client/components/Composer.tsx'), 'utf8'),
+  ]);
+
+  // P1-01: single-flight load dedupe, stable prop forwarding, and no prompt send on unloaded side chat
+  assert.ok(hookSrc.includes('sideChatLoadInFlightRef'), 'ensureSideChatLoaded must deduplicate in-flight loads');
+  assert.ok(
+    hookSrc.includes('const loaded = await ensureSideChatLoaded();') &&
+      hookSrc.includes('if (!loaded || sideChatSessionIdRef.current !== targetSideId)'),
+    'sendSideChatPrompt must abort when side chat failed to load'
+  );
+  assert.ok(appSrc.includes('onEnsureSideChatLoaded={ui.ensureSideChatLoaded}'));
+  assert.ok(panelSrc.includes('onEnsureLoaded={onEnsureSideChatLoaded ?? NOOP}'));
+  assert.ok(sideChatSrc.includes('[active, parentSessionId, bindingSideSessionId]'));
+
+  // P1-02: disable per-turn fork during sessionLoading or on any message in the active running turn, and guard forkActiveSession against deadlock
+  assert.ok(chatAreaSrc.includes('const activeTurnStartIdx = resolveActiveTurnStartIndex(session);'));
+  assert.ok(chatAreaSrc.includes('forkDisabled={Boolean(sessionLoading || forkingSession || isInActiveTurn)}'));
+  assert.ok(hookSrc.includes('if (sessionLoadingRef.current)'));
+
+  // P2-01: single-line 4-tab bar with nowrap + shrink-0
+  const tabNowrapMatches = panelSrc.match(/inline-flex shrink-0 items-center gap-1 whitespace-nowrap/g) || [];
+  assert.equal(tabNowrapMatches.length, 4, 'all 4 RightWorkspacePanel tabs must declare whitespace-nowrap shrink-0');
+
+  // P2-02: promoteSideChatToMain defers unbinding/detaching into openSession onBeforeCommit
+  const promoteSlice = hookSrc.slice(
+    hookSrc.indexOf('const promoteSideChatToMain = useCallback('),
+    hookSrc.indexOf('const visibleSessions = useMemo(')
+  );
+  assert.ok(promoteSlice.includes('onBeforeCommit: () => {'), 'promoteSideChatToMain must defer unbind until commit');
+
+  // P2-03: Composer awaits onForkSession and clears text only on ok
+  assert.ok(composerSrc.includes('const ok = await runForkCommand(localSlash.forkPrompt);'));
+
+  // P2-04: sideChatVisibleRef gates read receipt and unread suppression
+  assert.ok(hookSrc.includes('sideChatVisibleRef') && hookSrc.includes('setSideChatVisible'));
+  assert.ok(appSrc.includes('setSideChatVisible(open && nextTab === \'sidechat\')'));
+
+  // P2-05: SideChatPane textarea auto-resizes up to max-h-28 (112px)
+  assert.ok(sideChatSrc.includes('Math.min(Math.max(el.scrollHeight, 24), 112)'));
+
+  // Option A session-switch visibility: zero-delay progress bar, high-contrast pill with target title, stage dimming & reduced-motion fallback
+  const [indexCssSrc, sidebarSrc] = await Promise.all([
+    fs.readFile(path.resolve('client/index.css'), 'utf8'),
+    fs.readFile(path.resolve('client/components/Sidebar.tsx'), 'utf8'),
+  ]);
+  assert.ok(chatAreaSrc.includes('data-session-switch-progress="true"'));
+  assert.ok(chatAreaSrc.includes('data-session-switch-pill="true"'));
+  assert.ok(chatAreaSrc.includes('正在切换至「${pendingSessionTitle}」'));
+  assert.ok(chatAreaSrc.includes("showSwitchPill ? 'opacity-55 transition-opacity duration-150' : 'opacity-100'"));
+  assert.ok(sidebarSrc.includes('isSwitchingTo && ('));
+  assert.ok(indexCssSrc.includes('.agy-switch-progress-bar'));
+  assert.ok(indexCssSrc.includes('html[data-ws-transition="none"] .agy-switch-progress-bar'));
+
+  // REVIEW_20261219_01 P2-01: backgroundNotice stays clamped within chat column at narrow desktop splits (1024px + standard/wide panel)
+  assert.ok(appSrc.includes('sm:top-3 sm:right-4 sm:left-auto sm:w-96 sm:max-w-[calc(100%-2rem)]'));
+
+  // Native /btw parity + REVIEW_20261220_01 P2-01/P2-02: unconditional latest-completed anchor,
+  // read-only plan mode restoration on reload & pre-send, sidebar default hiding, and active-turn steering guard
+  assert.ok(hookSrc.includes("anchor: 'latest-completed'"));
+  assert.ok(hookSrc.includes("availableModes.find((m) => m.id === 'plan')?.id"));
+  assert.ok(hookSrc.includes('const ensureSideChatPlanMode = useCallback('));
+  assert.ok(hookSrc.includes("preferredMode: sideSupportsPlan ? 'plan' : undefined"));
+  assert.ok(appSrc.includes('hasCompletedTurnBeforeActiveTurn(ui.activeSession)'));
+  assert.ok(sidebarSrc.includes('const [showSideChatSessions, setShowSideChatSessions] = useState(false);'));
+  assert.ok(sidebarSrc.includes('hiddenSideChatActivity'));
+  assert.ok(chatAreaSrc.includes('const draftRecentSessions = useMemo('));
+});
+
+test('REVIEW_20261220_01 P2-02: active-turn boundary & steering guards in sessionWindow', () => {
+  const baseSnap: ClientSessionSnapshot = {
+    sessionId: 'sess-steer-1',
+    cwd: '/ws',
+    title: 'Steering Test',
+    isRunning: true,
+    turnStartedAt: '2026-12-20T10:00:00.000Z',
+    activeTurnStartMessageId: 'u1',
+    usage: null,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    messages: [
+      { id: 'u1', role: 'user', timestamp: '2026-12-20T10:00:00.000Z', blocks: [{ id: 'b1', kind: 'text', text: 'Turn 1' }] },
+      {
+        id: 'a1',
+        role: 'assistant',
+        acpMessageId: 'step-2',
+        timestamp: '2026-12-20T10:00:01.000Z',
+        timingSource: 'live',
+        blocks: [{ id: 'b2', kind: 'text', text: 'Partial turn 1' }],
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        timestamp: '2026-12-20T10:00:05.000Z',
+        blocks: [{ id: 'b3', kind: 'text', text: 'Steering interjection during turn 1' }],
+      },
+    ],
+    totalMessages: 3,
+    hasMoreMessages: false,
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+
+  // Turn 1 running + steering: authoritative activeTurnStartMessageId pins active turn at index 0
+  assert.equal(resolveActiveTurnStartIndex(baseSnap), 0);
+  assert.equal(hasCompletedTurnBeforeActiveTurn(baseSnap), false);
+
+  // Even without activeTurnStartMessageId (legacy snapshot), fallback detects live unfinished assistant + steering
+  const legacyTurn1Steer: ClientSessionSnapshot = { ...baseSnap, activeTurnStartMessageId: undefined };
+  assert.equal(resolveActiveTurnStartIndex(legacyTurn1Steer), 0);
+  assert.equal(hasCompletedTurnBeforeActiveTurn(legacyTurn1Steer), false);
+
+  // Turn 2 running + steering: Turn 1 (idx 0..1) is completed & forkable; Turn 2 (idx 2..4) is active
+  const turn2Steer: ClientSessionSnapshot = {
+    ...baseSnap,
+    turnStartedAt: '2026-12-20T10:01:00.000Z',
+    activeTurnStartMessageId: 'u2',
+    messages: [
+      { id: 'u1', role: 'user', timestamp: '2026-12-20T10:00:00.000Z', blocks: [{ id: 'b1', kind: 'text', text: 'Turn 1' }] },
+      {
+        id: 'a1',
+        role: 'assistant',
+        acpMessageId: 'step-3',
+        timestamp: '2026-12-20T10:00:01.000Z',
+        completedAt: '2026-12-20T10:00:10.000Z',
+        durationMs: 10000,
+        turnStatus: 'completed',
+        blocks: [{ id: 'b2', kind: 'text', text: 'Turn 1 done' }],
+      },
+      { id: 'u2', role: 'user', timestamp: '2026-12-20T10:01:00.000Z', blocks: [{ id: 'b3', kind: 'text', text: 'Turn 2' }] },
+      {
+        id: 'a2',
+        role: 'assistant',
+        acpMessageId: 'step-5',
+        timestamp: '2026-12-20T10:01:02.000Z',
+        timingSource: 'live',
+        blocks: [{ id: 'b4', kind: 'text', text: 'Turn 2 partial' }],
+      },
+      { id: 'u3', role: 'user', timestamp: '2026-12-20T10:01:05.000Z', blocks: [{ id: 'b5', kind: 'text', text: 'Turn 2 steer' }] },
+    ],
+    totalMessages: 5,
+  };
+  assert.equal(resolveActiveTurnStartIndex(turn2Steer), 2);
+  assert.equal(hasCompletedTurnBeforeActiveTurn(turn2Steer), true);
+
+  // Legacy fallback with replayed Turn 1 (no completedAt/timingSource) does NOT swallow Turn 1 into active Turn 2
+  const legacyTurn2Replayed: ClientSessionSnapshot = {
+    ...turn2Steer,
+    activeTurnStartMessageId: undefined,
+    messages: [
+      { id: 'u1', role: 'user', blocks: [{ id: 'b1', kind: 'text', text: 'Turn 1' }] },
+      { id: 'a1', role: 'assistant', acpMessageId: 'step-3', blocks: [{ id: 'b2', kind: 'text', text: 'Turn 1 replayed' }] },
+      ...turn2Steer.messages.slice(2),
+    ],
+  };
+  assert.equal(resolveActiveTurnStartIndex(legacyTurn2Replayed), 2);
+  assert.equal(hasCompletedTurnBeforeActiveTurn(legacyTurn2Replayed), true);
+
+  // applySessionDelta running_state updates and clears activeTurnStartMessageId
+  const settled = applySessionDelta(turn2Steer, {
+    kind: 'running_state',
+    isRunning: false,
+    turnStartedAt: null,
+    activeTurnStartMessageId: null,
+  });
+  assert.equal(settled.activeTurnStartMessageId, null);
+  assert.equal(resolveActiveTurnStartIndex(settled), -1);
+  assert.equal(hasCompletedTurnBeforeActiveTurn(settled), true);
 });

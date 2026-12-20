@@ -18,6 +18,7 @@ import {
   DEFAULT_SESSION_SEARCH_LIMIT,
   MAX_SESSION_SEARCH_LIMIT,
   MAX_SESSION_SEARCH_QUERY_CHARS,
+  SessionOperationError,
   type SessionManager,
   type SessionMessageLimit,
 } from './session-manager.js';
@@ -443,6 +444,54 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.post('/sessions/:id/fork', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd : undefined;
+      const messageId = typeof body.messageId === 'string' && body.messageId.trim() ? body.messageId.trim() : undefined;
+      const rawAnchor = typeof body.anchor === 'string' && body.anchor.trim() ? body.anchor.trim() : undefined;
+      if (rawAnchor !== undefined && rawAnchor !== 'latest-completed') {
+        res.status(400).json({ error: `Unsupported fork anchor: ${rawAnchor}` });
+        return;
+      }
+      const anchor = rawAnchor as 'latest-completed' | undefined;
+      const clientRequestId = parseClientMessageId(body.clientRequestId);
+      if (clientRequestId === null) {
+        res.status(400).json({
+          error: 'session clientRequestId must be an 8-64 char alphanumeric/dash/underscore string',
+        });
+        return;
+      }
+      const rawLimit = typeof req.query.limit === 'string' ? req.query.limit.trim().toLowerCase() : '';
+      let messageLimit: SessionMessageLimit = 'auto';
+      if (rawLimit === 'auto-desktop') {
+        messageLimit = 'auto-desktop';
+      } else if (rawLimit !== '' && rawLimit !== 'auto') {
+        const parsed = Number(rawLimit);
+        if (Number.isFinite(parsed) && parsed === 0) {
+          messageLimit = undefined;
+        } else if (Number.isFinite(parsed) && parsed > 0) {
+          messageLimit = Math.min(500, Math.floor(parsed));
+        }
+      }
+      const forked = await sessions.forkSession(req.params.id, {
+        cwd,
+        messageId,
+        anchor,
+        clientRequestId,
+        model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
+        thoughtLevel:
+          typeof body.thoughtLevel === 'string' && body.thoughtLevel.trim() ? body.thoughtLevel.trim() : undefined,
+        mode: typeof body.mode === 'string' && body.mode.trim() ? body.mode.trim() : undefined,
+        messageLimit,
+      });
+      res.status(201).json({ ...forked, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/sessions/:id', async (req: Request, res: Response) => {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
@@ -593,6 +642,19 @@ export function createApiRouter(deps: RouteDeps): Router {
         res.status(400).json({ error: 'prompt preferredConfig must be an object' });
         return;
       }
+      let preferredMode: string | undefined;
+      if (body.preferredMode !== undefined) {
+        if (typeof body.preferredMode !== 'string') {
+          res.status(400).json({ error: 'prompt preferredMode must be a string' });
+          return;
+        }
+        const trimmedMode = body.preferredMode.trim();
+        if (!trimmedMode || trimmedMode.length > 64 || /[\s\0]/.test(trimmedMode)) {
+          res.status(400).json({ error: 'prompt preferredMode is invalid' });
+          return;
+        }
+        preferredMode = trimmedMode;
+      }
       const clientMessageId = parseClientMessageId(body.clientMessageId);
       if (clientMessageId === null) {
         res.status(400).json({
@@ -607,10 +669,27 @@ export function createApiRouter(deps: RouteDeps): Router {
         attachmentIds,
         cwd,
         preferredConfig,
-        clientMessageId
+        clientMessageId,
+        preferredMode
       );
       void completion.catch(() => {});
       res.status(202).json({ ok: true, message, reloaded, stateVersion, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/mode', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const modeId = typeof body.modeId === 'string' ? body.modeId.trim() : '';
+      if (!modeId || modeId.length > 64 || /[\s\0]/.test(modeId)) {
+        res.status(400).json({ error: 'Invalid modeId' });
+        return;
+      }
+      const modes = await sessions.setMode(req.params.id, modeId);
+      res.json({ ok: true, modes });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -986,7 +1065,8 @@ function handleRouteError(res: Response, err: unknown): void {
     err instanceof McpError ||
     err instanceof PluginError ||
     err instanceof SnippetStoreError ||
-    err instanceof AppearanceStoreError
+    err instanceof AppearanceStoreError ||
+    err instanceof SessionOperationError
   ) {
     res.status(err.statusCode).json({ error: err.message });
     return;
