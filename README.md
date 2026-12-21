@@ -32,20 +32,17 @@ Control your local `agy` coding agent from your phone, tablet, or desktop browse
 
 <table>
   <tr>
-    <td align="center" width="24%">
-      <img src="docs/assets/mobile-permission.png" alt="Mobile PWA & Real-Time Permission Approval" width="100%" />
+    <td align="center" width="50%">
+      <img src="docs/assets/workspace-sidechat.png" alt="Unified Right Workspace Panel with Read-Only Side Chat (/btw) and Session Forking" width="100%" />
       <br />
-      <sub><strong>Mobile PWA &amp; Live Approval</strong></sub>
+      <sub><strong>Docked Workspace Panel, Read-Only Side Chat (<code>/btw</code>) &amp; Fork (<code>/fork</code>)</strong></sub>
     </td>
-    <td align="center" width="76%">
-      <img src="docs/assets/appearance-studio.png" alt="3-Tier Appearance Studio with Presets, Workspace Accents & Switch Transitions" width="100%" />
+    <td align="center" width="50%">
+      <img src="docs/assets/media-preview.png" alt="Multimodal Media Lightbox with Built-in PDF.js Canvas Viewer" width="100%" />
       <br />
-      <sub><strong>Appearance Studio (Themes, Accents, Switch Motion &amp; Custom CSS)</strong></sub>
+      <sub><strong>Multimodal Media &amp; Built-in PDF.js Canvas Lightbox</strong></sub>
     </td>
   </tr>
-</table>
-
-<table>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/file-drawer.png" alt="Slide-Over File Preview Drawer with Syntax & Line Highlighting" width="100%" />
@@ -53,9 +50,41 @@ Control your local `agy` coding agent from your phone, tablet, or desktop browse
       <sub><strong>File Preview Drawer (Syntax Highlighting &amp; <code>file://</code> Links)</strong></sub>
     </td>
     <td align="center" width="50%">
+      <img src="docs/assets/git-diff.png" alt="Workspace Git Status & Single-File Diff Review" width="100%" />
+      <br />
+      <sub><strong>Workspace Git Status &amp; Single-File Diff Review (<code>/diff</code>)</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/appearance-studio.png" alt="3-Tier Appearance Studio with Presets, Workspace Accents & Switch Transitions" width="100%" />
+      <br />
+      <sub><strong>Appearance Studio (Themes, Accents, Switch Motion &amp; Custom CSS)</strong></sub>
+    </td>
+    <td align="center" width="50%">
       <img src="docs/assets/updates-modal.png" alt="Unified Info & Updates Center with MCP Controls and GitHub Release Notes" width="100%" />
       <br />
       <sub><strong>Info &amp; Updates Center (MCP, Plugins &amp; Release Notes)</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-sidebar.png" alt="Mobile Slide-Over Sidebar with Workspaces, Sessions & Quota" width="240" />
+      <br />
+      <sub><strong>Mobile Sidebar (Workspaces, Sessions &amp; Quota)</strong></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-permission.png" alt="Mobile PWA & Real-Time Permission Approval" width="240" />
+      <br />
+      <sub><strong>Mobile PWA &amp; Live Approval</strong></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-workspace.png" alt="Mobile Full-Screen Workspace Panel & File Tree" width="240" />
+      <br />
+      <sub><strong>Mobile Full-Screen Workspace Panel &amp; File Tree</strong></sub>
     </td>
   </tr>
 </table>

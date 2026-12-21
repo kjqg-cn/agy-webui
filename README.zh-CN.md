@@ -30,20 +30,17 @@
 
 <table>
   <tr>
-    <td align="center" width="24%">
-      <img src="docs/assets/mobile-permission.png" alt="移动端 PWA 与实时权限审批" width="100%" />
+    <td align="center" width="50%">
+      <img src="docs/assets/workspace-sidechat.png" alt="右侧统一工作区面板与只读侧聊（/btw）及会话分叉" width="100%" />
       <br />
-      <sub><strong>移动端 PWA 与实时审批</strong></sub>
+      <sub><strong>右侧工作区面板与只读侧聊（<code>/btw</code>）&amp; 会话分叉（<code>/fork</code>）</strong></sub>
     </td>
-    <td align="center" width="76%">
-      <img src="docs/assets/appearance-studio.png" alt="三层渐进式外观与主题工作台（视觉风格、工作区色标、切换动效与自定义 CSS）" width="100%" />
+    <td align="center" width="50%">
+      <img src="docs/assets/media-preview.png" alt="多模态媒体与内置 PDF.js Canvas 预览灯箱" width="100%" />
       <br />
-      <sub><strong>外观与主题工作台（风格、色标、切换动效与自定义 CSS）</strong></sub>
+      <sub><strong>多模态媒体与内置 PDF.js Canvas 预览灯箱</strong></sub>
     </td>
   </tr>
-</table>
-
-<table>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/file-drawer.png" alt="侧滑文件预览抽屉与逐行语法高亮" width="100%" />
@@ -51,9 +48,41 @@
       <sub><strong>文件预览抽屉（语法高亮、<code>file://</code> 与相对链接）</strong></sub>
     </td>
     <td align="center" width="50%">
+      <img src="docs/assets/git-diff.png" alt="工作区 Git 变更与单文件 Diff 审查" width="100%" />
+      <br />
+      <sub><strong>工作区 Git 变更与单文件 Diff 审查（<code>/diff</code>）</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/appearance-studio.png" alt="三层渐进式外观与主题工作台（视觉风格、工作区色标、切换动效与自定义 CSS）" width="100%" />
+      <br />
+      <sub><strong>外观与主题工作台（风格、色标、切换动效与自定义 CSS）</strong></sub>
+    </td>
+    <td align="center" width="50%">
       <img src="docs/assets/updates-modal.png" alt="信息与更新中心（MCP/插件管理与 GitHub Release Note）" width="100%" />
       <br />
       <sub><strong>信息与更新中心（MCP、插件与 GitHub 更新日志）</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-sidebar.png" alt="移动端侧边栏抽屉（工作区、会话列表与配额监控）" width="240" />
+      <br />
+      <sub><strong>移动端侧边栏（工作区、会话与配额）</strong></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-permission.png" alt="移动端 PWA 与实时权限审批" width="240" />
+      <br />
+      <sub><strong>移动端 PWA 与实时权限审批</strong></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/mobile-workspace.png" alt="移动端全屏工作区面板与文件树" width="240" />
+      <br />
+      <sub><strong>移动端全屏工作区面板与文件树</strong></sub>
     </td>
   </tr>
 </table>
