@@ -136,6 +136,8 @@ export function RightWorkspacePanel({
   onClose,
 }: RightWorkspacePanelProps) {
   const [entered, setEntered] = useState(false);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -151,6 +153,26 @@ export function RightWorkspacePanel({
       if (raf2) window.cancelAnimationFrame(raf2);
     };
   }, [open]);
+
+  // Manage focus when rendered as a modal overlay on mobile/tablet (< lg)
+  useEffect(() => {
+    if (!open || !isMobileOverlay) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      if (asideRef.current && !asideRef.current.contains(document.activeElement)) {
+        asideRef.current.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [open, isMobileOverlay]);
 
   const hasTopOverlayRef = useRef(hasTopOverlay);
   const ownLockCountRef = useRef(isMobileOverlay ? 1 : 0);
@@ -216,12 +238,15 @@ export function RightWorkspacePanel({
       />
 
       <aside
-        role="complementary"
+        ref={asideRef}
+        role={isMobileOverlay ? 'dialog' : 'complementary'}
+        aria-modal={isMobileOverlay && open ? true : undefined}
         aria-label="工作区面板"
+        tabIndex={isMobileOverlay ? -1 : undefined}
         data-workspace-panel-tab={activeTab}
         data-workspace-panel-wide={wide ? 'true' : 'false'}
-        className={`agy-workspace-panel pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl transition-[transform,width] duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:max-w-none lg:translate-x-0 lg:shadow-none ${
-          wide ? 'lg:w-[460px]' : 'lg:w-[356px] xl:w-96'
+        className={`agy-workspace-panel pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl outline-none transition-[transform,width] duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:max-w-none lg:translate-x-0 lg:shadow-none ${
+          wide ? '' : 'lg:w-[356px] xl:w-96'
         } ${visible ? 'translate-x-0' : 'translate-x-full'}`}
       >
         {/* Unified Panel Header */}
@@ -388,6 +413,7 @@ export function RightWorkspacePanel({
             onRespondPermission={onRespondPermission ?? NOOP}
             onRespondElicitation={onRespondElicitation ?? NOOP}
             onOpenFile={onOpenFile}
+            onPreviewImage={onPreviewImage}
           />
         </div>
       </aside>

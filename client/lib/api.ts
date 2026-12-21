@@ -500,19 +500,23 @@ export const api = {
       window.clearTimeout(timer);
     }
   },
-  uploadAttachment: async (file: File, timeoutMs = 60_000): Promise<AttachmentMeta> => {
+  uploadAttachment: async (file: File, timeoutMs = 60_000, workspacePath?: string): Promise<AttachmentMeta> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'attachment'),
+        'X-File-Mime': file.type || 'application/octet-stream',
+      };
+      if (workspacePath?.trim()) {
+        headers['X-Workspace-Path'] = encodeURIComponent(workspacePath.trim());
+      }
       const res = await fetch('/api/uploads', {
         method: 'POST',
         credentials: 'same-origin',
         signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-File-Name': encodeURIComponent(file.name || 'attachment'),
-          'X-File-Mime': file.type || 'application/octet-stream',
-        },
+        headers,
         body: file,
       });
       const text = await res.text();
@@ -543,10 +547,13 @@ export const api = {
     `/api/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`,
   getGitStatus: (cwd: string) =>
     fetchJson<GitStatusSummary>(`/api/workspaces/git/status?cwd=${encodeURIComponent(cwd)}`),
-  getGitDiff: (cwd: string, file?: string) => {
+  getGitDiff: (cwd: string, file?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ cwd });
     if (file) params.set('file', file);
-    return fetchJson<{ diff: string; stagedDiff: string }>(`/api/workspaces/git/diff?${params.toString()}`);
+    return fetchJson<{ diff: string; stagedDiff: string }>(
+      `/api/workspaces/git/diff?${params.toString()}`,
+      signal ? { signal } : undefined
+    );
   },
   searchFiles: (cwd: string, q: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ cwd, q });

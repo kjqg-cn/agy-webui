@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { isSafeInlineMediaMime, type SessionSearchScope, type SystemStatus } from '../shared/protocol.js';
@@ -26,7 +26,7 @@ import {
 import { AppearanceStore, AppearanceStoreError } from './appearance-store.js';
 import { SnippetStore, SnippetStoreError } from './snippet-store.js';
 import { UpdateError, type UpdateService } from './update-service.js';
-import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
+import { MAX_WORKSPACE_MEDIA_BYTES, WorkspaceError, type WorkspaceService } from './workspace-service.js';
 import {
   parseAttachmentIds,
   parseClientMessageId,
@@ -90,21 +90,21 @@ function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
   return trimmed.split(',').some((candidate) => normalize(candidate) === target);
 }
 
-function streamFileWithRange(
+async function streamFileWithRange(
   req: Request,
   res: Response,
   opts: {
     diskPath: string;
-    size: number;
     name: string;
     mimeType: string;
     allowInline: boolean;
     rawBinary?: boolean;
     cacheControl: string;
-    etag?: string;
+    computeEtag?: boolean;
+    maxBytes?: number;
     onFinish?: () => void;
   }
-): void {
+): Promise<void> {
   let finished = false;
   const finishOnce = () => {
     if (finished) return;
@@ -112,9 +112,53 @@ function streamFileWithRange(
     opts.onFinish?.();
   };
 
+  const sendStreamFailure = (status: number, error: string) => {
+    finishOnce();
+    if (!res.headersSent) {
+      res.removeHeader('Content-Range');
+      res.removeHeader('Content-Disposition');
+      res.removeHeader('Accept-Ranges');
+      res.removeHeader('Content-Length');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.status(status).json({ error });
+    } else {
+      res.destroy();
+    }
+  };
+
+  let handle: fsp.FileHandle;
+  let liveSize: number;
+  let liveMtimeMs: number;
+  try {
+    handle = await fsp.open(opts.diskPath, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      await handle.close().catch(() => {});
+      sendStreamFailure(400, '目标路径不是普通文件');
+      return;
+    }
+    if (typeof opts.maxBytes === 'number' && stat.size > opts.maxBytes) {
+      await handle.close().catch(() => {});
+      sendStreamFailure(
+        413,
+        `媒体文件体积超过 ${Math.round(opts.maxBytes / (1024 * 1024))} MB 流式预览限制`
+      );
+      return;
+    }
+    liveSize = stat.size;
+    liveMtimeMs = stat.mtimeMs;
+  } catch {
+    sendStreamFailure(500, '媒体文件读取失败');
+    return;
+  }
+
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-  const parsedRange = parseSingleByteRange(rangeHeader, opts.size);
+  const parsedRange = parseSingleByteRange(rangeHeader, liveSize);
   const encodedName = encodeURIComponent(opts.name);
+  const etag = opts.computeEtag ? buildWeakFileEtag(liveSize, liveMtimeMs) : undefined;
 
   const writeSecurityHeaders = () => {
     if (opts.rawBinary) {
@@ -136,6 +180,12 @@ function streamFileWithRange(
           'Content-Security-Policy',
           "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
         );
+      } else if (isSafeInlineImageMime(opts.mimeType)) {
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        );
       }
     } else {
       // Force sandbox + attachment disposition for non-whitelisted files or explicit downloads (prevents SVG/HTML stored XSS)
@@ -146,38 +196,40 @@ function streamFileWithRange(
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (
-    opts.etag &&
+    etag &&
     !rangeHeader &&
     (req.method === 'GET' || req.method === 'HEAD') &&
-    matchesIfNoneMatch(typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined, opts.etag)
+    matchesIfNoneMatch(typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined, etag)
   ) {
+    await handle.close().catch(() => {});
     // Must override global X-Frame-Options: DENY / frame-ancestors 'none' on 304 too, otherwise Chrome merges DENY onto cached PDF iframes
     writeSecurityHeaders();
     res.setHeader('Cache-Control', opts.cacheControl);
-    res.setHeader('ETag', opts.etag);
+    res.setHeader('ETag', etag);
     res.status(304).end();
     finishOnce();
     return;
   }
 
   if (parsedRange.kind === 'invalid') {
+    await handle.close().catch(() => {});
     res.setHeader('Cache-Control', opts.cacheControl);
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Range', `bytes */${opts.size}`);
+    res.setHeader('Content-Range', `bytes */${liveSize}`);
     res.status(416).end();
     finishOnce();
     return;
   }
 
   const start = parsedRange.kind === 'range' ? parsedRange.start : 0;
-  const end = parsedRange.kind === 'range' ? parsedRange.end : Math.max(0, opts.size - 1);
-  const contentLength = opts.size === 0 ? 0 : end - start + 1;
+  const end = parsedRange.kind === 'range' ? parsedRange.end : Math.max(0, liveSize - 1);
+  const contentLength = liveSize === 0 ? 0 : end - start + 1;
   const statusCode = parsedRange.kind === 'range' ? 206 : 200;
 
   const writeMediaHeaders = () => {
     res.setHeader('Cache-Control', opts.cacheControl);
-    if (opts.etag) {
-      res.setHeader('ETag', opts.etag);
+    if (etag) {
+      res.setHeader('ETag', etag);
     }
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', opts.rawBinary ? 'application/octet-stream' : opts.mimeType || 'application/octet-stream');
@@ -190,44 +242,30 @@ function streamFileWithRange(
       }
     }
     if (parsedRange.kind === 'range') {
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${opts.size}`);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${liveSize}`);
     }
     res.setHeader('Content-Length', String(contentLength));
     res.status(statusCode);
   };
 
   if (req.method === 'HEAD' || contentLength === 0) {
+    await handle.close().catch(() => {});
     writeMediaHeaders();
     res.end();
     finishOnce();
     return;
   }
 
-  const stream = fs.createReadStream(opts.diskPath, { start, end });
-  stream.once('open', () => {
-    if (finished || res.destroyed || res.writableEnded) {
-      stream.destroy();
-      finishOnce();
-      return;
-    }
-    writeMediaHeaders();
-    stream.pipe(res);
-  });
-  stream.on('error', () => {
+  if (finished || res.destroyed || res.writableEnded) {
+    await handle.close().catch(() => {});
     finishOnce();
-    if (!res.headersSent) {
-      res.removeHeader('Content-Range');
-      res.removeHeader('Content-Disposition');
-      res.removeHeader('Accept-Ranges');
-      res.removeHeader('Content-Length');
-      res.setHeader('X-Frame-Options', 'DENY');
-      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.status(500).json({ error: '媒体文件读取失败' });
-    } else {
-      res.destroy();
-    }
+    return;
+  }
+
+  const stream = handle.createReadStream({ start, end, autoClose: true });
+  writeMediaHeaders();
+  stream.on('error', () => {
+    sendStreamFailure(500, '媒体文件读取失败');
   });
   res.on('close', () => {
     if (!res.writableEnded) {
@@ -236,6 +274,7 @@ function streamFileWithRange(
     finishOnce();
   });
   stream.on('end', finishOnce);
+  stream.pipe(res);
 }
 
 export interface RouteDeps {
@@ -652,14 +691,40 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd : undefined;
-      const messageId = typeof body.messageId === 'string' && body.messageId.trim() ? body.messageId.trim() : undefined;
-      const rawAnchor = typeof body.anchor === 'string' && body.anchor.trim() ? body.anchor.trim() : undefined;
-      if (rawAnchor !== undefined && rawAnchor !== 'latest-completed') {
-        res.status(400).json({ error: `Unsupported fork anchor: ${rawAnchor}` });
-        return;
+      const parseOptionalString = (field: string): string | undefined => {
+        const val = body[field];
+        if (val === undefined) return undefined;
+        if (typeof val !== 'string') {
+          throw new SessionOperationError(`Invalid fork parameter: ${field} must be a string`, 400);
+        }
+        const trimmed = val.trim();
+        return trimmed || undefined;
+      };
+      const cwd = parseOptionalString('cwd');
+      const messageId = parseOptionalString('messageId');
+      let anchor: 'latest-completed' | undefined;
+      if (body.anchor !== undefined) {
+        if (typeof body.anchor !== 'string' || body.anchor.trim() !== 'latest-completed') {
+          res.status(400).json({ error: `Unsupported fork anchor: ${String(body.anchor)}` });
+          return;
+        }
+        anchor = 'latest-completed';
       }
-      const anchor = rawAnchor as 'latest-completed' | undefined;
+      const model = parseOptionalString('model');
+      const thoughtLevel = parseOptionalString('thoughtLevel');
+      let mode: string | undefined;
+      if (body.mode !== undefined) {
+        if (typeof body.mode !== 'string') {
+          res.status(400).json({ error: 'Invalid fork parameter: mode must be a string' });
+          return;
+        }
+        const trimmedMode = body.mode.trim();
+        if (!trimmedMode || trimmedMode.length > 64 || /[\s\0]/.test(trimmedMode)) {
+          res.status(400).json({ error: 'Invalid fork parameter: mode must be a valid mode id' });
+          return;
+        }
+        mode = trimmedMode;
+      }
       const clientRequestId = parseClientMessageId(body.clientRequestId);
       if (clientRequestId === null) {
         res.status(400).json({
@@ -684,10 +749,9 @@ export function createApiRouter(deps: RouteDeps): Router {
         messageId,
         anchor,
         clientRequestId,
-        model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
-        thoughtLevel:
-          typeof body.thoughtLevel === 'string' && body.thoughtLevel.trim() ? body.thoughtLevel.trim() : undefined,
-        mode: typeof body.mode === 'string' && body.mode.trim() ? body.mode.trim() : undefined,
+        model,
+        thoughtLevel,
+        mode,
         messageLimit,
       });
       res.status(201).json({ ...forked, bootId });
@@ -979,7 +1043,20 @@ export function createApiRouter(deps: RouteDeps): Router {
             : typeof req.query.mimeType === 'string'
               ? req.query.mimeType
               : undefined;
-        const stored = await attachments.saveBuffer(req.body, rawName, rawMime);
+        const rawHeaderWorkspace = req.headers['x-workspace-path'];
+        const rawWorkspacePath =
+          typeof rawHeaderWorkspace === 'string'
+            ? decodeHeaderFileName(rawHeaderWorkspace).trim()
+            : typeof req.query.cwd === 'string'
+              ? req.query.cwd.trim()
+              : '';
+        const ownerWorkspace = rawWorkspacePath ? workspaces.assertTrusted(rawWorkspacePath).path : undefined;
+        const stored = await attachments.saveBuffer(
+          req.body,
+          rawName,
+          rawMime,
+          ownerWorkspace ? { workspacePath: ownerWorkspace } : undefined
+        );
         res.status(201).json(attachments.toPublicMeta(stored));
       } catch (err) {
         handleRouteError(res, err);
@@ -1003,7 +1080,11 @@ export function createApiRouter(deps: RouteDeps): Router {
         try {
           workspaces.assertTrusted(meta.workspacePath);
         } catch (trustErr) {
-          if (meta.sessionId) {
+          if (meta.sessionIds && meta.sessionIds.size > 0) {
+            for (const sid of Array.from(meta.sessionIds)) {
+              attachments.revokeBySession(sid);
+            }
+          } else if (meta.sessionId) {
             attachments.revokeBySession(meta.sessionId);
           } else {
             attachments.revoke(id);
@@ -1012,16 +1093,13 @@ export function createApiRouter(deps: RouteDeps): Router {
         }
       }
 
-      const isWorkspaceScoped = Boolean(meta.workspacePath || !meta.owned);
       if (req.query.preview === '1' || req.query.preview === 'true') {
         const preview = await attachments.readTextPreview(id);
         if (!preview) {
           res.status(404).json({ error: '附件不存在或已过期清理' });
           return;
         }
-        if (isWorkspaceScoped) {
-          res.setHeader('Cache-Control', 'private, no-store');
-        }
+        res.setHeader('Cache-Control', 'private, no-store');
         res.json(preview);
         return;
       }
@@ -1037,21 +1115,15 @@ export function createApiRouter(deps: RouteDeps): Router {
         !forceDownload && (isSafeInlineImageMime(meta.mimeType) || isSafeInlineMediaMime(meta.mimeType));
       const isInlinePdf = allowInline && meta.mimeType === 'application/pdf';
       const rawBinary = isInlinePdf && (req.query.raw === '1' || req.query.raw === 'true');
-      const pdfEtag = isInlinePdf ? buildWeakFileEtag(target.size, target.mtimeMs) : undefined;
       const pinned = attachments.pin(id);
-      streamFileWithRange(req, res, {
+      await streamFileWithRange(req, res, {
         diskPath: target.diskPath,
-        size: target.size,
         name: meta.name,
         mimeType: meta.mimeType || 'application/octet-stream',
         allowInline,
         rawBinary,
-        cacheControl: isInlinePdf
-          ? 'private, no-cache'
-          : isWorkspaceScoped
-            ? 'private, no-store'
-            : 'private, max-age=3600',
-        ...(pdfEtag ? { etag: pdfEtag } : {}),
+        cacheControl: isInlinePdf ? 'private, no-cache' : 'private, no-store',
+        computeEtag: isInlinePdf,
         onFinish: pinned ? () => attachments.unpin(id) : undefined,
       });
     } catch (err) {
@@ -1133,12 +1205,18 @@ export function createApiRouter(deps: RouteDeps): Router {
       const image = await workspaces.readWorkspaceImage(filePath, cwd);
       const encodedName = encodeURIComponent(image.name);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('Content-Type', image.mimeType);
       res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
       if (image.isSvg) {
         // Sandbox standalone SVG navigation so embedded scripts can never run in app origin
         res.setHeader('Content-Security-Policy', 'sandbox');
+      } else {
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        );
       }
       res.setHeader('Content-Length', String(image.data.length));
       res.end(image.data);
@@ -1155,16 +1233,15 @@ export function createApiRouter(deps: RouteDeps): Router {
       const media = await workspaces.resolveWorkspaceMedia(filePath, cwd);
       const isInlinePdf = !forceDownload && media.mimeType === 'application/pdf';
       const rawBinary = isInlinePdf && (req.query.raw === '1' || req.query.raw === 'true');
-      const pdfEtag = isInlinePdf ? buildWeakFileEtag(media.size, media.mtimeMs) : undefined;
-      streamFileWithRange(req, res, {
+      await streamFileWithRange(req, res, {
         diskPath: media.path,
-        size: media.size,
         name: media.name,
         mimeType: media.mimeType,
         allowInline: !forceDownload,
         rawBinary,
         cacheControl: isInlinePdf ? 'private, no-cache' : 'private, no-store',
-        ...(pdfEtag ? { etag: pdfEtag } : {}),
+        computeEtag: isInlinePdf,
+        maxBytes: MAX_WORKSPACE_MEDIA_BYTES,
       });
     } catch (err) {
       handleRouteError(res, err);

@@ -566,6 +566,7 @@ export type ClientWsMessage =
       images?: ImageAttachment[];
       attachmentIds?: string[];
       clientMessageId?: string;
+      preferredMode?: string;
     }
   | { type: 'cancel'; sessionId: string }
   | { type: 'set_config'; sessionId: string; configId: string; value: string }
@@ -685,6 +686,13 @@ export type SessionDeltaPatch =
         completedAt?: string;
         durationMs?: number;
       };
+    }
+  | {
+      kind: 'compaction_update';
+      messageId: string;
+      blockId?: string;
+      compaction: CompactionInfo;
+      timestamp?: string;
     }
   | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
 

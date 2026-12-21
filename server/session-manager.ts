@@ -43,6 +43,7 @@ import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
 import {
   AttachmentError,
   INLINE_TEXT_MAX_BYTES,
+  normalizeMimeType,
   type AttachmentStore,
   type StoredAttachment,
 } from './attachment-store.js';
@@ -189,10 +190,24 @@ export interface ActiveTurnTiming {
   } | null;
   lastOpenThoughtBlock: { messageId: string; blockId: string } | null;
   hadUsageUpdate?: boolean;
+  hadUsageUpdateSinceCompact?: boolean;
   compactUserMessageId?: string | null;
+  compactStartedAtMs?: number;
+  compactIsOpeningPrompt?: boolean;
   isPureManualCompact?: boolean;
   compactDurationMs?: number;
   midTurnCompactScanTriggered?: boolean;
+}
+
+interface FrozenCompactionTurnSnapshot {
+  compactUserMessageId: string | null;
+  isPureManualCompact: boolean;
+  compactDurationMs?: number;
+  userMessageIds: string[];
+  userTurnIndices: number[];
+  hasAssistantReply: boolean;
+  hadUsageUpdate: boolean;
+  hadUsageUpdateSinceCompact: boolean;
 }
 
 export interface TranscriptBlockCounts {
@@ -222,6 +237,8 @@ export interface ManagedSessionState {
   activeTurn?: ActiveTurnTiming | null;
   stateVersion: number;
   activePromptCount: number;
+  activePromptTokens?: Set<symbol>;
+  turnEpoch?: number;
   isReplaying: boolean;
   silentRehydrate: boolean;
   pendingLocalPromptTexts: string[];
@@ -229,7 +246,12 @@ export interface ManagedSessionState {
   usage: ContextUsage | null;
   compactPendingUsageClear?: boolean;
   seenCheckpointStepIndices?: Set<number>;
-  pendingFallbackCompacts?: Array<{ messageId: string; userMessageId: string }>;
+  pendingFallbackCompacts?: Array<{
+    messageId: string;
+    userMessageId: string;
+    userTurnIndex: number;
+    createdAtMs: number;
+  }>;
   transcriptCursor?: TranscriptTailCursor | null;
   compactScanChain?: Promise<void> | null;
   configOptions: AcpConfigOption[];
@@ -375,15 +397,23 @@ export function mergeSlashCommands(acpCommands: AcpSlashCommand[]): AcpSlashComm
   const bridgedByKey = new Map<string, AcpSlashCommand>();
   for (const cmd of WEBUI_BRIDGED_COMMANDS) {
     bridgedByKey.set(cmd.name.toLowerCase(), cmd);
+    if (Array.isArray(cmd.aliases)) {
+      for (const alias of cmd.aliases) {
+        const aliasKey = alias.trim().toLowerCase();
+        if (aliasKey) bridgedByKey.set(aliasKey, cmd);
+      }
+    }
   }
   const seen = new Set<string>();
   const out: AcpSlashCommand[] = [];
   for (const cmd of acpCommands) {
     const key = cmd.name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    // Prefer localized WebUI metadata when WebUI intercepts this command directly (e.g. /usage)
-    out.push(bridgedByKey.get(key) ?? cmd);
+    // Prefer localized WebUI metadata when WebUI intercepts this command or alias directly (e.g. /usage, /clear)
+    const resolved = bridgedByKey.get(key) ?? cmd;
+    const canonicalKey = resolved.name.toLowerCase();
+    if (seen.has(canonicalKey)) continue;
+    seen.add(canonicalKey);
+    out.push(resolved);
   }
   for (const cmd of WEBUI_BRIDGED_COMMANDS) {
     const key = cmd.name.toLowerCase();
@@ -392,6 +422,27 @@ export function mergeSlashCommands(acpCommands: AcpSlashCommand[]): AcpSlashComm
     out.push(cmd);
   }
   return out;
+}
+
+const UPLOADED_ATTACHMENT_REF_NOTE_RE =
+  /^\s*\[用户上传了附件「[^」]+」（[^）]+），已保存至临时路径：[\s\S]+?。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。\]\s*$/;
+
+function isUploadedAttachmentRefNote(text: string): boolean {
+  return UPLOADED_ATTACHMENT_REF_NOTE_RE.test(text);
+}
+
+function buildReplayAttachmentOwner(
+  state: ManagedSessionState,
+  mimeType: string,
+  name: string | undefined,
+  rawPayload: string
+): { workspacePath: string; sessionId: string; dedupeKey: string } {
+  const contentHash = crypto.createHash('sha256').update(rawPayload).digest('hex').slice(0, 24);
+  return {
+    workspacePath: state.cwd,
+    sessionId: state.sessionId,
+    dedupeKey: `replay:${state.cwd}:${mimeType}:${name || ''}:${contentHash}`,
+  };
 }
 
 function isTerminalToolStatus(status: string | undefined): boolean {
@@ -556,7 +607,8 @@ export function applyAcpSessionUpdate(
     blockKind: 'text' | 'thought',
     text: string,
     acpMessageId?: string,
-    forceNew = false
+    forceNew = false,
+    forceNewBlock = false
   ) => {
     if (!text) return;
     const nowMs = Date.now();
@@ -572,6 +624,7 @@ export function applyAcpSessionUpdate(
     const lastBlock = msg.blocks[msg.blocks.length - 1];
     // Never append new thought chunks onto an already-finalized thought block (e.g. after an in-place `plan` update, R24-01)
     const canAppendToLast =
+      !forceNewBlock &&
       Boolean(lastBlock) &&
       lastBlock.kind === blockKind &&
       !(lastBlock.kind === 'thought' && Boolean(lastBlock.completedAt));
@@ -667,26 +720,47 @@ export function applyAcpSessionUpdate(
       }
       // During session/load replay, consecutive user_message_chunk events without an intervening assistant message
       // represent distinct turns (e.g., pure `/compact` or a cancelled turn followed by the next prompt),
-      // EXCEPT when ACP splits a slash command with arguments into `"/cmd"` + `" <arg>"`.
+      // EXCEPT when ACP splits a slash command with arguments into `"/cmd"` + `" <arg>"`, or replays
+      // WebUI's uploaded-attachment reference notes belonging to the same user turn.
+      const incomingUserMsgId =
+        typeof update.messageId === 'string' && update.messageId.trim() ? update.messageId.trim() : undefined;
       let forceNewReplayUserMsg = false;
+      let forceNewReplayUserBlock = false;
       if (state.isReplaying) {
         const last = state.messages[state.messages.length - 1];
         if (last && last.role === 'user') {
           const existingText = getUserMessageText(last);
           if (existingText.length > 0) {
+            const sameAcpMsgId = Boolean(incomingUserMsgId && last.acpMessageId && incomingUserMsgId === last.acpMessageId);
+            const diffAcpMsgId = Boolean(incomingUserMsgId && last.acpMessageId && incomingUserMsgId !== last.acpMessageId);
             const isSlashArgContinuation = /^\/[^\s]+$/.test(existingText) && /^\s/.test(content.text);
-            forceNewReplayUserMsg = !isSlashArgContinuation;
+            const isAttachmentRefContinuation =
+              !isPureCompactCommandText(existingText) && isUploadedAttachmentRefNote(content.text);
+            if (diffAcpMsgId) {
+              forceNewReplayUserMsg = true;
+            } else if (sameAcpMsgId) {
+              forceNewReplayUserMsg = false;
+              forceNewReplayUserBlock = isAttachmentRefContinuation;
+            } else {
+              forceNewReplayUserMsg = !isSlashArgContinuation && !isAttachmentRefContinuation;
+              forceNewReplayUserBlock = isAttachmentRefContinuation;
+            }
           }
         }
       }
-      appendTextBlock('user', 'text', content.text, undefined, forceNewReplayUserMsg);
+      appendTextBlock('user', 'text', content.text, incomingUserMsgId, forceNewReplayUserMsg, forceNewReplayUserBlock);
     } else if (content?.type === 'image' && typeof content.data === 'string' && !state.isReplaying) {
       // Live images were already appended locally
       return patches;
     } else if (content?.type === 'image' && typeof content.data === 'string') {
       const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
       const mimeType = content.mimeType || 'image/png';
-      const stored = attachments?.saveBase64Sync(content.data, undefined, mimeType);
+      const stored = attachments?.saveBase64Sync(
+        content.data,
+        undefined,
+        mimeType,
+        buildReplayAttachmentOwner(state, mimeType, undefined, content.data)
+      );
       if (stored) {
         msg.blocks.push({
           id: `blk_${crypto.randomBytes(5).toString('hex')}`,
@@ -710,7 +784,12 @@ export function applyAcpSessionUpdate(
     } else if (content?.type === 'audio' && typeof content.data === 'string') {
       const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
       const mimeType = content.mimeType || 'audio/mpeg';
-      const stored = attachments?.saveBase64Sync(content.data, undefined, mimeType);
+      const stored = attachments?.saveBase64Sync(
+        content.data,
+        undefined,
+        mimeType,
+        buildReplayAttachmentOwner(state, mimeType, undefined, content.data)
+      );
       if (stored) {
         msg.blocks.push({
           id: `blk_${crypto.randomBytes(5).toString('hex')}`,
@@ -749,9 +828,19 @@ export function applyAcpSessionUpdate(
             : 'text/plain';
       const stored =
         typeof resObj.text === 'string'
-          ? attachments?.saveTextSync(resObj.text, uriName, resMime)
+          ? attachments?.saveTextSync(
+              resObj.text,
+              uriName,
+              resMime,
+              buildReplayAttachmentOwner(state, resMime, uriName, resObj.text)
+            )
           : typeof resObj.blob === 'string'
-            ? attachments?.saveBase64Sync(resObj.blob, uriName, resMime)
+            ? attachments?.saveBase64Sync(
+                resObj.blob,
+                uriName,
+                resMime,
+                buildReplayAttachmentOwner(state, resMime, uriName, resObj.blob)
+              )
             : null;
       const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
       if (stored) {
@@ -946,6 +1035,9 @@ export function applyAcpSessionUpdate(
       state.compactPendingUsageClear = false;
       if (state.activeTurn) {
         state.activeTurn.hadUsageUpdate = true;
+        if (state.activeTurn.compactUserMessageId) {
+          state.activeTurn.hadUsageUpdateSinceCompact = true;
+        }
       }
     }
     state.usage = {
@@ -1077,6 +1169,19 @@ export class SessionManager {
         promise: Promise<ForkSessionResponse>;
       }
     | {
+        status: 'fork_created';
+        sessionId: string;
+        cwd: string;
+        forkedFromSessionId: string;
+        forkedAtMessageId?: string;
+        sourceTitle: string;
+        inheritedPrefs?: PreferredSessionConfig;
+        inheritedMode?: string;
+        strictPreservedMode: boolean;
+        fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState };
+        createdAt: number;
+      }
+    | {
         status: 'forked';
         sessionId: string;
         cwd: string;
@@ -1089,6 +1194,7 @@ export class SessionManager {
         createdAt: number;
       }
   >();
+  private readonly sessionCloseSeq = new Map<string, number>();
   private lastKnownConfigOptions: AcpConfigOption[] | null = null;
   private lastKnownModes: AcpModesState | null = null;
   private inFlightRawList: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>> | null = null;
@@ -1096,6 +1202,11 @@ export class SessionManager {
   private readonly subscriberLimits = new WeakMap<WebSocket, Map<string, SessionMessageLimit>>();
   private readonly socketDesiredSubs = new WeakMap<WebSocket, Set<string>>();
   private readonly socketSubSeq = new WeakMap<WebSocket, Map<string, number>>();
+  private readonly lastReloadSnapshotSent = new WeakMap<
+    WebSocket,
+    Map<string, { state: ManagedSessionState; stateVersion: number; messageCount: number; limit: SessionMessageLimit }>
+  >();
+  private readonly skipReloadSnapshotSubs = new WeakMap<WebSocket, Map<string, number>>();
 
   constructor(acp: AcpClient, workspaces: WorkspaceService, options: SessionManagerOptions = {}) {
     this.acp = acp;
@@ -1145,13 +1256,15 @@ export class SessionManager {
             this.broadcastGlobal({ type: 'elicitation_resolved', sessionId: s.sessionId, requestId: reqId });
           }
           syncWaitTimer(s);
+          s.turnEpoch = (s.turnEpoch ?? 0) + 1;
+          s.activePromptTokens?.clear();
+          s.activePromptCount = 0;
           if (s.isRunning) {
             const disconnectedAt = new Date().toISOString();
             s.lastError = status.error || 'ACP process disconnected';
             this.finalizeActiveTurn(s, 'failed');
             s.isRunning = false;
             s.turnStartedAt = null;
-            s.activePromptCount = 0;
             s.stateVersion += 1;
             this.recordSessionStateVersion(s.sessionId, s.stateVersion);
             this.broadcastSession(s, {
@@ -1628,14 +1741,14 @@ export class SessionManager {
   private pruneForkSessionIdempotency(nowMs: number): void {
     const ttlMs = 15 * 60 * 1000;
     for (const [key, entry] of this.forkSessionIdempotency.entries()) {
-      if (entry.status === 'forked' && nowMs - entry.createdAt > ttlMs) {
+      if ((entry.status === 'forked' || entry.status === 'fork_created') && nowMs - entry.createdAt > ttlMs) {
         this.forkSessionIdempotency.delete(key);
       }
     }
     if (this.forkSessionIdempotency.size > 200) {
       for (const [key, entry] of this.forkSessionIdempotency.entries()) {
         if (this.forkSessionIdempotency.size <= 150) break;
-        if (entry.status === 'forked') {
+        if (entry.status === 'forked' || entry.status === 'fork_created') {
           this.forkSessionIdempotency.delete(key);
         }
       }
@@ -1675,7 +1788,51 @@ export class SessionManager {
         if (existing.status === 'pending') {
           return existing.promise;
         }
+        if (opts?.cwd && normalizeWorkspacePath(opts.cwd) !== normalizeWorkspacePath(existing.cwd)) {
+          throw new WorkspaceError(
+            `Session workspace mismatch: requested ${toNativePath(opts.cwd)} does not match session workspace`,
+            403
+          );
+        }
         this.workspaces.assertTrusted(existing.cwd);
+        if (existing.status === 'fork_created') {
+          const retryTask = this.hydrateForkedSession({
+            newSessionId: existing.sessionId,
+            sourceSessionId: existing.forkedFromSessionId,
+            sourceCwd: existing.cwd,
+            sourceTitle: existing.sourceTitle,
+            resolvedAcpMessageId: existing.forkedAtMessageId,
+            inheritedPrefs: existing.inheritedPrefs,
+            inheritedMode: existing.inheritedMode,
+            strictPreservedMode: existing.strictPreservedMode,
+            fallbackMeta: existing.fallbackMeta,
+            messageLimit: opts?.messageLimit,
+          }).then(
+            (result) => {
+              this.forkSessionIdempotency.set(idemKey, {
+                status: 'forked',
+                sessionId: result.sessionId,
+                cwd: result.cwd,
+                forkedFromSessionId: result.forkedFromSessionId,
+                forkedAtMessageId: result.forkedAtMessageId,
+                baseMessageCount: result.baseMessageCount,
+                baseTurnCount: result.baseTurnCount,
+                forkBoundaryMessageId: result.forkBoundaryMessageId,
+                snapshot: result,
+                createdAt: Date.now(),
+              });
+              return result;
+            },
+            (err) => {
+              if (this.forkSessionIdempotency.get(idemKey)?.status === 'pending') {
+                this.forkSessionIdempotency.set(idemKey, existing);
+              }
+              throw err;
+            }
+          );
+          this.forkSessionIdempotency.set(idemKey, { status: 'pending', promise: retryTask });
+          return retryTask;
+        }
         const liveState = this.sessions.get(existing.sessionId);
         if (liveState && !liveState.isReplaying && !this.loadingPromises.has(existing.sessionId)) {
           this.assertSessionTrusted(liveState);
@@ -1694,7 +1851,29 @@ export class SessionManager {
         };
       }
 
-      const task = this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts).then(
+      let createdFallbackEntry:
+        | {
+            status: 'fork_created';
+            sessionId: string;
+            cwd: string;
+            forkedFromSessionId: string;
+            forkedAtMessageId?: string;
+            sourceTitle: string;
+            inheritedPrefs?: PreferredSessionConfig;
+            inheritedMode?: string;
+            strictPreservedMode: boolean;
+            fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState };
+            createdAt: number;
+          }
+        | undefined;
+
+      const task = this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts, (info) => {
+        createdFallbackEntry = {
+          status: 'fork_created',
+          ...info,
+          createdAt: Date.now(),
+        };
+      }).then(
         (result) => {
           this.forkSessionIdempotency.set(idemKey, {
             status: 'forked',
@@ -1712,7 +1891,11 @@ export class SessionManager {
         },
         (err) => {
           if (this.forkSessionIdempotency.get(idemKey)?.status === 'pending') {
-            this.forkSessionIdempotency.delete(idemKey);
+            if (createdFallbackEntry) {
+              this.forkSessionIdempotency.set(idemKey, createdFallbackEntry);
+            } else {
+              this.forkSessionIdempotency.delete(idemKey);
+            }
           }
           throw err;
         }
@@ -1724,8 +1907,91 @@ export class SessionManager {
     return this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts);
   }
 
+  private async hydrateForkedSession(params: {
+    newSessionId: string;
+    sourceSessionId: string;
+    sourceCwd: string;
+    sourceTitle: string;
+    resolvedAcpMessageId?: string;
+    inheritedPrefs?: PreferredSessionConfig;
+    inheritedMode?: string;
+    strictPreservedMode: boolean;
+    fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState };
+    messageLimit?: SessionMessageLimit;
+  }): Promise<ForkSessionResponse> {
+    const {
+      newSessionId,
+      sourceSessionId,
+      sourceCwd,
+      sourceTitle,
+      resolvedAcpMessageId,
+      inheritedPrefs,
+      inheritedMode,
+      strictPreservedMode,
+      fallbackMeta,
+      messageLimit,
+    } = params;
+    const loadTask = this.loadSessionFromAcp(
+      newSessionId,
+      sourceCwd,
+      undefined,
+      inheritedPrefs,
+      Boolean(inheritedPrefs),
+      inheritedMode,
+      0,
+      fallbackMeta,
+      strictPreservedMode
+    ).finally(() => {
+      if (this.loadingPromises.get(newSessionId) === loadTask) {
+        this.loadingPromises.delete(newSessionId);
+      }
+    });
+    this.loadingPromises.set(newSessionId, loadTask);
+
+    let newState: ManagedSessionState;
+    try {
+      newState = await loadTask;
+    } catch (err) {
+      this.loadedInCurrentAcp.delete(newSessionId);
+      if (this.acp.getStatus().connected) {
+        void this.acp.request('session/close', { sessionId: newSessionId }, 5_000).catch(() => {});
+      }
+      throw err;
+    }
+
+    if (inheritedPrefs?.model || inheritedPrefs?.thoughtLevel) {
+      const m = newState.configOptions.find((o) => o.id === 'model' || o.category === 'model');
+      const t = newState.configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
+      this.recordSessionPref(newSessionId, {
+        model: inheritedPrefs.model && m?.currentValue === inheritedPrefs.model ? m.currentValue : undefined,
+        thoughtLevel:
+          inheritedPrefs.thoughtLevel && t?.currentValue === inheritedPrefs.thoughtLevel ? t.currentValue : undefined,
+      });
+    }
+
+    if (
+      (!newState.title || newState.title === 'Untitled session') &&
+      sourceTitle &&
+      sourceTitle !== 'Untitled session'
+    ) {
+      newState.title = sourceTitle.endsWith(' (分支)') ? sourceTitle : `${sourceTitle} (分支)`;
+    }
+
+    const baseMessageCount = newState.messages.length;
+    const baseTurnCount = newState.messages.filter((m) => m.role === 'user').length;
+    const forkBoundaryMessageId = baseMessageCount > 0 ? newState.messages[baseMessageCount - 1].id : null;
+    return {
+      ...this.buildSnapshot(newState, messageLimit),
+      forkedFromSessionId: sourceSessionId,
+      ...(resolvedAcpMessageId ? { forkedAtMessageId: resolvedAcpMessageId } : {}),
+      baseMessageCount,
+      baseTurnCount,
+      forkBoundaryMessageId,
+    };
+  }
+
   private isMessageInActiveTurn(state: ManagedSessionState, msg: ChatMessage): boolean {
-    if (!state.isRunning && state.activePromptCount <= 0) return false;
+    if (!state.isRunning && (state.activePromptTokens?.size ?? state.activePromptCount) <= 0) return false;
     const active = state.activeTurn;
     if (active) {
       if (active.assistantMessageIds.includes(msg.id) || active.userMessageIds.includes(msg.id)) {
@@ -1762,17 +2028,36 @@ export class SessionManager {
       thoughtLevel?: string;
       mode?: string;
       messageLimit?: SessionMessageLimit;
-    }
+    },
+    onForkCreated?: (info: {
+      sessionId: string;
+      cwd: string;
+      forkedFromSessionId: string;
+      forkedAtMessageId?: string;
+      sourceTitle: string;
+      inheritedPrefs?: PreferredSessionConfig;
+      inheritedMode?: string;
+      strictPreservedMode: boolean;
+      fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState };
+    }) => void
   ): Promise<ForkSessionResponse> {
     if (this.loadingPromises.has(sourceSessionId) || !this.sessions.has(sourceSessionId)) {
       await this.loadOrGetSession(sourceSessionId, opts?.cwd, false);
     }
-    const sourceState = this.sessions.get(sourceSessionId);
-    if (!sourceState) {
+    const initialSourceState = this.sessions.get(sourceSessionId);
+    if (!initialSourceState) {
       throw new SessionOperationError(`Session not found: ${sourceSessionId}`, 404);
     }
-    this.assertSessionTrusted(sourceState);
-    const sourceRunning = sourceState.isRunning || sourceState.activePromptCount > 0;
+    if (opts?.cwd && normalizeWorkspacePath(opts.cwd) !== normalizeWorkspacePath(initialSourceState.cwd)) {
+      throw new WorkspaceError(
+        `Session workspace mismatch: requested ${toNativePath(opts.cwd)} does not match session workspace`,
+        403
+      );
+    }
+    this.assertSessionTrusted(initialSourceState);
+    const sourceRunning =
+      initialSourceState.isRunning ||
+      (initialSourceState.activePromptTokens?.size ?? initialSourceState.activePromptCount) > 0;
     const useLatestCompletedAnchor = !targetMessageId && opts?.anchor === 'latest-completed';
     if (sourceRunning && !targetMessageId && !useLatestCompletedAnchor) {
       throw new SessionOperationError('当前会话正在生成回复，请等待本轮结束或先中止后再分叉', 409);
@@ -1782,12 +2067,12 @@ export class SessionManager {
     let resolvedTargetMsg: ChatMessage | undefined;
     let resolvedAcpMessageId: string | undefined;
     if (targetMessageId) {
-      const byAcpId = sourceState.messages.find((m) => m.acpMessageId === targetMessageId);
+      const byAcpId = initialSourceState.messages.find((m) => m.acpMessageId === targetMessageId);
       if (byAcpId?.acpMessageId) {
         resolvedTargetMsg = byAcpId;
         resolvedAcpMessageId = byAcpId.acpMessageId;
       } else {
-        const byInternalId = sourceState.messages.find((m) => m.id === targetMessageId);
+        const byInternalId = initialSourceState.messages.find((m) => m.id === targetMessageId);
         if (byInternalId) {
           if (!byInternalId.acpMessageId) {
             throw new SessionOperationError('目标回合缺少可分叉步骤标识，请先同步会话或从其他助手回合分叉', 400);
@@ -1798,39 +2083,41 @@ export class SessionManager {
           throw new SessionOperationError('未找到可分叉的目标回合，请刷新会话后重试', 400);
         }
       }
-      if (sourceRunning && resolvedTargetMsg && this.isMessageInActiveTurn(sourceState, resolvedTargetMsg)) {
+      if (sourceRunning && resolvedTargetMsg && this.isMessageInActiveTurn(initialSourceState, resolvedTargetMsg)) {
         throw new SessionOperationError('该回合仍在生成中，请选择已完成的过往回合或等待本轮结束后再分叉', 409);
       }
     } else if (useLatestCompletedAnchor && sourceRunning) {
-      const latestCompleted = this.findLatestCompletedAssistantMessage(sourceState);
+      const latestCompleted = this.findLatestCompletedAssistantMessage(initialSourceState);
       if (!latestCompleted?.acpMessageId) {
         throw new SessionOperationError(
           '主会话首轮回复尚未完成，暂无可继承上下文，请等待首轮完成后再发起侧聊',
           409
         );
       }
-      resolvedTargetMsg = latestCompleted;
       resolvedAcpMessageId = latestCompleted.acpMessageId;
     }
 
-    const sourceModel = sourceState.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-    const sourceThought = sourceState.configOptions.find(
-      (o) => o.id === 'thought_level' || o.category === 'thought_level'
-    )?.currentValue;
-    const sourceMode = sourceState.modes?.currentModeId;
-    const inheritedModel = opts?.model?.trim() || sourceModel;
-    const inheritedThought = opts?.thoughtLevel?.trim() || sourceThought;
-    const inheritedMode = opts?.mode?.trim() || sourceMode;
-    const inheritedPrefs: PreferredSessionConfig | undefined =
-      inheritedModel || inheritedThought ? { model: inheritedModel, thoughtLevel: inheritedThought } : undefined;
-
     this.activeCreateSessionCount += 1;
     try {
-      await this.ensureSessionLoadedInAcp(sourceState);
+      await this.ensureSessionLoadedInAcp(initialSourceState);
+      const sourceState = this.sessions.get(sourceSessionId);
+      if (!sourceState) {
+        throw new SessionOperationError(`Session not found: ${sourceSessionId}`, 404);
+      }
+      if (opts?.cwd && normalizeWorkspacePath(opts.cwd) !== normalizeWorkspacePath(sourceState.cwd)) {
+        throw new WorkspaceError(
+          `Session workspace mismatch: requested ${toNativePath(opts.cwd)} does not match session workspace`,
+          403
+        );
+      }
       this.assertSessionTrusted(sourceState);
-      const stillRunning = sourceState.isRunning || sourceState.activePromptCount > 0;
+      const liveTargetMsg = resolvedAcpMessageId
+        ? sourceState.messages.find((m) => m.acpMessageId === resolvedAcpMessageId)
+        : undefined;
+      const stillRunning =
+        sourceState.isRunning || (sourceState.activePromptTokens?.size ?? sourceState.activePromptCount) > 0;
       if (stillRunning) {
-        if (!resolvedTargetMsg) {
+        if (!resolvedAcpMessageId) {
           if (useLatestCompletedAnchor) {
             const latestCompleted = this.findLatestCompletedAssistantMessage(sourceState);
             if (!latestCompleted?.acpMessageId) {
@@ -1839,15 +2126,26 @@ export class SessionManager {
                 409
               );
             }
-            resolvedTargetMsg = latestCompleted;
             resolvedAcpMessageId = latestCompleted.acpMessageId;
           } else {
             throw new SessionOperationError('当前会话正在生成回复，请等待本轮结束或先中止后再分叉', 409);
           }
-        } else if (this.isMessageInActiveTurn(sourceState, resolvedTargetMsg)) {
+        } else if (liveTargetMsg && this.isMessageInActiveTurn(sourceState, liveTargetMsg)) {
           throw new SessionOperationError('该回合仍在生成中，请选择已完成的过往回合或等待本轮结束后再分叉', 409);
         }
       }
+
+      const sourceModel = sourceState.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+      const sourceThought = sourceState.configOptions.find(
+        (o) => o.id === 'thought_level' || o.category === 'thought_level'
+      )?.currentValue;
+      const sourceMode = sourceState.modes?.currentModeId;
+      const inheritedModel = opts?.model?.trim() || sourceModel;
+      const inheritedThought = opts?.thoughtLevel?.trim() || sourceThought;
+      const inheritedMode = opts?.mode?.trim() || sourceMode;
+      const strictPreservedMode = Boolean(opts?.mode?.trim());
+      const inheritedPrefs: PreferredSessionConfig | undefined =
+        inheritedModel || inheritedThought ? { model: inheritedModel, thoughtLevel: inheritedThought } : undefined;
 
       const forkParams: Record<string, unknown> = {
         sessionId: sourceState.sessionId,
@@ -1895,48 +2193,42 @@ export class SessionManager {
         throw new SessionOperationError('ACP session/fork 未返回新会话 ID', 502);
       }
 
+      const fallbackMeta =
+        Array.isArray(resp.configOptions) || resp.modes
+          ? {
+              ...(Array.isArray(resp.configOptions) ? { configOptions: normalizeConfigOptions(resp.configOptions) } : {}),
+              ...(resp.modes
+                ? { modes: { ...resp.modes, availableModes: [...resp.modes.availableModes] } }
+                : {}),
+            }
+          : undefined;
+
+      onForkCreated?.({
+        sessionId: newSessionId,
+        cwd: sourceState.cwd,
+        forkedFromSessionId: sourceState.sessionId,
+        forkedAtMessageId: resolvedAcpMessageId,
+        sourceTitle: sourceState.title,
+        inheritedPrefs,
+        inheritedMode,
+        strictPreservedMode,
+        fallbackMeta,
+      });
+
       // Hydrate forked session via session/load under loadingPromises barrier so replayed prefix,
       // step-keyed acpMessageIds, usage, and commands match ACP's authoritative trajectory state.
-      const loadTask = this.loadSessionFromAcp(
+      return await this.hydrateForkedSession({
         newSessionId,
-        sourceState.cwd,
-        undefined,
+        sourceSessionId: sourceState.sessionId,
+        sourceCwd: sourceState.cwd,
+        sourceTitle: sourceState.title,
+        resolvedAcpMessageId,
         inheritedPrefs,
-        Boolean(inheritedPrefs),
-        inheritedMode
-      ).finally(() => {
-        if (this.loadingPromises.get(newSessionId) === loadTask) {
-          this.loadingPromises.delete(newSessionId);
-        }
+        inheritedMode,
+        strictPreservedMode,
+        fallbackMeta,
+        messageLimit: opts?.messageLimit,
       });
-      this.loadingPromises.set(newSessionId, loadTask);
-      const newState = await loadTask;
-
-      if (newState.configOptions.length === 0 && Array.isArray(resp.configOptions)) {
-        newState.configOptions = normalizeConfigOptions(resp.configOptions);
-      }
-      if (!newState.modes && resp.modes) {
-        newState.modes = resp.modes;
-      }
-      if (
-        (!newState.title || newState.title === 'Untitled session') &&
-        sourceState.title &&
-        sourceState.title !== 'Untitled session'
-      ) {
-        newState.title = sourceState.title.endsWith(' (分支)') ? sourceState.title : `${sourceState.title} (分支)`;
-      }
-
-      const baseMessageCount = newState.messages.length;
-      const baseTurnCount = newState.messages.filter((m) => m.role === 'user').length;
-      const forkBoundaryMessageId = baseMessageCount > 0 ? newState.messages[baseMessageCount - 1].id : null;
-      return {
-        ...this.buildSnapshot(newState, opts?.messageLimit),
-        forkedFromSessionId: sourceState.sessionId,
-        ...(resolvedAcpMessageId ? { forkedAtMessageId: resolvedAcpMessageId } : {}),
-        baseMessageCount,
-        baseTurnCount,
-        forkBoundaryMessageId,
-      };
     } finally {
       this.activeCreateSessionCount = Math.max(0, this.activeCreateSessionCount - 1);
     }
@@ -2333,6 +2625,7 @@ export class SessionManager {
     forceReload = false,
     preferredConfig?: PreferredSessionConfig
   ): Promise<ManagedSessionState> {
+    const startCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
     const previousState = this.sessions.get(sessionId);
     let preservedSubscribers: Set<WebSocket> | undefined;
     let preservedPrefs: PreferredSessionConfig | undefined;
@@ -2371,6 +2664,10 @@ export class SessionManager {
         }
       }
 
+      if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq) {
+        throw new SessionOperationError('Session was closed while loading', 409);
+      }
+
       const mergedPreferred: PreferredSessionConfig | undefined =
         preservedPrefs || preferredConfig
           ? {
@@ -2388,9 +2685,9 @@ export class SessionManager {
         previousState ? previousState.stateVersion + 1 : 0
       );
     } catch (err) {
-      // Unconditionally restore previous healthy in-memory state & subscribers on reload/recycle failure;
-      // if ACP was recycled (`loadedInCurrentAcp` cleared), next action will transparently rehydrate it.
-      if (previousState && !this.sessions.has(sessionId)) {
+      // Restore previous healthy in-memory state & subscribers on reload/recycle failure ONLY if
+      // the session was not explicitly closed while reloading.
+      if (previousState && !this.sessions.has(sessionId) && (this.sessionCloseSeq.get(sessionId) ?? 0) === startCloseSeq) {
         this.sessions.set(sessionId, previousState);
       }
       throw err;
@@ -2404,10 +2701,14 @@ export class SessionManager {
     if (pendingClose) {
       await pendingClose;
     }
+    if (this.sessions.get(state.sessionId) !== state) {
+      throw new SessionOperationError(`Session was closed or replaced: ${state.sessionId}`, 409);
+    }
     if (this.loadedInCurrentAcp.has(state.sessionId)) return;
     const existingRehydrate = this.rehydratePromises.get(state.sessionId);
     if (existingRehydrate) return existingRehydrate;
 
+    const startCloseSeq = this.sessionCloseSeq.get(state.sessionId) ?? 0;
     const task = (async () => {
       const ws = this.assertSessionTrusted(state);
       const prevModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
@@ -2430,6 +2731,16 @@ export class SessionManager {
           },
           60_000
         );
+        if (
+          this.sessions.get(state.sessionId) !== state ||
+          (this.sessionCloseSeq.get(state.sessionId) ?? 0) !== startCloseSeq
+        ) {
+          this.loadedInCurrentAcp.delete(state.sessionId);
+          if (this.acp.getStatus().connected) {
+            void this.acp.request('session/close', { sessionId: state.sessionId }, 5_000).catch(() => {});
+          }
+          throw new SessionOperationError(`Session was closed while rehydrating: ${state.sessionId}`, 409);
+        }
         if (resp?.modes) state.modes = resp.modes;
         if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
           state.configOptions = normalizeConfigOptions(resp.configOptions);
@@ -2477,17 +2788,26 @@ export class SessionManager {
     preferredConfig?: PreferredSessionConfig,
     callerTakesPrecedence = false,
     preservedModeId?: string,
-    initialStateVersion = 0
+    initialStateVersion = 0,
+    fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState },
+    strictPreservedMode = false
   ): Promise<ManagedSessionState> {
+    const startCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
     const pendingClose = this.closingPromises.get(sessionId);
     if (pendingClose) {
       await pendingClose;
+    }
+    if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq) {
+      throw new SessionOperationError('Session was closed while loading', 409);
     }
 
     let authoritativeCwd = this.knownSessionCwds.get(sessionId);
     let knownTitle = this.knownTitles.get(sessionId) || '';
     if (!authoritativeCwd || !knownTitle) {
       const all = await this.listSessions(undefined, true);
+      if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq) {
+        throw new SessionOperationError('Session was closed while loading', 409);
+      }
       const found = all.find((s) => s.sessionId === sessionId);
       if (!found && !authoritativeCwd && !rawCwd) {
         throw new Error(`Session not found: ${sessionId}`);
@@ -2530,6 +2850,19 @@ export class SessionManager {
     state.lastActiveAt = Date.now();
     this.sessions.set(sessionId, state);
 
+    const assertStillAlive = (acpLoaded: boolean) => {
+      if (
+        (this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq ||
+        this.sessions.get(sessionId) !== state
+      ) {
+        this.loadedInCurrentAcp.delete(sessionId);
+        if (acpLoaded && this.acp.getStatus().connected) {
+          void this.acp.request('session/close', { sessionId }, 5_000).catch(() => {});
+        }
+        throw new SessionOperationError('Session was closed while loading', 409);
+      }
+    };
+
     try {
       const resp = await this.acp.request<{
         sessionId?: string;
@@ -2544,10 +2877,17 @@ export class SessionManager {
         },
         60_000
       );
+      assertStillAlive(true);
 
       state.modes = resp?.modes || state.modes;
       if (Array.isArray(resp?.configOptions)) {
         state.configOptions = normalizeConfigOptions(resp.configOptions);
+      }
+      if (state.configOptions.length === 0 && fallbackMeta?.configOptions && fallbackMeta.configOptions.length > 0) {
+        state.configOptions = fallbackMeta.configOptions.map((o) => ({ ...o, options: [...o.options] }));
+      }
+      if (!state.modes && fallbackMeta?.modes) {
+        state.modes = { ...fallbackMeta.modes, availableModes: [...fallbackMeta.modes.availableModes] };
       }
       if (state.configOptions.length > 0 && !this.lastKnownConfigOptions) {
         this.lastKnownConfigOptions = state.configOptions.map((o) => ({ ...o, options: [...o.options] }));
@@ -2563,6 +2903,7 @@ export class SessionManager {
         this.hydrateHistoricalUploadedImages(state),
         this.hydrateSessionTiming(state),
       ]);
+      assertStillAlive(true);
       if (timingResult.trailingCompactPending) {
         state.compactPendingUsageClear = true;
         if (state.usage) {
@@ -2570,32 +2911,42 @@ export class SessionManager {
         }
       }
       await this.applyPreferredConfigOptions(state, preferredConfig, callerTakesPrecedence);
-      if (
-        preservedModeId &&
-        state.modes &&
-        state.modes.currentModeId !== preservedModeId &&
-        state.modes.availableModes.some((m) => m.id === preservedModeId)
-      ) {
-        await this.applyModeOnAcp(state, preservedModeId, false).catch(() => {});
+      assertStillAlive(true);
+      if (preservedModeId) {
+        if (state.modes && state.modes.availableModes.some((m) => m.id === preservedModeId)) {
+          if (state.modes.currentModeId !== preservedModeId) {
+            if (strictPreservedMode) {
+              await this.applyModeOnAcp(state, preservedModeId, false);
+            } else {
+              await this.applyModeOnAcp(state, preservedModeId, false).catch(() => {});
+            }
+          }
+        } else if (strictPreservedMode) {
+          throw new SessionOperationError(`当前会话不支持请求的安全模式：${preservedModeId}`, 409);
+        }
       } else {
         await this.syncSessionModeFromSettings(state);
       }
+      assertStillAlive(true);
       this.evictIdleSessionsIfNeeded(sessionId);
       if (state.subscribers.size > 0) {
         if (!this.isCwdCurrentlyTrusted(state.cwd)) {
           this.revokeUntrustedSession(state);
         }
       }
-      if (state.subscribers.size > 0) {
+      if (state.subscribers.size > 0 && this.sessions.get(sessionId) === state) {
         const snapshotCache = new Map<string, string>();
-        for (const ws of state.subscribers) {
-          if (ws.readyState !== ws.OPEN) {
+        for (const ws of Array.from(state.subscribers)) {
+          if (!this.canSendToSocket(ws)) {
             state.subscribers.delete(ws);
             continue;
           }
           const desired = this.socketDesiredSubs.get(ws);
           if (desired && !desired.has(sessionId)) {
             state.subscribers.delete(ws);
+            continue;
+          }
+          if (this.skipReloadSnapshotSubs.get(ws)?.has(sessionId)) {
             continue;
           }
           const limit = this.subscriberLimits.get(ws)?.get(sessionId) ?? 'auto';
@@ -2610,11 +2961,24 @@ export class SessionManager {
             snapshotCache.set(cacheKey, serialized);
           }
           ws.send(serialized);
+          let sentMap = this.lastReloadSnapshotSent.get(ws);
+          if (!sentMap) {
+            sentMap = new Map();
+            this.lastReloadSnapshotSent.set(ws, sentMap);
+          }
+          sentMap.set(sessionId, {
+            state,
+            stateVersion: state.stateVersion,
+            messageCount: state.messages.length,
+            limit,
+          });
         }
       }
       return state;
     } catch (err) {
-      this.sessions.delete(sessionId);
+      if (this.sessions.get(sessionId) === state) {
+        this.sessions.delete(sessionId);
+      }
       throw err;
     }
   }
@@ -2658,10 +3022,26 @@ export class SessionManager {
     }
   }
 
+  private cleanupSessionSubscriptionForSocket(ws: WebSocket, sessionId: string, expectedSeq?: number): void {
+    if (expectedSeq !== undefined && this.socketSubSeq.get(ws)?.get(sessionId) !== expectedSeq) {
+      return;
+    }
+    this.socketDesiredSubs.get(ws)?.delete(sessionId);
+    this.subscriberLimits.get(ws)?.delete(sessionId);
+    this.lastReloadSnapshotSent.get(ws)?.delete(sessionId);
+    this.skipReloadSnapshotSubs.get(ws)?.delete(sessionId);
+  }
+
   async closeSession(sessionId: string): Promise<void> {
+    this.sessionCloseSeq.set(sessionId, (this.sessionCloseSeq.get(sessionId) ?? 0) + 1);
     this.clearTextIdleTimer(sessionId);
     const state = this.sessions.get(sessionId);
     if (state) {
+      const wasRunning = state.isRunning || (state.activePromptTokens?.size ?? state.activePromptCount) > 0;
+      state.turnEpoch = (state.turnEpoch ?? 0) + 1;
+      state.activePromptTokens?.clear();
+      state.activePromptCount = 0;
+
       for (const [reqId, entry] of state.pendingPermissions.entries()) {
         state.pendingPermissions.delete(reqId);
         try {
@@ -2678,14 +3058,57 @@ export class SessionManager {
           this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
         }
       }
-      if (state.isRunning) {
+
+      for (const ws of Array.from(state.subscribers)) {
+        this.socketDesiredSubs.get(ws)?.delete(sessionId);
+        this.subscriberLimits.get(ws)?.delete(sessionId);
+        this.lastReloadSnapshotSent.get(ws)?.delete(sessionId);
+        this.skipReloadSnapshotSubs.get(ws)?.delete(sessionId);
+        this.bumpSocketSubSeq(ws, sessionId);
+      }
+      state.subscribers.clear();
+
+      if (wasRunning) {
+        if (typeof this.acp.notifyIfConnected === 'function') {
+          try {
+            this.acp.notifyIfConnected('session/cancel', { sessionId });
+          } catch {
+            // best-effort cancel on close
+          }
+        } else if (this.acp.getStatus().connected) {
+          void this.acp.notify('session/cancel', { sessionId }).catch(() => {});
+        }
         const closedAt = new Date().toISOString();
         state.isRunning = false;
-        state.activePromptCount = 0;
         this.finalizeActiveTurn(state, 'cancelled');
         this.broadcastSessionRunState(state, false, 'cancelled', closedAt);
       }
       this.sessions.delete(sessionId);
+    }
+
+    // Always clean up per-session side tables and attachments regardless of whether state was still cached
+    this.recentTurnFinishes.delete(sessionId);
+    this.recentSessionReads.delete(sessionId);
+    this.sessionPreferredConfig.delete(sessionId);
+    this.attachments?.revokeBySession(sessionId);
+    const promptPrefix = `${sessionId}:`;
+    for (const key of Array.from(this.promptIdempotency.keys())) {
+      if (key.startsWith(promptPrefix)) {
+        this.promptIdempotency.delete(key);
+      }
+    }
+    for (const [key, entry] of Array.from(this.createSessionIdempotency.entries())) {
+      if (entry.status === 'created' && entry.sessionId === sessionId) {
+        this.createSessionIdempotency.delete(key);
+      }
+    }
+    for (const [key, entry] of Array.from(this.forkSessionIdempotency.entries())) {
+      if (
+        key.startsWith(promptPrefix) ||
+        ((entry.status === 'forked' || entry.status === 'fork_created') && entry.sessionId === sessionId)
+      ) {
+        this.forkSessionIdempotency.delete(key);
+      }
     }
 
     const pendingClose = this.closingPromises.get(sessionId);
@@ -2732,32 +3155,82 @@ export class SessionManager {
     }
     desired.add(sessionId);
     const seq = this.bumpSocketSubSeq(ws, sessionId);
+    let markedSkipReload = false;
 
-    const state = this.sessions.get(sessionId);
-    if (state && !state.isReplaying && !this.loadingPromises.has(sessionId)) {
-      this.assertSessionTrusted(state);
-      if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
-      state.subscribers.add(ws);
-      state.lastActiveAt = Date.now();
-      if (!skipSnapshot) {
-        this.sendWs(ws, { type: 'session_snapshot', snapshot: this.buildSnapshot(state, effectiveLimit) });
+    try {
+      const state = this.sessions.get(sessionId);
+      if (state && !state.isReplaying && !this.loadingPromises.has(sessionId)) {
+        this.assertSessionTrusted(state);
+        if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
+        state.subscribers.add(ws);
+        state.lastActiveAt = Date.now();
+        if (!skipSnapshot) {
+          this.sendWs(ws, { type: 'session_snapshot', snapshot: this.buildSnapshot(state, effectiveLimit) });
+        }
+        return;
       }
-      return;
-    }
-    const snapshot = await this.loadOrGetSession(sessionId, undefined, false, preferredConfig, effectiveLimit);
-    if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
-    const loaded = this.sessions.get(sessionId);
-    if (loaded) {
+
+      if (skipSnapshot && this.loadingPromises.has(sessionId)) {
+        let skipMap = this.skipReloadSnapshotSubs.get(ws);
+        if (!skipMap) {
+          skipMap = new Map<string, number>();
+          this.skipReloadSnapshotSubs.set(ws, skipMap);
+        }
+        skipMap.set(sessionId, seq);
+        markedSkipReload = true;
+      }
+
+      await this.loadOrGetSession(sessionId, undefined, false, preferredConfig, effectiveLimit);
+
+      // Guard against a concurrent forceReload starting right after loadOrGetSession resolved
+      while (this.loadingPromises.has(sessionId)) {
+        if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
+        try {
+          await this.loadingPromises.get(sessionId);
+        } catch {
+          break;
+        }
+      }
+
+      if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
+      const loaded = this.sessions.get(sessionId);
+      if (!loaded || loaded.isReplaying) {
+        this.cleanupSessionSubscriptionForSocket(ws, sessionId, seq);
+        return;
+      }
+
       this.assertSessionTrusted(loaded);
       loaded.subscribers.add(ws);
       loaded.lastActiveAt = Date.now();
-    }
-    if (!skipSnapshot) {
-      // Rebuild snapshot AFTER adding ws to subscribers so deltas arriving while loadOrGetSession resolved are included (R49-02)
-      this.sendWs(ws, {
-        type: 'session_snapshot',
-        snapshot: loaded ? this.buildSnapshot(loaded, effectiveLimit) : snapshot,
-      });
+
+      if (!skipSnapshot) {
+        const sentMeta = this.lastReloadSnapshotSent.get(ws)?.get(sessionId);
+        if (
+          sentMeta &&
+          sentMeta.state === loaded &&
+          sentMeta.stateVersion === loaded.stateVersion &&
+          sentMeta.messageCount === loaded.messages.length &&
+          sentMeta.limit === effectiveLimit
+        ) {
+          this.lastReloadSnapshotSent.get(ws)?.delete(sessionId);
+          return;
+        }
+        // Rebuild snapshot AFTER adding ws to subscribers so deltas arriving while loadOrGetSession resolved are included (R49-02)
+        this.sendWs(ws, {
+          type: 'session_snapshot',
+          snapshot: this.buildSnapshot(loaded, effectiveLimit),
+        });
+      }
+    } catch (err) {
+      this.cleanupSessionSubscriptionForSocket(ws, sessionId, seq);
+      throw err;
+    } finally {
+      if (markedSkipReload) {
+        const skipMap = this.skipReloadSnapshotSubs.get(ws);
+        if (skipMap?.get(sessionId) === seq) {
+          skipMap.delete(sessionId);
+        }
+      }
     }
   }
 
@@ -2940,7 +3413,8 @@ export class SessionManager {
     attachmentIds: string[] = [],
     rawCwd?: string,
     preferredConfig?: PreferredSessionConfig,
-    clientMessageId?: string
+    clientMessageId?: string,
+    preferredMode?: string
   ): Promise<void> {
     const { completion } = await this.acceptAndStartPrompt(
       sessionId,
@@ -2949,7 +3423,8 @@ export class SessionManager {
       attachmentIds,
       rawCwd,
       preferredConfig,
-      clientMessageId
+      clientMessageId,
+      preferredMode
     );
     await completion;
   }
@@ -3159,15 +3634,35 @@ export class SessionManager {
       await this.ensureSessionLoadedInAcp(state);
 
       // Re-enforce caller-requested mode (e.g. unpromoted side chat's read-only `plan` mode)
-      // before starting a turn, failing closed if ACP rejects the mode transition.
-      if (
-        preferredMode &&
-        !state.isRunning &&
-        state.modes &&
-        state.modes.currentModeId !== preferredMode &&
-        state.modes.availableModes.some((m) => m.id === preferredMode)
-      ) {
-        await this.applyModeOnAcp(state, preferredMode, true);
+      // before starting a turn, strictly failing closed if metadata is missing, unsupported,
+      // already running in another mode, or ACP rejects the mode transition.
+      if (preferredMode) {
+        if (!state.modes) {
+          throw new SessionOperationError(`当前会话模式元数据不可用，无法切换到安全模式：${preferredMode}`, 409);
+        }
+        if (state.modes.currentModeId !== preferredMode) {
+          if (state.isRunning) {
+            throw new SessionOperationError(
+              `当前会话正在以 ${state.modes.currentModeId} 模式运行，无法切换回安全模式：${preferredMode}`,
+              409
+            );
+          }
+          if (!state.modes.availableModes.some((m) => m.id === preferredMode)) {
+            throw new SessionOperationError(`当前会话不支持请求的安全模式：${preferredMode}`, 400);
+          }
+          await this.applyModeOnAcp(state, preferredMode, true);
+        }
+      }
+
+      // Bind every consumed attachment to this session & trusted workspace before building ACP blocks
+      // so trust revocation or session closure revokes access and prevents cross-workspace reuse.
+      if (this.attachments && loadedAttachments.length > 0) {
+        for (const { meta: att } of loadedAttachments) {
+          this.attachments.bindOwner(att.attachmentId, {
+            workspacePath: state.cwd,
+            sessionId: state.sessionId,
+          });
+        }
       }
 
       // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
@@ -3200,7 +3695,10 @@ export class SessionManager {
           data: img.data,
           mimeType: img.mimeType,
         });
-        const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType);
+        const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType, {
+          workspacePath: state.cwd,
+          sessionId: state.sessionId,
+        });
         if (stored) {
           uiBlocks.push({
             id: `blk_${crypto.randomBytes(5).toString('hex')}`,
@@ -3347,7 +3845,10 @@ export class SessionManager {
           lastOpenTextBlock: null,
           lastOpenThoughtBlock: null,
           hadUsageUpdate: false,
+          hadUsageUpdateSinceCompact: false,
           compactUserMessageId: isCompactPrompt ? userMsg.id : null,
+          compactStartedAtMs: isCompactPrompt ? promptStartMs : undefined,
+          compactIsOpeningPrompt: isCompactPrompt,
           isPureManualCompact: isPureCompactPrompt,
         };
         state.turnStartedAt = promptStartIso;
@@ -3359,6 +3860,8 @@ export class SessionManager {
         state.activeTurn.isPureManualCompact = false;
         if (!state.activeTurn.compactUserMessageId && isCompactPrompt) {
           state.activeTurn.compactUserMessageId = userMsg.id;
+          state.activeTurn.compactStartedAtMs = promptStartMs;
+          state.activeTurn.hadUsageUpdateSinceCompact = false;
         }
         if (state.activeTurn.runningToolIds.size === 0 && !state.activeTurn.lastOpenThoughtBlock) {
           state.activeTurn.reasoningStartedAtMs = promptStartMs;
@@ -3367,10 +3870,16 @@ export class SessionManager {
       for (const localText of localTextsToSuppress) {
         state.pendingLocalPromptTexts.push(localText);
       }
+      if (!state.activePromptTokens) {
+        state.activePromptTokens = new Set<symbol>();
+      }
+      const promptToken = Symbol('prompt');
+      const startEpoch = state.turnEpoch ?? 0;
       const wasRunningBeforeStart = state.isRunning;
       state.lastActiveAt = promptStartMs;
       state.lastError = null;
-      state.activePromptCount += 1;
+      state.activePromptTokens.add(promptToken);
+      state.activePromptCount = state.activePromptTokens.size;
       state.isRunning = true;
       state.stateVersion += 1;
       this.recordSessionStateVersion(sessionId, state.stateVersion);
@@ -3400,6 +3909,8 @@ export class SessionManager {
       }
 
       const completion = (async () => {
+        let claimedToken = false;
+        let finishedStatus: TurnFinishStatus | null = null;
         try {
           // No timeout: long-running agent tasks can run for tens of minutes
           const promptRes = await this.acp.request<{ stopReason?: unknown } | undefined>(
@@ -3407,6 +3918,17 @@ export class SessionManager {
             { sessionId, prompt: promptBlocks },
             0
           );
+          if (
+            this.sessions.get(sessionId) !== state ||
+            (state.turnEpoch ?? 0) !== startEpoch ||
+            !state.activePromptTokens?.has(promptToken)
+          ) {
+            return;
+          }
+          claimedToken = true;
+          state.activePromptTokens.delete(promptToken);
+          state.activePromptCount = state.activePromptTokens.size;
+
           if (state.activeTurn) {
             const rawStopReason =
               promptRes && typeof promptRes === 'object' && typeof promptRes.stopReason === 'string'
@@ -3414,20 +3936,40 @@ export class SessionManager {
                 : '';
             state.activeTurn.lastStopReason = rawStopReason || null;
           }
-          if (state.activePromptCount === 1 && this.sessions.get(sessionId) === state) {
-            const frozenDurationMs = state.activeTurn
-              ? Math.max(0, Date.now() - state.activeTurn.startedAtMs)
+          if (state.activePromptTokens.size === 0) {
+            const endedTurn = state.activeTurn;
+            const frozenDurationMs = endedTurn
+              ? Math.max(0, Date.now() - endedTurn.startedAtMs)
               : undefined;
             const cancelled = Boolean(
-              state.activeTurn?.wasCancelled || state.activeTurn?.lastStopReason === 'cancelled'
+              endedTurn?.wasCancelled || endedTurn?.lastStopReason === 'cancelled'
             );
+            const hadError = Boolean(endedTurn?.hadError);
+            const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
+            state.pendingLocalPromptTexts.length = 0;
+            finishedStatus = this.finalizeActiveTurn(state);
+            state.turnStartedAt = null;
             await this.detectAndEmitPostTurnCompaction(state, {
               fallbackUserMsgId: userMsg.id,
               turnDurationMs: frozenDurationMs,
-              cancelledOrErrored: cancelled || Boolean(state.activeTurn?.hadError),
+              cancelledOrErrored: cancelled || hadError,
+              turnSnapshot,
+              turnRef: endedTurn,
+              expectedEpoch: startEpoch,
             });
           }
         } catch (err) {
+          if (
+            this.sessions.get(sessionId) !== state ||
+            (state.turnEpoch ?? 0) !== startEpoch ||
+            !state.activePromptTokens?.has(promptToken)
+          ) {
+            return;
+          }
+          claimedToken = true;
+          state.activePromptTokens.delete(promptToken);
+          state.activePromptCount = state.activePromptTokens.size;
+
           const rawMsg = err instanceof Error ? err.message : String(err);
           const msg =
             hasInlineMediaBlock && rawMsg.includes('(-32602)')
@@ -3438,47 +3980,57 @@ export class SessionManager {
             state.activeTurn.hadError = true;
           }
           this.broadcastSession(state, { type: 'error', sessionId, message: msg });
-          if (state.activePromptCount === 1 && this.sessions.get(sessionId) === state) {
+          if (state.activePromptTokens.size === 0) {
+            const endedTurn = state.activeTurn;
+            const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
+            state.pendingLocalPromptTexts.length = 0;
+            finishedStatus = this.finalizeActiveTurn(state);
+            state.turnStartedAt = null;
             await this.detectAndEmitPostTurnCompaction(state, {
               fallbackUserMsgId: userMsg.id,
               turnDurationMs: undefined,
               cancelledOrErrored: true,
+              turnSnapshot,
+              turnRef: endedTurn,
+              expectedEpoch: startEpoch,
             }).catch(() => {});
           }
         } finally {
           unpinAttachments();
-          const wasRunningBeforeFinish = state.isRunning;
-          state.activePromptCount = Math.max(0, state.activePromptCount - 1);
-          state.isRunning = state.activePromptCount > 0;
-          state.lastActiveAt = Date.now();
-          let finishedStatus: TurnFinishStatus | null = null;
-          if (!state.isRunning) {
-            state.pendingLocalPromptTexts.length = 0;
-            finishedStatus = this.finalizeActiveTurn(state);
-          }
-          const finishedAtIso = new Date().toISOString();
-          state.stateVersion += 1;
-          this.recordSessionStateVersion(sessionId, state.stateVersion);
-          this.broadcastSession(state, {
-            type: 'session_delta',
-            sessionId,
-            patch: {
-              kind: 'running_state',
-              isRunning: state.isRunning,
-              lastError: state.lastError,
-              stateVersion: state.stateVersion,
-              turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
-              activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
-              serverNow: finishedAtIso,
-            },
-          });
-          if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
-            const effectiveStatus: TurnFinishStatus =
-              finishedStatus ?? (state.lastError ? 'failed' : 'completed');
-            this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso);
-          }
-          if (!state.isRunning && !state.lastError) {
-            this.onTurnFinished?.(sessionId);
+          if (
+            claimedToken &&
+            this.sessions.get(sessionId) === state &&
+            (state.turnEpoch ?? 0) === startEpoch
+          ) {
+            const wasRunningBeforeFinish = state.isRunning;
+            const remainingPrompts = state.activePromptTokens?.size ?? 0;
+            state.activePromptCount = remainingPrompts;
+            state.isRunning = remainingPrompts > 0;
+            state.lastActiveAt = Date.now();
+            const finishedAtIso = new Date().toISOString();
+            state.stateVersion += 1;
+            this.recordSessionStateVersion(sessionId, state.stateVersion);
+            this.broadcastSession(state, {
+              type: 'session_delta',
+              sessionId,
+              patch: {
+                kind: 'running_state',
+                isRunning: state.isRunning,
+                lastError: state.lastError,
+                stateVersion: state.stateVersion,
+                turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+                activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
+                serverNow: finishedAtIso,
+              },
+            });
+            if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
+              const effectiveStatus: TurnFinishStatus =
+                finishedStatus ?? (state.lastError ? 'failed' : 'completed');
+              this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso);
+            }
+            if (!state.isRunning && !state.lastError && this.sessions.get(sessionId) === state) {
+              this.onTurnFinished?.(sessionId);
+            }
           }
         }
       })();
@@ -3503,7 +4055,11 @@ export class SessionManager {
     }
     this.cancelSessionPendingInteractions(state);
     try {
-      await this.acp.notify('session/cancel', { sessionId });
+      if (typeof this.acp.notifyIfConnected === 'function') {
+        this.acp.notifyIfConnected('session/cancel', { sessionId });
+      } else {
+        await this.acp.notify('session/cancel', { sessionId });
+      }
     } catch (err) {
       if (turn && state.activeTurn === turn) {
         turn.wasCancelled = prevCancelled;
@@ -3818,22 +4374,25 @@ export class SessionManager {
         updateType === 'usage_update';
 
       if (
+        turn.compactIsOpeningPrompt &&
         turn.compactUserMessageId &&
         !turn.isPureManualCompact &&
         !turn.midTurnCompactScanTriggered &&
         isAssistantProgressEvent
       ) {
         turn.midTurnCompactScanTriggered = true;
-        turn.compactDurationMs = Math.max(0, Date.now() - turn.startedAtMs);
+        turn.compactDurationMs = Math.max(0, Date.now() - (turn.compactStartedAtMs ?? turn.startedAtMs));
         void this.enqueueCompactionScan(state, {
           fallbackUserMsgId: turn.compactUserMessageId,
           compactDurationMs: turn.compactDurationMs,
           cancelledOrErrored: false,
           midTurn: true,
+          turnRef: turn,
+          expectedEpoch: state.turnEpoch ?? 0,
         }).catch(() => {});
       } else if (
         updateType === 'usage_update' &&
-        (!turn.compactUserMessageId || turn.midTurnCompactScanTriggered) &&
+        (!turn.compactIsOpeningPrompt || turn.midTurnCompactScanTriggered) &&
         prevUsageUsed > 100_000 &&
         state.usage &&
         state.usage.used > 0 &&
@@ -3843,6 +4402,9 @@ export class SessionManager {
           fallbackUserMsgId: turn.userMessageIds[turn.userMessageIds.length - 1] ?? null,
           cancelledOrErrored: false,
           midTurn: true,
+          triggeredByUsageDrop: true,
+          turnRef: turn,
+          expectedEpoch: state.turnEpoch ?? 0,
         }).catch(() => {});
       }
     }
@@ -4114,6 +4676,26 @@ export class SessionManager {
           cursor = matchIdx + 1;
           const targetMsg = userMessages[matchIdx];
 
+          // Snapshot pre-existing ACP-replayed inline media blocks as a 1-to-1 consumption pool so future
+          // ACP media replays won't duplicate historical `.user_uploaded/` cards, while preserving multiple
+          // distinct same-size attachments inside one user message.
+          const replayedMediaPool: Array<{ kind: 'image' | 'file'; mimeType: string; size: number }> = [];
+          for (const blk of targetMsg.blocks) {
+            if (blk.kind === 'image' && typeof blk.size === 'number') {
+              replayedMediaPool.push({
+                kind: 'image',
+                mimeType: normalizeMimeType(blk.mimeType),
+                size: blk.size,
+              });
+            } else if (blk.kind === 'file' && typeof blk.size === 'number') {
+              replayedMediaPool.push({
+                kind: 'file',
+                mimeType: normalizeMimeType(blk.mimeType),
+                size: blk.size,
+              });
+            }
+          }
+
           for (const item of rec.mediaItems) {
             try {
               const nativePath = normalizeTranscriptMediaUri(item.uri);
@@ -4136,27 +4718,38 @@ export class SessionManager {
               const alreadyAttached = targetMsg.blocks.some(
                 (b) => (b.kind === 'image' || b.kind === 'file') && b.attachmentId === stored.attachmentId
               );
-              if (!alreadyAttached) {
-                if (stored.kind === 'image') {
-                  targetMsg.blocks.push({
-                    id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-                    kind: 'image',
-                    mimeType: stored.mimeType,
-                    attachmentId: stored.attachmentId,
-                    name: stored.name,
-                    size: stored.size,
-                  });
-                } else {
-                  targetMsg.blocks.push({
-                    id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-                    kind: 'file',
-                    attachmentId: stored.attachmentId,
-                    name: stored.name,
-                    mimeType: stored.mimeType,
-                    size: stored.size,
-                    isText: false,
-                  });
-                }
+              if (alreadyAttached) continue;
+
+              const poolMatchIdx = replayedMediaPool.findIndex(
+                (entry) =>
+                  entry.kind === stored.kind &&
+                  entry.mimeType === normalizeMimeType(stored.mimeType) &&
+                  entry.size === stored.size
+              );
+              if (poolMatchIdx >= 0) {
+                replayedMediaPool.splice(poolMatchIdx, 1);
+                continue;
+              }
+
+              if (stored.kind === 'image') {
+                targetMsg.blocks.push({
+                  id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+                  kind: 'image',
+                  mimeType: stored.mimeType,
+                  attachmentId: stored.attachmentId,
+                  name: stored.name,
+                  size: stored.size,
+                });
+              } else {
+                targetMsg.blocks.push({
+                  id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+                  kind: 'file',
+                  attachmentId: stored.attachmentId,
+                  name: stored.name,
+                  mimeType: stored.mimeType,
+                  size: stored.size,
+                  isText: false,
+                });
               }
             } catch {
               // Skip missing or inaccessible uploaded media files gracefully
@@ -4898,6 +5491,27 @@ export class SessionManager {
     }
   }
 
+  private buildCompactionTurnSnapshot(
+    state: ManagedSessionState,
+    turn: ActiveTurnTiming | null | undefined
+  ): FrozenCompactionTurnSnapshot | null {
+    if (!turn) return null;
+    const hasAssistantReply = turn.assistantMessageIds.some((id) => {
+      const m = state.messages.find((x) => x.id === id);
+      return Boolean(m && m.blocks.length > 0);
+    });
+    return {
+      compactUserMessageId: turn.compactUserMessageId ?? null,
+      isPureManualCompact: Boolean(turn.isPureManualCompact),
+      compactDurationMs: turn.compactDurationMs,
+      userMessageIds: [...turn.userMessageIds],
+      userTurnIndices: [...turn.userTurnIndices],
+      hasAssistantReply,
+      hadUsageUpdate: Boolean(turn.hadUsageUpdate),
+      hadUsageUpdateSinceCompact: Boolean(turn.hadUsageUpdateSinceCompact),
+    };
+  }
+
   private insertCompactionMessageInState(
     state: ManagedSessionState,
     msg: ChatMessage,
@@ -4906,22 +5520,44 @@ export class SessionManager {
     if (state.messages.some((m) => m.id === msg.id)) return false;
 
     let effectiveAfterId: string | undefined;
+    let insertIdx = state.messages.length;
     if (afterMessageId) {
       const anchorIdx = state.messages.findIndex((m) => m.id === afterMessageId);
       if (anchorIdx >= 0) {
-        let insertIdx = anchorIdx + 1;
-        while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
-          insertIdx += 1;
+        let probeIdx = anchorIdx + 1;
+        while (probeIdx < state.messages.length && state.messages[probeIdx].role === 'system') {
+          probeIdx += 1;
         }
-        if (insertIdx < state.messages.length) {
-          effectiveAfterId = state.messages[insertIdx - 1].id;
-          state.messages.splice(insertIdx, 0, msg);
-        } else {
-          state.messages.push(msg);
+        if (probeIdx < state.messages.length) {
+          effectiveAfterId = state.messages[probeIdx - 1].id;
+          insertIdx = probeIdx;
         }
-      } else {
-        state.messages.push(msg);
       }
+    }
+
+    // When appending a mid-turn compaction divider at the tail after an active assistant message,
+    // finalize any open text/thought block first so pre-compaction timings are preserved and not overwritten.
+    if (
+      !effectiveAfterId &&
+      !state.isReplaying &&
+      state.activeTurn &&
+      state.messages[state.messages.length - 1]?.role === 'assistant'
+    ) {
+      this.clearTextIdleTimer(state.sessionId);
+      const prePatches: SessionDeltaPatch[] = [];
+      finalizeOpenTextBlock(state, prePatches);
+      finalizeOpenThoughtBlock(state, prePatches, Date.now());
+      for (const patch of prePatches) {
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId: state.sessionId,
+          patch,
+        });
+      }
+    }
+
+    if (effectiveAfterId) {
+      state.messages.splice(insertIdx, 0, msg);
     } else {
       state.messages.push(msg);
     }
@@ -4948,6 +5584,10 @@ export class SessionManager {
       compactDurationMs?: number;
       cancelledOrErrored: boolean;
       midTurn?: boolean;
+      triggeredByUsageDrop?: boolean;
+      turnSnapshot?: FrozenCompactionTurnSnapshot | null;
+      turnRef?: ActiveTurnTiming | null;
+      expectedEpoch?: number;
     }
   ): Promise<void> {
     const prev = state.compactScanChain ?? Promise.resolve();
@@ -4964,11 +5604,14 @@ export class SessionManager {
       fallbackUserMsgId: string;
       turnDurationMs?: number;
       cancelledOrErrored: boolean;
+      turnSnapshot?: FrozenCompactionTurnSnapshot | null;
+      turnRef?: ActiveTurnTiming | null;
+      expectedEpoch?: number;
     }
   ): Promise<void> {
     return this.enqueueCompactionScan(state, {
       ...opts,
-      compactDurationMs: state.activeTurn?.compactDurationMs,
+      compactDurationMs: opts.turnSnapshot?.compactDurationMs ?? opts.turnRef?.compactDurationMs ?? state.activeTurn?.compactDurationMs,
       midTurn: false,
     });
   }
@@ -4981,23 +5624,29 @@ export class SessionManager {
       compactDurationMs?: number;
       cancelledOrErrored: boolean;
       midTurn?: boolean;
+      triggeredByUsageDrop?: boolean;
+      turnSnapshot?: FrozenCompactionTurnSnapshot | null;
+      turnRef?: ActiveTurnTiming | null;
+      expectedEpoch?: number;
     }
   ): Promise<void> {
     if (this.sessions.get(state.sessionId) !== state) return;
-    const turn = state.activeTurn;
-    const isManualCompact = Boolean(turn?.compactUserMessageId);
-    const isPureManualCompact = Boolean(turn?.isPureManualCompact);
+    if (opts.expectedEpoch !== undefined && (state.turnEpoch ?? 0) !== opts.expectedEpoch) return;
+
+    const scopedTurn = opts.turnRef ?? state.activeTurn;
+    const snap = opts.turnSnapshot ?? this.buildCompactionTurnSnapshot(state, scopedTurn);
+    const isManualCompact = Boolean(snap?.compactUserMessageId);
+    const isPureManualCompact = Boolean(snap?.isPureManualCompact);
     const isMidTurn = Boolean(opts.midTurn);
     const anchorUserMsgId =
       isMidTurn && !isManualCompact
         ? null
-        : turn?.compactUserMessageId || turn?.userMessageIds[0] || opts.fallbackUserMsgId;
-    const hasAssistantReply = Boolean(
-      turn?.assistantMessageIds.some((id) => {
-        const m = state.messages.find((x) => x.id === id);
-        return Boolean(m && m.blocks.length > 0);
-      })
-    );
+        : snap?.compactUserMessageId || snap?.userMessageIds[0] || opts.fallbackUserMsgId;
+    const hasAssistantReply = Boolean(snap?.hasAssistantReply);
+    const currentUserTurnIndex =
+      snap && snap.userTurnIndices.length > 0
+        ? snap.userTurnIndices[snap.userTurnIndices.length - 1]
+        : Math.max(0, state.messages.filter((m) => m.role === 'user').length - 1);
 
     if (!state.seenCheckpointStepIndices) {
       state.seenCheckpointStepIndices = new Set();
@@ -5006,18 +5655,25 @@ export class SessionManager {
     const scanNewCheckpoints = async (): Promise<{
       fresh: TranscriptCheckpointRecord[];
       trailingCompactPending: boolean;
+      lastUserTurnIndex: number;
+      hasTranscriptActivity: boolean;
     }> => {
       if (!SESSION_UUID_RE.test(state.sessionId)) {
-        return { fresh: [], trailingCompactPending: false };
+        return { fresh: [], trailingCompactPending: false, lastUserTurnIndex: -1, hasTranscriptActivity: false };
       }
       const transcriptPath = findSessionTranscriptPath(this.brainRoots, state.sessionId);
       if (!transcriptPath) {
-        return { fresh: [], trailingCompactPending: false };
+        return { fresh: [], trailingCompactPending: false, lastUserTurnIndex: -1, hasTranscriptActivity: false };
       }
       const res = await readTranscriptTailCheckpoints(transcriptPath, state.transcriptCursor ?? null);
       state.transcriptCursor = res.cursor;
       const fresh = res.checkpoints.filter((cp) => !state.seenCheckpointStepIndices!.has(cp.stepIndex));
-      return { fresh, trailingCompactPending: res.trailingCompactPending };
+      return {
+        fresh,
+        trailingCompactPending: res.trailingCompactPending,
+        lastUserTurnIndex: res.cursor.lastUserTurnIndex,
+        hasTranscriptActivity: res.cursor.byteOffset > 0 && res.cursor.seenUserTurns > 0,
+      };
     };
 
     let detected = await scanNewCheckpoints();
@@ -5028,8 +5684,8 @@ export class SessionManager {
         }
         if (
           this.sessions.get(state.sessionId) !== state ||
-          state.activeTurn?.wasCancelled ||
-          state.activeTurn?.hadError
+          (opts.expectedEpoch !== undefined && (state.turnEpoch ?? 0) !== opts.expectedEpoch) ||
+          (isMidTurn && (scopedTurn?.wasCancelled || scopedTurn?.hadError))
         ) {
           return;
         }
@@ -5038,18 +5694,26 @@ export class SessionManager {
       }
     }
 
-    if (this.sessions.get(state.sessionId) !== state) return;
+    if (
+      this.sessions.get(state.sessionId) !== state ||
+      (opts.expectedEpoch !== undefined && (state.turnEpoch ?? 0) !== opts.expectedEpoch)
+    ) {
+      return;
+    }
 
     let emittedAny = false;
     let shouldMarkUsageStale = false;
+    let lastEmittedHasPostCompactUsage = false;
     if (detected.fresh.length > 0) {
       let remainingManualCount = detected.fresh.filter((cp) => cp.trigger === 'manual').length;
       for (const cp of detected.fresh) {
         state.seenCheckpointStepIndices.add(cp.stepIndex);
         if (cp.trigger === 'manual') {
+          const belongsToEarlierTurn =
+            detected.lastUserTurnIndex >= 0 && cp.afterUserTurnIndex < detected.lastUserTurnIndex;
           const canReconcileFallback =
             Boolean(state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) &&
-            (!isManualCompact || remainingManualCount > 1);
+            (belongsToEarlierTurn || !isManualCompact || remainingManualCount > 1);
           remainingManualCount -= 1;
           if (canReconcileFallback) {
             const reconciled = state.pendingFallbackCompacts!.shift()!;
@@ -5057,7 +5721,7 @@ export class SessionManager {
             const existingBlock = existingFallback?.blocks.find(
               (b): b is Extract<ChatBlock, { kind: 'compaction' }> => b.kind === 'compaction'
             );
-            if (existingBlock) {
+            if (existingFallback && existingBlock) {
               existingBlock.compaction = {
                 ...existingBlock.compaction,
                 stepIndex: cp.stepIndex,
@@ -5068,8 +5732,22 @@ export class SessionManager {
                 ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
                 ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
               };
+              if (cp.timestamp) {
+                existingFallback.timestamp = cp.timestamp;
+              }
               state.stateVersion += 1;
               this.recordSessionStateVersion(state.sessionId, state.stateVersion);
+              this.broadcastSession(state, {
+                type: 'session_delta',
+                sessionId: state.sessionId,
+                patch: {
+                  kind: 'compaction_update',
+                  messageId: existingFallback.id,
+                  blockId: existingBlock.id,
+                  compaction: { ...existingBlock.compaction },
+                  ...(existingFallback.timestamp ? { timestamp: existingFallback.timestamp } : {}),
+                },
+              });
             }
             continue;
           }
@@ -5083,9 +5761,18 @@ export class SessionManager {
               ? opts.turnDurationMs
               : undefined
           : undefined;
+        const usageBelowBefore =
+          Boolean(state.usage && state.usage.used > 0) &&
+          !(cp.beforeTokens !== undefined && state.usage!.used >= cp.beforeTokens);
+        const hasPostCompactUsageFromLive = isOpeningManualCp
+          ? Boolean(
+              (scopedTurn?.hadUsageUpdateSinceCompact || snap?.hadUsageUpdateSinceCompact) &&
+                usageBelowBefore
+            )
+          : Boolean(opts.triggeredByUsageDrop && usageBelowBefore);
+        const hasPostCompactUsage = cp.afterTokens !== undefined || hasPostCompactUsageFromLive;
         const effectiveAfterTokens =
-          cp.afterTokens ??
-          (turn?.hadUsageUpdate && state.usage && state.usage.used > 0 ? state.usage.used : undefined);
+          cp.afterTokens ?? (hasPostCompactUsageFromLive && state.usage ? state.usage.used : undefined);
         const info: CompactionInfo = {
           stepIndex: cp.stepIndex,
           trigger: isOpeningManualCp ? 'manual' : cp.trigger,
@@ -5100,14 +5787,16 @@ export class SessionManager {
         const msg = buildCompactionMessageFromInfo(info, `msg_compact_${cp.stepIndex}`, `blk_compact_${cp.stepIndex}`);
         if (this.insertCompactionMessageInState(state, msg, effectiveAnchorId)) {
           emittedAny = true;
+          lastEmittedHasPostCompactUsage = hasPostCompactUsage;
         }
       }
-      if (emittedAny && (!hasAssistantReply || (!turn?.hadUsageUpdate && detected.trailingCompactPending))) {
+      if (emittedAny && (!hasAssistantReply || (detected.trailingCompactPending && !lastEmittedHasPostCompactUsage))) {
         shouldMarkUsageStale = true;
       }
     } else if (!isMidTurn && isPureManualCompact && !hasAssistantReply && !opts.cancelledOrErrored && anchorUserMsgId) {
       // Fail-safe fallback when transcript.jsonl is unavailable or delayed beyond retry budget
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const suffix = crypto.randomBytes(4).toString('hex');
       const info: CompactionInfo = {
         trigger: 'manual',
@@ -5120,9 +5809,26 @@ export class SessionManager {
         if (!state.pendingFallbackCompacts) {
           state.pendingFallbackCompacts = [];
         }
-        state.pendingFallbackCompacts.push({ messageId: msg.id, userMessageId: anchorUserMsgId });
+        state.pendingFallbackCompacts.push({
+          messageId: msg.id,
+          userMessageId: anchorUserMsgId,
+          userTurnIndex: currentUserTurnIndex,
+          createdAtMs: nowMs,
+        });
       }
       shouldMarkUsageStale = true;
+    }
+
+    // Evict stale unresolved fallback placeholders (e.g. `/compact` on an empty session that never writes a CHECKPOINT)
+    if (!isMidTurn && state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) {
+      const nowMs = Date.now();
+      const FALLBACK_TTL_MS = 5 * 60 * 1000;
+      state.pendingFallbackCompacts = state.pendingFallbackCompacts.filter((entry) => {
+        if (nowMs - entry.createdAtMs > FALLBACK_TTL_MS) return false;
+        if (currentUserTurnIndex - entry.userTurnIndex > 2) return false;
+        if (detected.hasTranscriptActivity && currentUserTurnIndex > entry.userTurnIndex) return false;
+        return true;
+      });
     }
 
     if (emittedAny && shouldMarkUsageStale) {
@@ -5158,6 +5864,8 @@ export class SessionManager {
       activeTurn: null,
       stateVersion,
       activePromptCount: 0,
+      activePromptTokens: new Set(),
+      turnEpoch: 0,
       isReplaying: false,
       silentRehydrate: false,
       pendingLocalPromptTexts: [],
@@ -5812,22 +6520,26 @@ function findSessionTranscriptPath(brainRoots: readonly string[], sessionId: str
   return null;
 }
 
-async function readCompleteLinesFromOffset(
+async function streamCompleteLinesFromOffset(
   filePath: string,
   startOffset: number,
-  expectedIno?: number
-): Promise<{ lines: string[]; nextByteOffset: number; ino: number; resetFromStart: boolean }> {
+  expectedIno: number | undefined,
+  onLine: (line: string) => void,
+  onReset?: () => void
+): Promise<{ nextByteOffset: number; ino: number; resetFromStart: boolean }> {
   const fh = await fsp.open(filePath, 'r');
   try {
     const st = await fh.stat();
     const resetFromStart =
       startOffset > 0 && (st.size < startOffset || (expectedIno !== undefined && st.ino !== expectedIno));
+    if (resetFromStart) {
+      onReset?.();
+    }
     const effectiveStart = resetFromStart ? 0 : Math.max(0, startOffset);
     if (st.size <= effectiveStart) {
-      return { lines: [], nextByteOffset: effectiveStart, ino: st.ino, resetFromStart };
+      return { nextByteOffset: effectiveStart, ino: st.ino, resetFromStart };
     }
 
-    const lines: string[] = [];
     const chunkBuf = Buffer.allocUnsafe(64 * 1024);
     let pos = effectiveStart;
     let carry: Buffer = Buffer.alloc(0);
@@ -5849,7 +6561,7 @@ async function readCompleteLinesFromOffset(
         if (lineEnd > lineStart && combined[lineEnd - 1] === 0x0d) {
           lineEnd -= 1;
         }
-        lines.push(combined.subarray(lineStart, lineEnd).toString('utf8'));
+        onLine(combined.subarray(lineStart, lineEnd).toString('utf8'));
         consumedBytes += nlIdx + 1 - lineStart;
         lineStart = nlIdx + 1;
       }
@@ -5857,7 +6569,6 @@ async function readCompleteLinesFromOffset(
     }
 
     return {
-      lines,
       nextByteOffset: effectiveStart + consumedBytes,
       ino: st.ino,
       resetFromStart,
@@ -5936,35 +6647,44 @@ export function findReverseBlockSplitIndex(
   return splitIdx;
 }
 
-function parseTranscriptLines(
-  lines: readonly string[],
-  initialCursor?: Partial<TranscriptTailCursor> | null
-): {
-  turns: TranscriptTimingRecord[];
-  checkpoints: TranscriptCheckpointRecord[];
-  trailingCompactPending: boolean;
-  state: Omit<TranscriptTailCursor, 'path' | 'byteOffset' | 'ino'>;
-} {
-  const turns: TranscriptTimingRecord[] = [];
-  const checkpoints: TranscriptCheckpointRecord[] = [];
-  let seenUserTurns = initialCursor?.seenUserTurns ?? 0;
-  let lastUserTurnIndex = initialCursor?.lastUserTurnIndex ?? -1;
-  let lastUserWasCompact = initialCursor?.lastUserWasCompact ?? false;
-  let hadPlannerSinceLastUser = initialCursor?.hadPlannerSinceLastUser ?? false;
-  let lastCheckpointStepIndex = initialCursor?.lastCheckpointStepIndex ?? null;
-  let turnBlocksSinceLastUser = cloneBlockCounts(initialCursor?.turnBlocksSinceLastUser);
+function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor> | null) {
+  let turns: TranscriptTimingRecord[] = [];
+  let checkpoints: TranscriptCheckpointRecord[] = [];
+  let seenUserTurns = 0;
+  let lastUserTurnIndex = -1;
+  let lastUserWasCompact = false;
+  let hadPlannerSinceLastUser = false;
+  let lastCheckpointStepIndex: number | null = null;
+  let turnBlocksSinceLastUser = emptyBlockCounts();
   let currentTurnCheckpoints: TranscriptCheckpointRecord[] = [];
   let pendingCheckpoint: TranscriptCheckpointRecord | null = null;
   let trailingCompactPending = false;
   let current: TranscriptTimingRecord | null = null;
 
-  for (const line of lines) {
-    if (!line) continue;
+  const reset = (cursor?: Partial<TranscriptTailCursor> | null) => {
+    turns = [];
+    checkpoints = [];
+    seenUserTurns = cursor?.seenUserTurns ?? 0;
+    lastUserTurnIndex = cursor?.lastUserTurnIndex ?? -1;
+    lastUserWasCompact = cursor?.lastUserWasCompact ?? false;
+    hadPlannerSinceLastUser = cursor?.hadPlannerSinceLastUser ?? false;
+    lastCheckpointStepIndex = cursor?.lastCheckpointStepIndex ?? null;
+    turnBlocksSinceLastUser = cloneBlockCounts(cursor?.turnBlocksSinceLastUser);
+    currentTurnCheckpoints = [];
+    pendingCheckpoint = null;
+    trailingCompactPending = false;
+    current = null;
+  };
+
+  reset(initialCursor);
+
+  const pushLine = (line: string) => {
+    if (!line) return;
     // Fast substring pre-filter skips bulky GENERIC tool-output lines without JSON.parse
     const isUserLine = line.includes('"USER_INPUT"');
     const isPlannerLine = !isUserLine && line.includes('"PLANNER_RESPONSE"');
     const isCheckpointLine = !isUserLine && !isPlannerLine && line.includes('"CHECKPOINT"');
-    if (!isUserLine && !isPlannerLine && !isCheckpointLine) continue;
+    if (!isUserLine && !isPlannerLine && !isCheckpointLine) return;
 
     let parsed: {
       type?: string;
@@ -5982,13 +6702,13 @@ function parseTranscriptLines(
     try {
       parsed = JSON.parse(line) as typeof parsed;
     } catch {
-      continue;
+      return;
     }
 
     if (parsed.type === 'USER_INPUT' && typeof parsed.content === 'string') {
       const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
       const isExplicit = parsed.source === 'USER_EXPLICIT' || hasRequestTag;
-      if (!isExplicit) continue;
+      if (!isExplicit) return;
       const turnIdx = seenUserTurns;
       seenUserTurns += 1;
       lastUserTurnIndex = turnIdx;
@@ -6000,7 +6720,7 @@ function parseTranscriptLines(
       currentTurnCheckpoints = [];
       if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
         current = null;
-        continue;
+        return;
       }
       current = {
         userTurnIndex: turnIdx,
@@ -6010,7 +6730,7 @@ function parseTranscriptLines(
       };
       turns.push(current);
     } else if (parsed.type === 'CHECKPOINT' && parsed.status === 'DONE') {
-      if (typeof parsed.step_index !== 'number' || !Number.isFinite(parsed.step_index)) continue;
+      if (typeof parsed.step_index !== 'number' || !Number.isFinite(parsed.step_index)) return;
       const stepIndex = Math.floor(parsed.step_index);
       const rawSteps =
         lastCheckpointStepIndex !== null ? stepIndex - lastCheckpointStepIndex : stepIndex;
@@ -6067,9 +6787,9 @@ function parseTranscriptLines(
         }
       }
     }
-  }
+  };
 
-  return {
+  const finish = () => ({
     turns,
     checkpoints,
     trailingCompactPending,
@@ -6081,12 +6801,21 @@ function parseTranscriptLines(
       lastUserTurnIndex,
       turnBlocksSinceLastUser: cloneBlockCounts(turnBlocksSinceLastUser),
     },
-  };
+  });
+
+  return { pushLine, reset, finish };
 }
 
 export async function extractTranscriptRecords(transcriptPath: string): Promise<TranscriptExtractionResult> {
-  const { lines, nextByteOffset, ino } = await readCompleteLinesFromOffset(transcriptPath, 0);
-  const parsed = parseTranscriptLines(lines);
+  const parser = createTranscriptLineParser(null);
+  const { nextByteOffset, ino } = await streamCompleteLinesFromOffset(
+    transcriptPath,
+    0,
+    undefined,
+    (line) => parser.pushLine(line),
+    () => parser.reset(null)
+  );
+  const parsed = parser.finish();
   return {
     turns: parsed.turns,
     checkpoints: parsed.checkpoints,
@@ -6107,13 +6836,15 @@ export async function readTranscriptTailCheckpoints(
   const sameFile = Boolean(prevCursor && prevCursor.path === transcriptPath);
   const startOffset = sameFile && prevCursor ? prevCursor.byteOffset : 0;
   const expectedIno = sameFile && prevCursor ? prevCursor.ino : undefined;
-  const { lines, nextByteOffset, ino, resetFromStart } = await readCompleteLinesFromOffset(
+  const parser = createTranscriptLineParser(sameFile ? prevCursor : null);
+  const { nextByteOffset, ino } = await streamCompleteLinesFromOffset(
     transcriptPath,
     startOffset,
-    expectedIno
+    expectedIno,
+    (line) => parser.pushLine(line),
+    () => parser.reset(null)
   );
-  const baseState = sameFile && !resetFromStart ? prevCursor : null;
-  const parsed = parseTranscriptLines(lines, baseState);
+  const parsed = parser.finish();
   return {
     checkpoints: parsed.checkpoints,
     trailingCompactPending: parsed.trailingCompactPending,

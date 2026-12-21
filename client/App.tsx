@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { AlertCircle, CheckCircle2, GitFork, Loader2, ShieldAlert, X } from 'lucide-react';
 import {
-  classifyMediaKind,
   type AppearanceConfig,
   type ColorModePreference,
   type FilePreviewRequest,
@@ -28,7 +27,6 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
-import { api } from './lib/api';
 import { copyText } from './lib/clipboard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { toDisplayRelativePath } from './lib/fileLinks';
@@ -39,6 +37,7 @@ import {
   readStoredWorkspacePanelTab,
   readStoredWorkspacePanelWide,
   resolvePlanToggleTarget,
+  resolveWorkspaceLightboxTarget,
   writeStoredWorkspacePanelTab,
   writeStoredWorkspacePanelWide,
   type LocalExtraSlashAction,
@@ -173,6 +172,34 @@ export default function App() {
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
+  const previewImageRef = useRef<ImagePreviewTarget | null>(null);
+  const deferredRevokeBlobUrlsRef = useRef<Set<string>>(new Set());
+  const setPreviewImageSync = React.useCallback((next: ImagePreviewTarget | null) => {
+    const prevSrc = previewImageRef.current?.src;
+    previewImageRef.current = next;
+    setPreviewImage(next);
+    if (prevSrc && prevSrc !== next?.src && deferredRevokeBlobUrlsRef.current.has(prevSrc)) {
+      deferredRevokeBlobUrlsRef.current.delete(prevSrc);
+      URL.revokeObjectURL(prevSrc);
+    }
+  }, []);
+  const scheduleRevokeBlobUrl = React.useCallback((url: string) => {
+    if (!url || !url.startsWith('blob:')) return;
+    if (previewImageRef.current?.src === url) {
+      deferredRevokeBlobUrlsRef.current.add(url);
+      return;
+    }
+    URL.revokeObjectURL(url);
+  }, []);
+  useEffect(() => {
+    const deferred = deferredRevokeBlobUrlsRef.current;
+    return () => {
+      for (const url of deferred) {
+        URL.revokeObjectURL(url);
+      }
+      deferred.clear();
+    };
+  }, []);
   const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
   const [safeThemeMode, setSafeThemeMode] = useState<boolean>(() => isSafeThemeMode());
@@ -190,7 +217,11 @@ export default function App() {
   const fileReturnFlashTimerRef = useRef<number | null>(null);
   const currentActiveCwd = ui.activeSession?.cwd || ui.selectedWorkspace || '';
   useEffect(() => {
+    const prevCwd = activeCwdRef.current;
     activeCwdRef.current = currentActiveCwd;
+    if (prevCwd && prevCwd !== currentActiveCwd) {
+      setGitTargetFile(null);
+    }
   }, [currentActiveCwd]);
 
   const clearFileReturnFlash = React.useCallback(() => {
@@ -238,30 +269,23 @@ export default function App() {
     (target: ImagePreviewTarget, sourceEl?: HTMLElement) => {
       clearFileReturnFlash();
       imageReturnTargetRef.current = sourceEl ?? null;
-      setPreviewImage(target);
+      setPreviewImageSync(target);
     },
-    [clearFileReturnFlash]
+    [clearFileReturnFlash, setPreviewImageSync]
   );
 
   const openFilePreview = React.useCallback(
     (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
       const effectiveCwd = req.cwd || activeCwdRef.current || undefined;
       if (!req.localContent && !req.attachmentId && !req.startLine) {
-        const mediaKind = classifyMediaKind(undefined, req.path);
-        if (mediaKind) {
-          const mediaUrl = api.getWorkspaceMediaUrl(req.path, effectiveCwd);
-          const downloadUrl = api.getWorkspaceMediaUrl(req.path, effectiveCwd, true);
-          openImagePreview(
-            {
-              kind: mediaKind,
-              src: mediaUrl,
-              name: toDisplayRelativePath(req.path, effectiveCwd),
-              copyPath: req.path,
-              downloadUrl,
-              openInNewTabUrl: mediaUrl,
-            },
-            sourceEl
-          );
+        const lightboxTarget = resolveWorkspaceLightboxTarget({
+          path: req.path,
+          cwd: effectiveCwd,
+          name: toDisplayRelativePath(req.path, effectiveCwd),
+          copyPath: req.path,
+        });
+        if (lightboxTarget) {
+          openImagePreview(lightboxTarget, sourceEl);
           return;
         }
       }
@@ -325,9 +349,9 @@ export default function App() {
       if (tab === 'git') {
         const cwd = activeCwdRef.current;
         if (cwd) void refreshGitStatus(cwd);
-        if (opts?.query) {
+        if (opts && 'query' in opts) {
           gitTargetSeqRef.current += 1;
-          setGitTargetFile({ path: opts.query, seq: gitTargetSeqRef.current });
+          setGitTargetFile({ path: opts.query || null, seq: gitTargetSeqRef.current });
         }
       }
       setWorkspacePanelSync(true, tab);
@@ -429,11 +453,11 @@ export default function App() {
     triggerReturnFlash(targetEl, 180);
   }, [triggerReturnFlash]);
   const closeImagePreview = React.useCallback(() => {
-    setPreviewImage(null);
+    setPreviewImageSync(null);
     const targetEl = imageReturnTargetRef.current;
     imageReturnTargetRef.current = null;
     triggerReturnFlash(targetEl, 60);
-  }, [triggerReturnFlash]);
+  }, [setPreviewImageSync, triggerReturnFlash]);
   const [localAppearance, setLocalAppearance] = useState<LocalAppearancePrefs>(readLocalAppearancePrefs);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
   const [wsCurtainFx, setWsCurtainFx] = useState<{
@@ -929,9 +953,17 @@ export default function App() {
   useEffect(() => {
     if (!ui.authenticated) {
       setSnippetsModalOpen(false);
+      setAppearanceModalOpen(false);
+      setSidebarOpen(false);
+      setPreviewImageSync(null);
+      setFilePreviewReq(null);
+      setFileDrawerMounted(false);
+      setGitTargetFile(null);
+      fileReturnTargetRef.current = null;
+      imageReturnTargetRef.current = null;
       setWorkspacePanelSync(false);
     }
-  }, [ui.authenticated, setWorkspacePanelSync]);
+  }, [ui.authenticated, setPreviewImageSync, setWorkspacePanelSync]);
 
   const activeSessionId = ui.activeSession?.sessionId || null;
   const parentHasCompletedTurn = useMemo(
@@ -1221,8 +1253,8 @@ export default function App() {
   const forkActiveUiSession = ui.forkActiveSession;
   const promoteSideChatUi = ui.promoteSideChatToMain;
 
-  const handleForkSession = React.useCallback(
-    async (opts?: { messageId?: string; initialPrompt?: string }): Promise<boolean> => {
+  const handleForkSessionDetailed = React.useCallback(
+    async (opts?: { messageId?: string; initialPrompt?: string }): Promise<{ ok: boolean; followUpSent?: boolean }> => {
       const res = await forkActiveUiSession({
         messageId: opts?.messageId,
         initialPrompt: opts?.initialPrompt,
@@ -1233,9 +1265,27 @@ export default function App() {
           });
         },
       });
-      return res.ok;
+      return { ok: res.ok, followUpSent: res.followUpSent };
     },
     [forkActiveUiSession, runWorkspaceVisualTransition]
+  );
+
+  const handleForkSession = React.useCallback(
+    async (opts?: { messageId?: string; initialPrompt?: string }): Promise<boolean> => {
+      const res = await handleForkSessionDetailed(opts);
+      return res.ok;
+    },
+    [handleForkSessionDetailed]
+  );
+
+  const handleForkFromMessage = React.useCallback(
+    (acpMessageId: string) => handleForkSession({ messageId: acpMessageId }),
+    [handleForkSession]
+  );
+
+  const handleForkFromComposer = React.useCallback(
+    (initialPrompt?: string) => handleForkSessionDetailed({ initialPrompt }),
+    [handleForkSessionDetailed]
   );
 
   const handlePromoteSideChat = React.useCallback(() => {
@@ -1675,43 +1725,57 @@ export default function App() {
                 isGitRepo={Boolean(ui.gitStatus?.isRepo)}
                 onOpenGitDiff={openGitDrawer}
                 forkingSession={ui.forkingSession}
-                onForkFromMessage={(acpMessageId) => handleForkSession({ messageId: acpMessageId })}
+                onForkFromMessage={handleForkFromMessage}
               />
             </div>
 
-            <PermissionBar
-              currentSessionId={ui.activeSession?.sessionId || null}
-              allPermissions={
-                workspacePanelOpen && workspacePanelTab === 'sidechat' && ui.sideChatSession
-                  ? ui.globalPermissions.filter((p) => p.sessionId !== ui.sideChatSession?.sessionId)
-                  : ui.globalPermissions
-              }
-              onRespond={ui.respondPermission}
-              onJumpToSession={(sid) => {
-                if (ui.sideChatBinding?.sideSessionId === sid) {
-                  openWorkspacePanel('sidechat');
-                } else {
-                  handleOpenSession(sid);
-                }
-              }}
-            />
+            {(() => {
+              const activeVisibleSideChatId =
+                workspacePanelOpen &&
+                workspacePanelTab === 'sidechat' &&
+                ui.sideChatSession &&
+                ui.sideChatBinding?.sideSessionId === ui.sideChatSession.sessionId &&
+                ui.sideChatSession.sessionId !== ui.activeSession?.sessionId
+                  ? ui.sideChatSession.sessionId
+                  : null;
+              return (
+                <>
+                  <PermissionBar
+                    currentSessionId={ui.activeSession?.sessionId || null}
+                    allPermissions={
+                      activeVisibleSideChatId
+                        ? ui.globalPermissions.filter((p) => p.sessionId !== activeVisibleSideChatId)
+                        : ui.globalPermissions
+                    }
+                    onRespond={ui.respondPermission}
+                    onJumpToSession={(sid) => {
+                      if (ui.sideChatBinding?.sideSessionId === sid) {
+                        openWorkspacePanel('sidechat');
+                      } else {
+                        handleOpenSession(sid);
+                      }
+                    }}
+                  />
 
-            <ElicitationBar
-              currentSessionId={ui.activeSession?.sessionId || null}
-              allElicitations={
-                workspacePanelOpen && workspacePanelTab === 'sidechat' && ui.sideChatSession
-                  ? ui.globalElicitations.filter((e) => e.sessionId !== ui.sideChatSession?.sessionId)
-                  : ui.globalElicitations
-              }
-              onRespond={ui.respondElicitation}
-              onJumpToSession={(sid) => {
-                if (ui.sideChatBinding?.sideSessionId === sid) {
-                  openWorkspacePanel('sidechat');
-                } else {
-                  handleOpenSession(sid);
-                }
-              }}
-            />
+                  <ElicitationBar
+                    currentSessionId={ui.activeSession?.sessionId || null}
+                    allElicitations={
+                      activeVisibleSideChatId
+                        ? ui.globalElicitations.filter((e) => e.sessionId !== activeVisibleSideChatId)
+                        : ui.globalElicitations
+                    }
+                    onRespond={ui.respondElicitation}
+                    onJumpToSession={(sid) => {
+                      if (ui.sideChatBinding?.sideSessionId === sid) {
+                        openWorkspacePanel('sidechat');
+                      } else {
+                        handleOpenSession(sid);
+                      }
+                    }}
+                  />
+                </>
+              );
+            })()}
 
             <Composer
               sessionId={ui.activeSession?.sessionId || null}
@@ -1734,10 +1798,11 @@ export default function App() {
               onSetConfig={ui.setConfigOption}
               onSetMode={ui.setMode}
               onOpenResume={handleOpenResume}
-              onForkSession={(initialPrompt) => handleForkSession({ initialPrompt })}
+              onForkSession={handleForkFromComposer}
               onOpenWorkspacePanel={openWorkspacePanel}
               onLocalSlashAction={handleLocalSlashAction}
               onPreviewImage={openImagePreview}
+              onRevokePreviewUrl={scheduleRevokeBlobUrl}
               onOpenFile={openFilePreview}
               onError={ui.showError}
               inputRef={composerInputRef}

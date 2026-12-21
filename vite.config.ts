@@ -11,19 +11,32 @@ const pdfjsRoot = path.dirname(pdfjsPkgPath);
 const pdfjsVersion =
   (JSON.parse(fs.readFileSync(pdfjsPkgPath, 'utf8')) as { version?: string }).version || '0';
 const pdfjsAssetBase = `/assets/pdfjs-${pdfjsVersion}`;
+const ALLOWED_PDFJS_WASM_JS_FALLBACKS = new Set([
+  'wasm/jbig2_nowasm_fallback.js',
+  'wasm/openjpeg_nowasm_fallback.js',
+]);
+
+function isAllowedPdfJsAssetRel(relPosix: string): boolean {
+  if (!relPosix || relPosix.startsWith('..') || path.isAbsolute(relPosix)) return false;
+  if (relPosix.startsWith('cmaps/') || relPosix.startsWith('standard_fonts/')) return true;
+  return ALLOWED_PDFJS_WASM_JS_FALLBACKS.has(relPosix);
+}
 
 function emitPdfJsAssetsPlugin(): Plugin {
   let outDir = path.resolve(__dirname, 'dist/client');
   let isBuild = false;
+  let devMountBase = pdfjsAssetBase;
 
   return {
     name: 'agy-emit-pdfjs-assets',
     configResolved(resolved) {
       outDir = resolved.build.outDir;
       isBuild = resolved.command === 'build';
+      const normalizedBase = (resolved.base || '/').replace(/\/+$/, '');
+      devMountBase = `${normalizedBase}/assets/pdfjs-${pdfjsVersion}`;
     },
     configureServer(server) {
-      server.middlewares.use(pdfjsAssetBase, (req, res, next) => {
+      server.middlewares.use(devMountBase, (req, res, next) => {
         const rawUrl = (req.url || '').split('?')[0];
         let decoded: string;
         try {
@@ -36,12 +49,7 @@ function emitPdfJsAssetsPlugin(): Plugin {
         const rel = decoded.replace(/^\/+/, '');
         const target = path.resolve(pdfjsRoot, rel);
         const relCheck = path.relative(pdfjsRoot, target).replace(/\\/g, '/');
-        if (
-          !relCheck ||
-          relCheck.startsWith('..') ||
-          path.isAbsolute(relCheck) ||
-          (!relCheck.startsWith('cmaps/') && !relCheck.startsWith('standard_fonts/'))
-        ) {
+        if (!isAllowedPdfJsAssetRel(relCheck)) {
           res.statusCode = 403;
           res.end('Forbidden');
           return;
@@ -51,7 +59,12 @@ function emitPdfJsAssetsPlugin(): Plugin {
           return;
         }
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader(
+          'Content-Type',
+          relCheck.endsWith('.js') || relCheck.endsWith('.mjs')
+            ? 'text/javascript; charset=utf-8'
+            : 'application/octet-stream'
+        );
         fs.createReadStream(target).pipe(res);
       });
     },
@@ -64,6 +77,14 @@ function emitPdfJsAssetsPlugin(): Plugin {
         if (!fs.existsSync(src)) continue;
         fs.mkdirSync(dst, { recursive: true });
         fs.cpSync(src, dst, { recursive: true, force: true });
+      }
+      // Copy pure-JS fallback decoders used by pdfjs-dist v6 when `useWasm: false` (JBIG2 / JPEG2000 PDFs)
+      const wasmDst = path.join(targetBase, 'wasm');
+      for (const relFile of ALLOWED_PDFJS_WASM_JS_FALLBACKS) {
+        const srcFile = path.join(pdfjsRoot, relFile);
+        if (!fs.existsSync(srcFile)) continue;
+        fs.mkdirSync(wasmDst, { recursive: true });
+        fs.copyFileSync(srcFile, path.join(targetBase, relFile));
       }
     },
   };

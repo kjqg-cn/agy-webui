@@ -588,6 +588,31 @@ export interface AssistantTurnChangeBucket {
  * compaction dividers) so file change summaries render once at the bottom of the turn's final
  * assistant message instead of repeating before and after mid-turn compactions.
  */
+interface BlockConcatTrieNode {
+  children: WeakMap<readonly ChatBlock[], BlockConcatTrieNode>;
+  combined?: readonly ChatBlock[];
+}
+
+const priorBlocksConcatTrie: BlockConcatTrieNode = { children: new WeakMap() };
+
+function stableConcatPriorBlocks(groups: readonly (readonly ChatBlock[])[]): readonly ChatBlock[] {
+  if (groups.length === 0) return [];
+  if (groups.length === 1) return groups[0];
+  let node = priorBlocksConcatTrie;
+  for (const group of groups) {
+    let next = node.children.get(group);
+    if (!next) {
+      next = { children: new WeakMap() };
+      node.children.set(group, next);
+    }
+    node = next;
+  }
+  if (!node.combined) {
+    node.combined = groups.flat();
+  }
+  return node.combined;
+}
+
 export function resolveAssistantTurnChangeBuckets(
   messages: readonly ChatMessage[]
 ): Map<string, AssistantTurnChangeBucket> {
@@ -603,10 +628,11 @@ export function resolveAssistantTurnChangeBuckets(
       buckets.set(turnAssistants[i].id, { suppress: true });
     }
     const finalMsg = turnAssistants[turnAssistants.length - 1];
-    const priorBlocks =
-      turnAssistants.length === 2
-        ? turnAssistants[0].blocks
-        : turnAssistants.slice(0, -1).flatMap((m) => m.blocks);
+    const priorGroups: Array<readonly ChatBlock[]> = [];
+    for (let i = 0; i < turnAssistants.length - 1; i += 1) {
+      priorGroups.push(turnAssistants[i].blocks);
+    }
+    const priorBlocks = stableConcatPriorBlocks(priorGroups);
     buckets.set(finalMsg.id, { suppress: false, priorBlocks });
     turnAssistants = [];
   };

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -9,6 +9,7 @@ import {
   FileVideo,
   Layers,
   Loader2,
+  RotateCcw,
   X,
   ZoomIn,
   ZoomOut,
@@ -28,6 +29,85 @@ import {
 } from '../lib/mediaPreview';
 
 const PdfCanvasViewer = lazy(() => import('./PdfCanvasViewer'));
+
+interface PdfErrorBoundaryProps {
+  resetKey: string;
+  openTabHref?: string;
+  downloadHref: string;
+  name?: string;
+  children: React.ReactNode;
+}
+
+interface PdfErrorBoundaryState {
+  hasError: boolean;
+  retryCount: number;
+}
+
+class PdfViewerErrorBoundary extends Component<PdfErrorBoundaryProps, PdfErrorBoundaryState> {
+  state: PdfErrorBoundaryState = { hasError: false, retryCount: 0 };
+
+  static getDerivedStateFromError(): Partial<PdfErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: PdfErrorBoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, retryCount: 0 });
+    }
+  }
+
+  override render() {
+    if (!this.state.hasError) {
+      return <React.Fragment key={this.state.retryCount}>{this.props.children}</React.Fragment>;
+    }
+    return (
+      <div
+        data-pdf-error-boundary="true"
+        className="flex h-[84vh] w-[96vw] max-w-6xl flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-slate-900 px-6 text-center text-xs text-rose-200 shadow-2xl sm:w-[94vw]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex max-w-sm flex-col items-center gap-3">
+          <FileText className="h-7 w-7 text-rose-400" />
+          <div className="leading-relaxed">
+            内置 PDF 渲染组件加载失败（可能是网络波动或应用刚更新导致资源版本变更）。可尝试重试、新标签页打开或直接下载。
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState((s) => ({ hasError: false, retryCount: s.retryCount + 1 }))}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>重试加载</span>
+            </button>
+            {this.props.openTabHref && (
+              <a
+                href={this.props.openTabHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-white/10"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>新标签页打开</span>
+              </a>
+            )}
+            <a
+              href={this.props.downloadHref}
+              download={this.props.name || 'document.pdf'}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-white/10"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载 PDF</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export type LightboxMediaKind = 'image' | 'audio' | 'video' | 'pdf';
 
@@ -80,11 +160,15 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [imageScale, setImageScale] = useState(1);
   const [imageOffset, setImageOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [isInteracting, setIsInteracting] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [suppressTransition, setSuppressTransition] = useState(false);
   const [inlinePdfSupported, setInlinePdfSupported] = useState<boolean>(() => canRenderInlinePdfIframe());
   const [pdfCanvasAutoLoad, setPdfCanvasAutoLoad] = useState<boolean>(() => readPdfCanvasAutoLoadPref());
   const [rememberPdfCanvas, setRememberPdfCanvas] = useState(true);
   const [pdfViewMode, setPdfViewMode] = useState<'default' | 'canvas' | 'native'>('default');
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wheelTransitionTimerRef = useRef<number | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const transformRef = useRef<{ scale: number; offset: { x: number; y: number } }>({
@@ -132,7 +216,11 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   }, [onClose]);
 
   const applyImageTransform = useCallback(
-    (nextScale: number, nextOffset: { x: number; y: number }, interacting = false) => {
+    (
+      nextScale: number,
+      nextOffset: { x: number; y: number },
+      mode: 'animate' | 'drag' | 'wheel' = 'animate'
+    ) => {
       const clampedScale = clampImageScale(nextScale);
       const geo = geometryRef.current;
       const clampedOffset = clampImagePanOffset(
@@ -144,7 +232,24 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         geo.viewportHeight
       );
       transformRef.current = { scale: clampedScale, offset: clampedOffset };
-      setIsInteracting(interacting);
+      if (wheelTransitionTimerRef.current !== null) {
+        window.clearTimeout(wheelTransitionTimerRef.current);
+        wheelTransitionTimerRef.current = null;
+      }
+      if (mode === 'drag') {
+        setIsDragging(true);
+        setSuppressTransition(true);
+      } else if (mode === 'wheel') {
+        setIsDragging(false);
+        setSuppressTransition(true);
+        wheelTransitionTimerRef.current = window.setTimeout(() => {
+          wheelTransitionTimerRef.current = null;
+          setSuppressTransition(false);
+        }, 120);
+      } else {
+        setIsDragging(false);
+        setSuppressTransition(false);
+      }
       setImageScale(clampedScale);
       setImageOffset(clampedOffset);
     },
@@ -152,8 +257,13 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   );
 
   const resetImageTransform = useCallback(() => {
+    if (wheelTransitionTimerRef.current !== null) {
+      window.clearTimeout(wheelTransitionTimerRef.current);
+      wheelTransitionTimerRef.current = null;
+    }
     transformRef.current = { scale: 1, offset: { x: 0, y: 0 } };
-    setIsInteracting(false);
+    setIsDragging(false);
+    setSuppressTransition(false);
     setImageScale(1);
     setImageOffset({ x: 0, y: 0 });
   }, []);
@@ -174,7 +284,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         viewportWidth: geo.viewportWidth,
         viewportHeight: geo.viewportHeight,
       });
-      applyImageTransform(next.scale, next.offset, false);
+      applyImageTransform(next.scale, next.offset, 'animate');
     },
     [applyImageTransform]
   );
@@ -278,7 +388,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         viewportWidth: geo.viewportWidth,
         viewportHeight: geo.viewportHeight,
       });
-      applyImageTransform(next.scale, next.offset, true);
+      applyImageTransform(next.scale, next.offset, 'wheel');
     };
     stageEl.addEventListener('wheel', onWheel, { passive: false });
     return () => stageEl.removeEventListener('wheel', onWheel);
@@ -298,12 +408,37 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      if (wheelTransitionTimerRef.current !== null) {
+        window.clearTimeout(wheelTransitionTimerRef.current);
+      }
     };
   }, []);
+
+  // Move focus into the dialog on open and restore the trigger element on close
+  const isOpen = Boolean(imageSrc);
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+        dialogRef.current.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!imageSrc) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -311,7 +446,46 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         onCloseRef.current();
         return;
       }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          dialogRef.current.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus({ preventScroll: true });
+          return;
+        }
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+          return;
+        }
+        if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+          return;
+        }
+        return;
+      }
       if (kind !== 'image' || !loaded || error || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         zoomImageStep('in');
@@ -395,7 +569,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       viewportWidth: geo.viewportWidth,
       viewportHeight: geo.viewportHeight,
     });
-    applyImageTransform(next.scale, next.offset, false);
+    applyImageTransform(next.scale, next.offset, 'animate');
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -490,7 +664,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
           x: curMidX - (pinch.startMidX - pinch.startOffset.x) * ratio,
           y: curMidY - (pinch.startMidY - pinch.startOffset.y) * ratio,
         };
-        applyImageTransform(targetScale, rawOffset, true);
+        applyImageTransform(targetScale, rawOffset, 'drag');
       }
       return;
     }
@@ -520,7 +694,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         applyImageTransform(
           transformRef.current.scale,
           { x: drag.origOffsetX + dx, y: drag.origOffsetY + dy },
-          true
+          'drag'
         );
       }
     }
@@ -533,11 +707,13 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
     activePointersRef.current.delete(e.pointerId);
     if (activePointersRef.current.size < 2 && pinchStateRef.current) {
       pinchStateRef.current = null;
-      setIsInteracting(false);
+      setIsDragging(false);
+      setSuppressTransition(false);
     }
     if (dragStateRef.current?.pointerId === e.pointerId) {
       dragStateRef.current = null;
-      setIsInteracting(false);
+      setIsDragging(false);
+      setSuppressTransition(false);
     }
   };
 
@@ -566,7 +742,9 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
 
   return (
     <div
-      className="agy-fade-in fixed inset-0 z-[60] flex flex-col bg-slate-950/90 backdrop-blur-sm"
+      ref={dialogRef}
+      tabIndex={-1}
+      className="agy-fade-in fixed inset-0 z-[60] flex flex-col bg-slate-950/90 outline-none backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label={meta.dialogLabel}
@@ -669,7 +847,9 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
                 <button
                   type="button"
                   onClick={() =>
-                    isAtActualPixels ? resetImageTransform() : applyImageTransform(actualPixelsScale, { x: 0, y: 0 }, false)
+                    isAtActualPixels
+                      ? resetImageTransform()
+                      : applyImageTransform(actualPixelsScale, { x: 0, y: 0 }, 'animate')
                   }
                   className={`hidden h-7 items-center justify-center rounded-md px-1.5 font-mono text-[11px] transition sm:inline-flex ${
                     isAtActualPixels
@@ -788,11 +968,13 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
                     : undefined
                 }
                 className={`${loaded ? 'block' : 'hidden'} shrink-0 rounded-lg shadow-2xl will-change-transform ${
-                  isInteracting ? 'transition-none' : 'transition-transform duration-150 ease-out motion-reduce:transition-none'
+                  suppressTransition
+                    ? 'transition-none'
+                    : 'transition-transform duration-150 ease-out motion-reduce:transition-none'
                 } ${
                   fitDims.baseWidth > 0 ? '' : 'max-h-[82vh] max-w-[94vw] object-contain'
                 } ${
-                  canPanImage ? (isInteracting ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
+                  canPanImage ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
                 }`}
               />
             )}
@@ -891,24 +1073,32 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
               />
             </div>
           ) : resolvedPdfMode === 'canvas' ? (
-            <Suspense
-              fallback={
-                <div
-                  className="flex h-[84vh] w-[96vw] max-w-6xl flex-col items-center justify-center gap-2.5 rounded-xl border border-white/10 bg-slate-900 text-xs text-slate-300 shadow-2xl sm:w-[94vw]"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
-                  <span>正在加载内置 PDF 渲染组件...</span>
-                </div>
-              }
+            <PdfViewerErrorBoundary
+              resetKey={image.src}
+              openTabHref={openTabHref}
+              downloadHref={downloadHref}
+              name={image.name}
             >
-              <PdfCanvasViewer
-                src={image.src}
-                name={image.name}
-                openTabHref={openTabHref}
-                downloadHref={downloadHref}
-              />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div
+                    className="flex h-[84vh] w-[96vw] max-w-6xl flex-col items-center justify-center gap-2.5 rounded-xl border border-white/10 bg-slate-900 text-xs text-slate-300 shadow-2xl sm:w-[94vw]"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+                    <span>正在加载内置 PDF 渲染组件...</span>
+                  </div>
+                }
+              >
+                <PdfCanvasViewer
+                  key={image.src}
+                  src={image.src}
+                  name={image.name}
+                  openTabHref={openTabHref}
+                  downloadHref={downloadHref}
+                />
+              </Suspense>
+            </PdfViewerErrorBoundary>
           ) : (
             <div
               data-pdf-consent="true"

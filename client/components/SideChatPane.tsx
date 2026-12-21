@@ -27,6 +27,7 @@ import { formatToolCardTitle } from '../lib/fileLinks';
 import { extractSideChatMessages, type SideChatBinding } from '../lib/workspacePanel';
 import { CompactionDivider } from './ChatArea';
 import { ElicitationBar } from './ElicitationBar';
+import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
 import { PermissionBar } from './PermissionBar';
 
@@ -69,9 +70,10 @@ export interface SideChatPaneProps {
     content?: Record<string, unknown>
   ) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onPreviewImage?: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }
 
-function SideChatThought({ text }: { text: string }) {
+const SideChatThought = React.memo(function SideChatThought({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
   return (
     <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
@@ -91,16 +93,18 @@ function SideChatThought({ text }: { text: string }) {
       )}
     </div>
   );
-}
+});
 
-function SideChatMessageItem({
+const SideChatMessageItem = React.memo(function SideChatMessageItem({
   message,
   cwd,
   onOpenFile,
+  onPreviewImage,
 }: {
   message: ChatMessage;
   cwd: string;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onPreviewImage?: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }) {
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
 
@@ -165,7 +169,12 @@ function SideChatMessageItem({
               className="rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 text-xs text-slate-800 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80 dark:text-slate-100"
             >
               <div className="agy-md text-xs">
-                <MarkdownContent text={block.text} onOpenFile={onOpenFile} />
+                <MarkdownContent
+                  text={block.text}
+                  workspaceCwd={cwd}
+                  onOpenFile={onOpenFile}
+                  onPreviewImage={onPreviewImage}
+                />
               </div>
               <div className="mt-1.5 flex justify-end border-t border-slate-100 pt-1 dark:border-slate-800/70">
                 <button
@@ -191,7 +200,7 @@ function SideChatMessageItem({
       })}
     </div>
   );
-}
+});
 
 export function SideChatPane({
   active,
@@ -217,8 +226,10 @@ export function SideChatPane({
   onRespondPermission,
   onRespondElicitation,
   onOpenFile,
+  onPreviewImage,
 }: SideChatPaneProps) {
   const [input, setInput] = useState('');
+  const draftByParentRef = useRef<Map<string, string>>(new Map());
   const appliedPromptSeqRef = useRef<number>(requestedPrompt?.seq ?? 0);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -242,6 +253,25 @@ export function SideChatPane({
       parentHasCompletedTurn,
     };
   });
+
+  // Isolate side-chat draft text per parent session so switching main sessions never cross-contaminates drafts
+  useEffect(() => {
+    setInput(parentSessionId ? (draftByParentRef.current.get(parentSessionId) ?? '') : '');
+    pinnedRef.current = true;
+  }, [parentSessionId]);
+
+  const updateInputForParent = (value: string, targetParentId: string | null = latestRef.current.parentSessionId) => {
+    if (targetParentId) {
+      if (value) {
+        draftByParentRef.current.set(targetParentId, value);
+      } else {
+        draftByParentRef.current.delete(targetParentId);
+      }
+    }
+    if (latestRef.current.parentSessionId === targetParentId) {
+      setInput(value);
+    }
+  };
 
   // Auto-resize side-chat textarea between single-line 24px and max-h-28 (112px)
   useLayoutEffect(() => {
@@ -276,43 +306,52 @@ export function SideChatPane({
       onSendPrompt: send,
     } = latestRef.current;
     if (!currParentId || (!currBinding && currParentRunning && !currHasCompleted)) {
-      // Preserve the user's question in the input box if parent has no completed turn yet
-      setInput(trimmed);
+      // Preserve the user's question in the input box scoped to currParentId if parent has no completed turn yet
+      updateInputForParent(trimmed, currParentId);
       if (active) window.setTimeout(() => inputRef.current?.focus(), 60);
       return;
     }
     void send(trimmed).then((ok) => {
-      if (!ok) setInput(trimmed);
+      if (ok) {
+        if (latestRef.current.parentSessionId === currParentId) {
+          pinnedRef.current = true;
+        }
+      } else {
+        updateInputForParent(trimmed, currParentId);
+      }
     });
   }, [requestedPrompt, active]);
 
+  const boundSideSession =
+    binding && sideChatSession && sideChatSession.sessionId === binding.sideSessionId ? sideChatSession : null;
+
   const sideMessages = useMemo(() => {
-    if (!sideChatSession || !binding) return [];
+    if (!boundSideSession || !binding) return [];
     return extractSideChatMessages(
-      sideChatSession.messages,
+      boundSideSession.messages,
       binding.forkBoundaryMessageId,
       binding.baseMessageCount,
-      sideChatSession.totalMessages
+      boundSideSession.totalMessages
     );
-  }, [sideChatSession, binding]);
+  }, [boundSideSession, binding]);
 
   // Keep scroll pinned at bottom when new side-chat deltas stream in
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !pinnedRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [sideMessages, sideChatSession?.isRunning]);
+  }, [sideMessages, boundSideSession?.isRunning]);
 
   const sidePermissions = useMemo(
-    () => (sideChatSession ? pendingPermissions.filter((p) => p.sessionId === sideChatSession.sessionId) : []),
-    [pendingPermissions, sideChatSession]
+    () => (boundSideSession ? pendingPermissions.filter((p) => p.sessionId === boundSideSession.sessionId) : []),
+    [pendingPermissions, boundSideSession]
   );
   const sideElicitations = useMemo(
-    () => (sideChatSession ? pendingElicitations.filter((e) => e.sessionId === sideChatSession.sessionId) : []),
-    [pendingElicitations, sideChatSession]
+    () => (boundSideSession ? pendingElicitations.filter((e) => e.sessionId === boundSideSession.sessionId) : []),
+    [pendingElicitations, boundSideSession]
   );
 
-  const isRunning = Boolean(sideChatSession?.isRunning);
+  const isRunning = Boolean(boundSideSession?.isRunning);
   const blockedByParentRunning = Boolean(
     parentSessionId && !binding && parentIsRunning && !parentHasCompletedTurn
   );
@@ -320,17 +359,20 @@ export function SideChatPane({
     parentSessionId && !binding && parentIsRunning && parentHasCompletedTurn
   );
   const sideIsPlanMode = Boolean(
-    sideChatSession ? sideChatSession.modes?.currentModeId === 'plan' : parentHasPlanMode
+    boundSideSession ? boundSideSession.modes?.currentModeId === 'plan' : parentHasPlanMode
   );
   const canSend = Boolean(parentSessionId && input.trim() && !sending && !loading && !blockedByParentRunning);
 
   const handleSubmit = async () => {
-    if (!canSend) return;
+    if (!canSend || !parentSessionId) return;
+    const submitParentId = parentSessionId;
     const payload = input.trim();
     const ok = await onSendPrompt(payload);
     if (ok) {
-      setInput('');
-      pinnedRef.current = true;
+      updateInputForParent('', submitParentId);
+      if (latestRef.current.parentSessionId === submitParentId) {
+        pinnedRef.current = true;
+      }
     }
   };
 
@@ -403,7 +445,7 @@ export function SideChatPane({
           >
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1 break-words">{error}</span>
-            {binding && !sideChatSession && !loading && (
+            {binding && !boundSideSession && !loading && (
               <button
                 type="button"
                 onClick={() => void onEnsureLoaded()}
@@ -415,7 +457,7 @@ export function SideChatPane({
           </div>
         )}
 
-        {loading && !sideChatSession ? (
+        {loading && !boundSideSession ? (
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-xs text-slate-400">
             <Loader2 className="h-5 w-5 animate-spin text-indigo-500" />
             <span>正在加载侧聊会话...</span>
@@ -450,7 +492,13 @@ export function SideChatPane({
         ) : (
           <>
             {sideMessages.map((msg) => (
-              <SideChatMessageItem key={msg.id} message={msg} cwd={cwd} onOpenFile={onOpenFile} />
+              <SideChatMessageItem
+                key={msg.id}
+                message={msg}
+                cwd={cwd}
+                onOpenFile={onOpenFile}
+                onPreviewImage={onPreviewImage}
+              />
             ))}
             {isRunning && (
               <div className="flex items-center gap-1.5 px-1 text-[11px] text-indigo-600 dark:text-sky-400">
@@ -463,17 +511,17 @@ export function SideChatPane({
       </div>
 
       {/* Inline approval/question bars for side chat session */}
-      {sideChatSession && sidePermissions.length > 0 && (
+      {boundSideSession && sidePermissions.length > 0 && (
         <PermissionBar
-          currentSessionId={sideChatSession.sessionId}
+          currentSessionId={boundSideSession.sessionId}
           allPermissions={sidePermissions}
           onRespond={onRespondPermission}
           onJumpToSession={() => {}}
         />
       )}
-      {sideChatSession && sideElicitations.length > 0 && (
+      {boundSideSession && sideElicitations.length > 0 && (
         <ElicitationBar
-          currentSessionId={sideChatSession.sessionId}
+          currentSessionId={boundSideSession.sessionId}
           allElicitations={sideElicitations}
           onRespond={onRespondElicitation}
           onJumpToSession={() => {}}
@@ -488,7 +536,7 @@ export function SideChatPane({
             rows={1}
             value={input}
             disabled={blockedByParentRunning || loading}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => updateInputForParent(e.target.value, parentSessionId)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter' && !e.shiftKey) {

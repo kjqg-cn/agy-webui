@@ -124,6 +124,16 @@ export function applySessionDelta(
             patch.message,
             ...prev.messages.slice(anchorIdx + 1),
           ];
+        } else if (anchorIdx === -1 && prev.hasMoreMessages) {
+          // Anchor lies before the currently loaded tail window: do not misplace a historical
+          // system/compaction divider at the live tail; pagination will load it in place.
+          return {
+            ...prev,
+            totalMessages:
+              typeof prev.totalMessages === 'number'
+                ? prev.totalMessages + 1
+                : prev.messages.length + 1,
+          };
         } else {
           nextMessages = [...prev.messages, patch.message];
         }
@@ -275,6 +285,28 @@ export function applySessionDelta(
       return { ...prev, messages };
     }
 
+    case 'compaction_update': {
+      let changed = false;
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        let blockChanged = false;
+        const nextBlocks = m.blocks.map((b) => {
+          if (b.kind !== 'compaction') return b;
+          if (patch.blockId && b.id !== patch.blockId) return b;
+          blockChanged = true;
+          return { ...b, compaction: patch.compaction };
+        });
+        if (!blockChanged) return m;
+        changed = true;
+        return {
+          ...m,
+          ...(patch.timestamp ? { timestamp: patch.timestamp } : {}),
+          blocks: nextBlocks,
+        };
+      });
+      return changed ? { ...prev, messages } : prev;
+    }
+
     case 'metadata_update':
       return {
         ...prev,
@@ -290,17 +322,13 @@ export function mergeIncomingSessionSnapshot(
   prev: ClientSessionSnapshot | null,
   incoming: SessionSnapshot
 ): ClientSessionSnapshot {
-  const sameSession = Boolean(prev && prev.sessionId === incoming.sessionId);
-  const preservedSeq = sameSession ? (prev?.tailObservationSeq ?? 0) : 0;
+  const bootChanged = Boolean(prev && incoming.bootId && prev.bootId && incoming.bootId !== prev.bootId);
+  const sameGenerationSession = Boolean(prev && prev.sessionId === incoming.sessionId && !bootChanged);
+  const preservedSeq = sameGenerationSession ? (prev?.tailObservationSeq ?? 0) : 0;
 
   // Preserve an active detached historical window across WS reconnect / visibilitychange snapshots
   // (unless server bootId changed, which invalidates old message cursors).
-  if (
-    prev &&
-    sameSession &&
-    prev.hasNewerMessages &&
-    !(incoming.bootId && prev.bootId && incoming.bootId !== prev.bootId)
-  ) {
+  if (prev && sameGenerationSession && prev.hasNewerMessages) {
     const incomingTailId =
       incoming.messages.length > 0 ? incoming.messages[incoming.messages.length - 1].id : undefined;
     const isUnseenTail = Boolean(
@@ -324,7 +352,7 @@ export function mergeIncomingSessionSnapshot(
   }
   if (
     !prev ||
-    !sameSession ||
+    !sameGenerationSession ||
     !incoming.hasMoreMessages ||
     prev.messages.length <= incoming.messages.length ||
     incoming.messages.length === 0

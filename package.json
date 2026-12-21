@@ -26,7 +26,7 @@
     "test": "node --import tsx --test tests/core.test.ts tests/acp-and-sessions.test.ts tests/update-service.test.ts tests/update-release.test.ts tests/update-build-isolation.test.ts"
   },
   "engines": {
-    "node": "^20.19.0 || ^22.13.0 || >=24.0.0"
+    "node": "^22.13.0 || >=24.0.0"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

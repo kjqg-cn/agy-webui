@@ -29,6 +29,7 @@ import {
   promoteSideChatSession,
   recordSideChatBinding,
   resolvePlanToggleTarget,
+  resolveWorkspaceLightboxTarget,
   shouldAllowTreeDirectoryRecursion,
   unbindSideChatForParent,
 } from '../client/lib/workspacePanel.js';
@@ -59,6 +60,9 @@ import {
   clampImagePanOffset,
   computeAnchoredZoom,
   computeImageFitDimensions,
+  computePdfCanvasDimensions,
+  PDF_MAX_CANVAS_DIM,
+  PDF_MAX_CANVAS_PIXELS,
   stepImageZoom,
 } from '../client/lib/mediaPreview.js';
 import {
@@ -245,7 +249,7 @@ import {
   AppearanceStore,
   AppearanceStoreError,
 } from '../server/appearance-store.js';
-import { AttachmentStore } from '../server/attachment-store.js';
+import { AttachmentStore, matchesSafeInlineMagic } from '../server/attachment-store.js';
 import {
   AuthService,
   formatClientLogMeta,
@@ -8077,8 +8081,12 @@ test('Markdown safe HTML whitelist transformer, Shields badge parser, and worksp
       assert.equal(pngRes.status, 200);
       assert.equal(pngRes.headers.get('content-type'), 'image/png');
       assert.equal(pngRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(pngRes.headers.get('x-frame-options'), 'DENY');
       assert.equal(pngRes.headers.get('cache-control'), 'private, no-store');
-      assert.equal(pngRes.headers.get('content-security-policy'), null);
+      assert.equal(
+        pngRes.headers.get('content-security-policy'),
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+      );
       assert.deepEqual(Buffer.from(await pngRes.arrayBuffer()), pngBytes);
 
       // Trusted SVG MUST include sandbox CSP
@@ -10207,7 +10215,8 @@ test('P3-3: media classification, HTTP Range streaming (/api/workspaces/media & 
     assert.equal(logDirRes.status, 403);
 
     // /api/attachments/:id supports Range 206 on audio/PDF while keeping HTML sandboxed as attachment
-    const audioAtt = await attachments.saveBuffer(mediaPayload, 'clip.mp3', 'application/octet-stream');
+    const mp3Payload = Buffer.from('ID34567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ascii');
+    const audioAtt = await attachments.saveBuffer(mp3Payload, 'clip.mp3', 'application/octet-stream');
     assert.equal(audioAtt.mimeType, 'audio/mpeg');
     assert.equal(audioAtt.isText, false);
     const attRangeRes = await fetch(`${baseUrl}/api/attachments/${audioAtt.attachmentId}`, {
@@ -10220,7 +10229,7 @@ test('P3-3: media classification, HTTP Range streaming (/api/workspaces/media & 
       attRangeRes.headers.get('content-security-policy'),
       "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
     );
-    assert.equal(await attRangeRes.text(), '0123456789');
+    assert.equal(await attRangeRes.text(), 'ID34567890');
 
     const htmlAtt = await attachments.saveBuffer(Buffer.from('<h1>hi</h1>'), 'evil.html', 'text/html');
     const htmlAttRes = await fetch(`${baseUrl}/api/attachments/${htmlAtt.attachmentId}`, { headers });
@@ -10309,7 +10318,370 @@ test('REVIEW_20261221_03 P3-01: Vite dev PDF.js asset middleware enforces post-r
     const okRes = await rawHttpGet(addr.port, `${assetBase}/cmaps/Adobe-GB1-UCS2.bcmap`);
     assert.equal(okRes.status, 200);
     assert.equal(okRes.contentType, 'application/octet-stream');
+
+    // REVIEW_20261222_01 P2-17: JS fallback decoders in wasm/ are served as text/javascript while unrelated wasm files stay blocked
+    const fallbackJsRes = await rawHttpGet(addr.port, `${assetBase}/wasm/jbig2_nowasm_fallback.js`);
+    assert.equal(fallbackJsRes.status, 200);
+    assert.match(fallbackJsRes.contentType, /^text\/javascript\b/);
+    const blockedWasmRes = await rawHttpGet(addr.port, `${assetBase}/wasm/quickjs-eval.wasm`);
+    assert.equal(blockedWasmRes.status, 403);
   } finally {
     await viteServer.close();
+  }
+
+  // P2-17 + P3-04: custom non-root `base` mounts dev middleware under `<base>/assets/pdfjs-...` and closeBundle copies cmaps/standard_fonts/wasm JS fallbacks
+  const subViteServer = await createViteServer({
+    configFile: false,
+    root: path.join(projectRoot, 'client'),
+    base: '/agy-sub/',
+    plugins: loaded.config.plugins,
+    logLevel: 'silent',
+    server: { host: '127.0.0.1', port: 0, hmr: false },
+  });
+  try {
+    await subViteServer.listen();
+    const subAddr = subViteServer.httpServer?.address();
+    assert.ok(subAddr && typeof subAddr === 'object');
+    const subOk = await rawHttpGet(subAddr.port, `/agy-sub${assetBase}/wasm/openjpeg_nowasm_fallback.js`);
+    assert.equal(subOk.status, 200);
+    assert.match(subOk.contentType, /^text\/javascript\b/);
+  } finally {
+    await subViteServer.close();
+  }
+
+  const tmpOutDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-vite-pdfjs-out-'));
+  try {
+    const plugins = (loaded.config.plugins || []).flat().filter(Boolean) as Array<{
+      name?: string;
+      configResolved?: (cfg: { build: { outDir: string }; command: string; base: string }) => void;
+      closeBundle?: () => void;
+    }>;
+    const pdfPlugin = plugins.find((p) => p.name === 'agy-emit-pdfjs-assets');
+    assert.ok(pdfPlugin?.configResolved && pdfPlugin?.closeBundle);
+    pdfPlugin.configResolved({ build: { outDir: tmpOutDir }, command: 'build', base: '/' });
+    pdfPlugin.closeBundle();
+    const copiedBase = path.join(tmpOutDir, assetBase.replace(/^\/+/, ''));
+    const cmapStat = await fs.stat(path.join(copiedBase, 'cmaps', 'Adobe-GB1-UCS2.bcmap'));
+    const fontStat = await fs.stat(path.join(copiedBase, 'standard_fonts', 'FoxitFixed.pfb'));
+    const jbig2Stat = await fs.stat(path.join(copiedBase, 'wasm', 'jbig2_nowasm_fallback.js'));
+    const openjpegStat = await fs.stat(path.join(copiedBase, 'wasm', 'openjpeg_nowasm_fallback.js'));
+    assert.ok(cmapStat.isFile() && fontStat.isFile() && jbig2Stat.isFile() && openjpegStat.isFile());
+  } finally {
+    await fs.rm(tmpOutDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261222_01: workspace .git/path-boundary guards, upload magic & raster CSP, cache-control, fork validation, window/turn-changes stability, and PDF canvas caps', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev22-core-'));
+  const wsA = path.join(tmpRoot, 'ws-a');
+  const wsB = path.join(tmpRoot, 'ws-b');
+  const untrustedWs = path.join(tmpRoot, 'untrusted');
+  const uploadDir = path.join(tmpRoot, 'uploads');
+
+  await fs.mkdir(path.join(wsA, '.git'), { recursive: true });
+  await fs.mkdir(path.join(wsA, '.hg'), { recursive: true });
+  await fs.mkdir(path.join(wsA, '.svn'), { recursive: true });
+  await fs.mkdir(path.join(wsA, '.github'), { recursive: true });
+  await fs.mkdir(path.join(wsA, '.agy-update-releases', 'r1'), { recursive: true });
+  await fs.mkdir(wsB, { recursive: true });
+  await fs.mkdir(untrustedWs, { recursive: true });
+
+  await fs.writeFile(path.join(wsA, '.git', 'config'), '[remote "origin"]\nurl = https://token@example.com/a.git\n');
+  await fs.writeFile(path.join(wsA, '.hg', 'hgrc'), '[auth]\n');
+  await fs.writeFile(path.join(wsA, '.svn', 'wc.db'), 'svn');
+  await fs.writeFile(path.join(wsA, '.agy-update-current.json'), '{"id":"r1"}');
+  await fs.writeFile(path.join(wsA, '.agy-update-releases', 'r1', 'secret.txt'), 'internal');
+  await fs.writeFile(path.join(wsA, '.gitignore'), 'node_modules/\n');
+  await fs.writeFile(path.join(wsA, '.github', 'ci.yml'), 'name: ci\n');
+  await fs.writeFile(path.join(wsA, 'hello.txt'), 'ok');
+  await fs.writeFile(path.join(wsB, 'other.txt'), 'ws-b');
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token-rev22-core-0001',
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: path.join(tmpRoot, 'missing-settings.json'),
+    applyCliPermissions: true,
+    extraWorkspaces: [wsA, wsB],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpRoot,
+    runtimeRoot: tmpRoot,
+  } as unknown as ServerConfig;
+  const workspaces = new WorkspaceService(cfg);
+  const attachments = new AttachmentStore(uploadDir);
+  const auth = new AuthService(cfg.authToken, 'off');
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: cfg,
+      auth,
+      acp: { getStatus: () => ({ connected: true, version: '1.6.1' }) } as never,
+      cli: {} as never,
+      workspaces,
+      sessions: {
+        forkSession: async () => {
+          throw new Error('should not be reached on invalid params');
+        },
+      } as never,
+      attachments,
+    })
+  );
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const authHeaders = { Authorization: `Bearer ${cfg.authToken}` };
+
+  try {
+    // 1) P1-02: .git / .hg / .svn / .agy-update-* are blocked while .gitignore & .github/* remain readable
+    assert.equal(isSensitiveFilePath(path.join(wsA, '.git', 'config')), true);
+    assert.equal(isSensitiveFilePath(path.join(wsA, '.agy-update-current.json')), true);
+    assert.equal(isSensitiveFilePath(path.join(wsA, '.gitignore')), false);
+    assert.equal(isSensitiveFilePath(path.join(wsA, '.github', 'ci.yml')), false);
+
+    await assert.rejects(() => workspaces.readFilePreview('.git/config', wsA), /禁止远程预览敏感文件/);
+    await assert.rejects(() => workspaces.readFilePreview('.hg/hgrc', wsA), /禁止远程预览敏感文件/);
+    await assert.rejects(() => workspaces.readFilePreview('.svn/wc.db', wsA), /禁止远程预览敏感文件/);
+    await assert.rejects(() => workspaces.readFilePreview('.agy-update-current.json', wsA), /禁止远程预览敏感文件/);
+    await assert.rejects(() => workspaces.readFilePreview('.agy-update-releases/r1/secret.txt', wsA), /禁止远程预览敏感文件/);
+    assert.equal((await workspaces.readFilePreview('.gitignore', wsA)).content.trim(), 'node_modules/');
+    assert.equal((await workspaces.readFilePreview('.github/ci.yml', wsA)).content.trim(), 'name: ci');
+
+    // 2) P2-09: relative escape across trusted workspaces, untrusted cwd with absolute path, NUL & Windows drive-relative paths
+    await assert.rejects(() => workspaces.readFilePreview('../ws-b/other.txt', wsA), /越出当前工作区边界/);
+    await assert.rejects(() => workspaces.readFilePreview(path.join(wsA, 'hello.txt'), untrustedWs), /trustedWorkspaces/i);
+    await assert.rejects(() => workspaces.readFilePreview('hello.txt\0.png', wsA), /Invalid file path/);
+    if (process.platform === 'win32') {
+      await assert.rejects(() => workspaces.readFilePreview('C:hello.txt', wsA), /drive-relative/);
+    }
+
+    // 3) P1-04 + P2-07: spoofed X-File-Mime downgraded by magic check; inline raster image gets strict CSP; uploads use private no-store
+    const spoofedHtml = Buffer.from('<html><script>alert(1)</script></html>', 'utf8');
+    assert.equal(matchesSafeInlineMagic(spoofedHtml, 'application/pdf'), false);
+    assert.equal(matchesSafeInlineMagic(spoofedHtml, 'image/png'), false);
+    assert.equal(matchesSafeInlineMagic(Buffer.from('%PDF-1.7\n'), 'application/pdf'), true);
+    assert.equal(matchesSafeInlineMagic(Buffer.from('\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif', 'latin1'), 'image/avif'), true);
+
+    const uploadSpoofRes = await fetch(`${baseUrl}/api/uploads`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent('evil.pdf'),
+        'X-File-Mime': 'application/pdf',
+        'X-Workspace-Path': encodeURIComponent(wsA),
+      },
+      body: spoofedHtml,
+    });
+    assert.equal(uploadSpoofRes.status, 201);
+    const spoofMeta = (await uploadSpoofRes.json()) as { attachmentId: string; mimeType: string };
+    assert.equal(spoofMeta.mimeType, 'application/octet-stream');
+    const fetchSpoofRes = await fetch(`${baseUrl}/api/attachments/${spoofMeta.attachmentId}`, { headers: authHeaders });
+    assert.equal(fetchSpoofRes.status, 200);
+    assert.equal(fetchSpoofRes.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(fetchSpoofRes.headers.get('cache-control'), 'private, no-store');
+    assert.ok((fetchSpoofRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    const validPng = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex');
+    const pngUploadRes = await fetch(`${baseUrl}/api/uploads`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent('ok.png'),
+        'X-File-Mime': 'image/png',
+      },
+      body: validPng,
+    });
+    assert.equal(pngUploadRes.status, 201);
+    const pngMeta = (await pngUploadRes.json()) as { attachmentId: string; mimeType: string };
+    assert.equal(pngMeta.mimeType, 'image/png');
+    const fetchPngRes = await fetch(`${baseUrl}/api/attachments/${pngMeta.attachmentId}`, { headers: authHeaders });
+    assert.equal(fetchPngRes.status, 200);
+    assert.equal(fetchPngRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(
+      fetchPngRes.headers.get('content-security-policy'),
+      "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    );
+    assert.equal(fetchPngRes.headers.get('cache-control'), 'private, no-store');
+
+    // 4) P3-03: POST /api/sessions/:id/fork rejects non-string anchor and malformed mode
+    const badAnchorRes = await fetch(`${baseUrl}/api/sessions/sess-1/fork`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor: 123 }),
+    });
+    assert.equal(badAnchorRes.status, 400);
+    const badModeRes = await fetch(`${baseUrl}/api/sessions/sess-1/fork`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'bad mode with space' }),
+    });
+    assert.equal(badModeRes.status, 400);
+
+    // 5) P1-13 & P1-07: sessionWindow ignores out-of-window afterMessageId, applies compaction_update, and checks bootId on non-detached merge
+    const baseSnap: ClientSessionSnapshot = {
+      sessionId: 's-win',
+      cwd: wsA,
+      title: 'Test',
+      isRunning: false,
+      stateVersion: 5,
+      bootId: 'boot-1',
+      usage: null,
+      configOptions: [],
+      modes: null,
+      availableCommands: [],
+      messages: [
+        { id: 'u_5', role: 'user', blocks: [{ id: 'b5', kind: 'text', text: 'hi' }] },
+        { id: 'msg_compact_fb_1', role: 'system', blocks: [{ id: 'bf1', kind: 'compaction', compaction: { trigger: 'manual' } }] },
+      ],
+      totalMessages: 10,
+      hasMoreMessages: true,
+      pendingPermissions: [],
+      pendingElicitations: [],
+      lastError: null,
+    };
+    const afterMissingAnchor = applySessionDelta(baseSnap, {
+      kind: 'message_append',
+      afterMessageId: 'u_1_outside_window',
+      message: { id: 'msg_compact_99', role: 'system', blocks: [{ id: 'b99', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+    });
+    assert.equal(afterMissingAnchor.messages.length, 2, 'must not append historical compaction to tail when anchor is before window');
+    assert.equal(afterMissingAnchor.totalMessages, 11);
+
+    const afterReconcile = applySessionDelta(baseSnap, {
+      kind: 'compaction_update',
+      messageId: 'msg_compact_fb_1',
+      blockId: 'bf1',
+      compaction: { trigger: 'manual', stepIndex: 120, beforeTokens: 90_000, afterTokens: 12_000 },
+      timestamp: '2026-12-22T01:00:00Z',
+    });
+    const updatedBlk = afterReconcile.messages[1].blocks[0];
+    assert.equal(updatedBlk.kind, 'compaction');
+    assert.equal(updatedBlk.compaction.beforeTokens, 90_000);
+    assert.equal(afterReconcile.messages[1].timestamp, '2026-12-22T01:00:00Z');
+
+    const prevLong: ClientSessionSnapshot = {
+      ...baseSnap,
+      messages: [
+        { id: 'm1', role: 'user', blocks: [{ id: 'b1', kind: 'text', text: 'old-gen' }] },
+        { id: 'm2', role: 'assistant', blocks: [{ id: 'b2', kind: 'text', text: 'old-ans' }] },
+        { id: 'm3', role: 'user', blocks: [{ id: 'b3', kind: 'text', text: 'tail' }] },
+      ],
+    };
+    const mergedNewBoot = mergeIncomingSessionSnapshot(prevLong, {
+      ...baseSnap,
+      bootId: 'boot-2',
+      messages: [{ id: 'm2', role: 'assistant', blocks: [{ id: 'b2n', kind: 'text', text: 'new-gen' }] }],
+      hasMoreMessages: true,
+      totalMessages: 5,
+    });
+    assert.deepEqual(
+      mergedNewBoot.messages.map((m) => m.id),
+      ['m2'],
+      'bootId change on non-detached merge must not splice stale previous-generation messages'
+    );
+
+    // 6) P1-14: resolveWorkspaceLightboxTarget handles both images and audio/video/PDF consistently
+    const imgTarget = resolveWorkspaceLightboxTarget({ path: 'assets/logo.png', cwd: wsA });
+    assert.equal(imgTarget?.kind, 'image');
+    assert.ok(imgTarget?.src.startsWith('/api/workspaces/image?'));
+    const pdfTarget = resolveWorkspaceLightboxTarget({ path: 'docs/spec.pdf', cwd: wsA });
+    assert.equal(pdfTarget?.kind, 'pdf');
+    assert.ok(pdfTarget?.src.startsWith('/api/workspaces/media?'));
+    assert.equal(resolveWorkspaceLightboxTarget({ path: 'src/index.ts', cwd: wsA }), null);
+
+    // 7) P1-11: resolveAssistantTurnChangeBuckets preserves strict priorBlocks reference across 3+ segments
+    const a1Blocks: ChatBlock[] = [{ id: 't1', kind: 'text', text: 'p1' }];
+    const a2Blocks: ChatBlock[] = [{ id: 't2', kind: 'text', text: 'p2' }];
+    const a3Blocks: ChatBlock[] = [{ id: 't3', kind: 'text', text: 'p3' }];
+    const multiMsgs = [
+      { id: 'u1', role: 'user' as const, blocks: [{ id: 'u1b', kind: 'text' as const, text: 'go' }] },
+      { id: 'a1', role: 'assistant' as const, blocks: a1Blocks },
+      { id: 'c1', role: 'system' as const, blocks: [{ id: 'c1b', kind: 'compaction' as const, compaction: { trigger: 'auto' as const } }] },
+      { id: 'a2', role: 'assistant' as const, blocks: a2Blocks },
+      { id: 'c2', role: 'system' as const, blocks: [{ id: 'c2b', kind: 'compaction' as const, compaction: { trigger: 'auto' as const } }] },
+      { id: 'a3', role: 'assistant' as const, blocks: a3Blocks },
+    ];
+    const buckets1 = resolveAssistantTurnChangeBuckets(multiMsgs);
+    const buckets2 = resolveAssistantTurnChangeBuckets([
+      ...multiMsgs,
+      { id: 'u2', role: 'user' as const, blocks: [{ id: 'u2b', kind: 'text' as const, text: 'next' }] },
+    ]);
+    assert.strictEqual(buckets1.get('a3')?.priorBlocks, buckets2.get('a3')?.priorBlocks);
+
+    // 8) P1-15 + P3-02 + P3-04: PDF canvas caps & fetchPdfBytesWithCache AbortSignal / forceRefresh / data: URL
+    const hugeDims = computePdfCanvasDimensions({
+      pageWidth: 600,
+      pageHeight: 12000,
+      targetWidth: 2200,
+      dpr: 2,
+    });
+    assert.ok(hugeDims.canvasWidth <= PDF_MAX_CANVAS_DIM);
+    assert.ok(hugeDims.canvasHeight <= PDF_MAX_CANVAS_DIM);
+    assert.ok(hugeDims.canvasWidth * hugeDims.canvasHeight <= PDF_MAX_CANVAS_PIXELS);
+    assert.equal(hugeDims.cssWidth, 2200);
+
+    const origFetch = globalThis.fetch;
+    try {
+      clearPdfBytesCache();
+      let fetchCalls = 0;
+      let sawForceReloadCache: RequestCache | undefined;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        fetchCalls += 1;
+        if (init?.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const url = String(input);
+        if (url.startsWith('data:')) {
+          return new Response(Buffer.from('%PDF-1.4\nDATA'), { status: 200 });
+        }
+        sawForceReloadCache = init?.cache;
+        return new Response(Buffer.from('%PDF-1.4\nLIVE'), {
+          status: 200,
+          headers: { ETag: 'W/"pdf-v1"' },
+        });
+      }) as typeof fetch;
+
+      const dataUrlRes = await fetchPdfBytesWithCache('data:application/pdf;base64,JVBERi0xLjQ=');
+      assert.equal(dataUrlRes.fromMemoryCache, false);
+      assert.ok(dataUrlRes.data.byteLength > 0);
+
+      await fetchPdfBytesWithCache('/api/workspaces/media?path=a.pdf');
+      const forceRes = await fetchPdfBytesWithCache('/api/workspaces/media?path=a.pdf', { forceRefresh: true });
+      assert.equal(forceRes.fromMemoryCache, false);
+      assert.equal(sawForceReloadCache, 'reload');
+      assert.equal(fetchCalls, 3);
+
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      await assert.rejects(
+        () => fetchPdfBytesWithCache('/api/workspaces/media?path=a.pdf', { signal: abortCtrl.signal }),
+        /Abort/i
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      clearPdfBytesCache();
+    }
+  } finally {
+    attachments.dispose();
+    server.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });

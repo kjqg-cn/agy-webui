@@ -1,4 +1,12 @@
-import type { AcpModesState, ChatMessage, GitStatusSummary, WorkspaceTreeEntry } from '@shared/protocol';
+import {
+  classifyMediaKind,
+  getWorkspaceMediaMimeByExt,
+  type AcpModesState,
+  type ChatMessage,
+  type GitStatusSummary,
+  type WorkspaceMediaKind,
+  type WorkspaceTreeEntry,
+} from '@shared/protocol';
 import { isCaseInsensitiveWorkspace } from './fileLinks';
 
 export type WorkspacePanelTab = 'files' | 'outline' | 'git' | 'sidechat';
@@ -374,6 +382,76 @@ export function isWorkspaceImagePath(relPath: string): boolean {
   const dotIdx = cleaned.lastIndexOf('.');
   if (dotIdx < 0) return false;
   return IMAGE_EXTENSIONS.has(cleaned.slice(dotIdx));
+}
+
+export interface WorkspaceLightboxTarget {
+  src: string;
+  kind: 'image' | WorkspaceMediaKind;
+  name: string;
+  copyPath: string;
+  size?: number;
+  mimeType?: string;
+  downloadUrl: string;
+  openInNewTabUrl: string;
+}
+
+/**
+ * Unified workspace file -> lightbox routing helper shared by WorkspaceFileTreePane,
+ * App.openFilePreview, and FileViewerDrawer nested links so images (PNG/JPEG/WebP/GIF/AVIF/ICO/SVG)
+ * and audio/video/PDF media all route consistently instead of falling through to text preview (415).
+ */
+export function resolveWorkspaceLightboxTarget(req: {
+  path: string;
+  cwd?: string;
+  name?: string;
+  copyPath?: string;
+  size?: number;
+  isImage?: boolean;
+  mediaKind?: WorkspaceMediaKind | null;
+}): WorkspaceLightboxTarget | null {
+  const filePath = req.path.trim();
+  if (!filePath) return null;
+  const fallbackName = filePath.replace(/\\/g, '/').split('/').pop() || filePath;
+  const name = req.name?.trim() || fallbackName;
+  const copyPath = req.copyPath?.trim() || filePath;
+
+  if (req.isImage || isWorkspaceImagePath(filePath)) {
+    const params = new URLSearchParams({ path: filePath });
+    if (req.cwd) params.set('cwd', req.cwd);
+    const url = `/api/workspaces/image?${params.toString()}`;
+    return {
+      src: url,
+      kind: 'image',
+      name,
+      copyPath,
+      ...(typeof req.size === 'number' ? { size: req.size } : {}),
+      downloadUrl: url,
+      openInNewTabUrl: url,
+    };
+  }
+
+  const mediaKind = req.mediaKind ?? classifyMediaKind(undefined, filePath);
+  if (mediaKind) {
+    const inlineParams = new URLSearchParams({ path: filePath });
+    if (req.cwd) inlineParams.set('cwd', req.cwd);
+    const url = `/api/workspaces/media?${inlineParams.toString()}`;
+    const dlParams = new URLSearchParams({ path: filePath });
+    if (req.cwd) dlParams.set('cwd', req.cwd);
+    dlParams.set('download', '1');
+    const downloadUrl = `/api/workspaces/media?${dlParams.toString()}`;
+    return {
+      src: url,
+      kind: mediaKind,
+      name,
+      copyPath,
+      ...(typeof req.size === 'number' ? { size: req.size } : {}),
+      mimeType: getWorkspaceMediaMimeByExt(filePath) ?? undefined,
+      downloadUrl,
+      openInNewTabUrl: url,
+    };
+  }
+
+  return null;
 }
 
 export function formatTreeFileSize(bytes?: number): string {

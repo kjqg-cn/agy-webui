@@ -362,7 +362,16 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           }
           // Fire-and-forget async turn so WS remains responsive for cancel/steering/permission responses
           void sessions
-            .sendPrompt(msg.sessionId, msg.text, msg.images || [], msg.attachmentIds || [], undefined, undefined, msg.clientMessageId)
+            .sendPrompt(
+              msg.sessionId,
+              msg.text,
+              msg.images || [],
+              msg.attachmentIds || [],
+              undefined,
+              undefined,
+              msg.clientMessageId,
+              msg.preferredMode
+            )
             .catch((err) => {
               sendWs(ws, {
                 type: 'error',

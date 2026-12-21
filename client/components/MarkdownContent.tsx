@@ -5,7 +5,7 @@ import { Check, Copy, ExternalLink, FileCode2, Image as ImageIcon } from 'lucide
 import type { FilePreviewRequest } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { parseFileLinkHref } from '../lib/fileLinks';
+import { parseFileLinkHref, toDisplayRelativePath } from '../lib/fileLinks';
 import { useHighlightedLines } from '../lib/highlightLoader';
 import {
   isMermaidLanguage,
@@ -34,11 +34,19 @@ function normalizeCssDimension(raw: string | number | undefined): string | undef
   return undefined;
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function resolveWorkspaceImageSrc(
   rawSrc: string | undefined,
   baseFilePath?: string,
   workspaceCwd?: string
-): { url: string; displayName: string } | null {
+): { url: string; displayName: string; copyPath: string } | null {
   if (!rawSrc) return null;
   const trimmed = rawSrc.trim();
   if (!trimmed || /^https?:\/\//i.test(trimmed) || /^data:/i.test(trimmed)) {
@@ -48,9 +56,11 @@ function resolveWorkspaceImageSrc(
   const parsed = parseFileLinkHref(trimmed, baseFilePath);
   if (parsed?.path) {
     const cleanName = parsed.path.replace(/\\/g, '/').split('/').pop() || trimmed;
+    const copyPath = toDisplayRelativePath(parsed.path, workspaceCwd) || parsed.path;
     return {
       url: api.getWorkspaceImageUrl(parsed.path, workspaceCwd),
       displayName: cleanName,
+      copyPath,
     };
   }
 
@@ -62,12 +72,15 @@ function resolveWorkspaceImageSrc(
     !trimmed.startsWith('#') &&
     !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
   ) {
-    const cleanRel = trimmed.split(/[?#]/)[0].trim();
-    if (!cleanRel) return null;
-    const cleanName = cleanRel.replace(/\\/g, '/').split('/').pop() || cleanRel;
+    const rawRel = trimmed.split(/[?#]/)[0].trim();
+    const cleanRel = safeDecodeUriComponent(rawRel).trim();
+    if (!cleanRel || cleanRel.endsWith('/') || cleanRel.endsWith('\\')) return null;
+    const normalizedRel = cleanRel.replace(/\\/g, '/').replace(/^\.\//, '');
+    const cleanName = normalizedRel.split('/').pop() || normalizedRel;
     return {
       url: api.getWorkspaceImageUrl(cleanRel, workspaceCwd),
       displayName: cleanName,
+      copyPath: normalizedRel || cleanName,
     };
   }
 
@@ -192,7 +205,7 @@ function MarkdownImage({
             kind: 'image',
             src: localImage.url,
             name: alt || localImage.displayName,
-            copyPath: localImage.displayName,
+            copyPath: localImage.copyPath,
           },
           e.currentTarget
         );

@@ -323,6 +323,17 @@ export function parseClientWsMessage(
       if (clientMessageId === null) {
         return { ok: false, error: 'prompt clientMessageId must be an 8-64 char alphanumeric/dash/underscore string' };
       }
+      let preferredMode: string | undefined;
+      if (parsed.preferredMode !== undefined) {
+        if (typeof parsed.preferredMode !== 'string') {
+          return { ok: false, error: 'prompt preferredMode must be a non-empty string' };
+        }
+        const trimmedMode = parsed.preferredMode.trim();
+        if (!trimmedMode || trimmedMode.length > 64 || /[\s\0]/.test(trimmedMode)) {
+          return { ok: false, error: 'prompt preferredMode must be a valid mode id' };
+        }
+        preferredMode = trimmedMode;
+      }
       return {
         ok: true,
         msg: {
@@ -332,6 +343,7 @@ export function parseClientWsMessage(
           images,
           attachmentIds,
           ...(clientMessageId ? { clientMessageId } : {}),
+          ...(preferredMode ? { preferredMode } : {}),
         },
       };
     }

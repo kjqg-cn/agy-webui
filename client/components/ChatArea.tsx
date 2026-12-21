@@ -426,6 +426,9 @@ export function ChatArea({
   const prevClientWidthRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const isRunningRef = useRef(Boolean(session?.isRunning));
+  // Short post-turn / post-switch grace window so deferred Mermaid SVG or lazy images stay pinned at bottom,
+  // while immediately cancelling on any user click/keydown inside content so expanding Thought/Tool cards never jumps away.
+  const asyncTailSettleUntilRef = useRef(0);
   const lastUserMessageIdRef = useRef<string | null>(null);
   const smoothRafRef = useRef<number | null>(null);
   const smoothScrollingRef = useRef(false);
@@ -453,7 +456,11 @@ export function ChatArea({
     onLoadOlderRef.current = onLoadOlderMessages;
   }, [onLoadOlderMessages]);
   useEffect(() => {
-    isRunningRef.current = Boolean(session?.isRunning);
+    const nextRunning = Boolean(session?.isRunning);
+    if (isRunningRef.current && !nextRunning) {
+      asyncTailSettleUntilRef.current = Date.now() + 1500;
+    }
+    isRunningRef.current = nextRunning;
   }, [session?.isRunning]);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const showBlockingSessionLoader = sessionLoading && sessionBlockingLoad;
@@ -801,7 +808,7 @@ export function ChatArea({
           entry.target === contentRef.current &&
           pinnedToBottomRef.current &&
           !smoothScrollingRef.current &&
-          isRunningRef.current
+          (isRunningRef.current || Date.now() < asyncTailSettleUntilRef.current)
         ) {
           shouldPin = true;
         }
@@ -811,17 +818,30 @@ export function ChatArea({
       }
       prevScrollHeightRef.current = el.scrollHeight;
     });
+    const contentEl = contentRef.current;
+    const cancelSettleOnInteract = () => {
+      asyncTailSettleUntilRef.current = 0;
+    };
     ro.observe(el);
-    if (contentRef.current) {
-      ro.observe(contentRef.current);
+    if (contentEl) {
+      ro.observe(contentEl);
+      contentEl.addEventListener('pointerdown', cancelSettleOnInteract, true);
+      contentEl.addEventListener('keydown', cancelSettleOnInteract, true);
     }
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (contentEl) {
+        contentEl.removeEventListener('pointerdown', cancelSettleOnInteract, true);
+        contentEl.removeEventListener('keydown', cancelSettleOnInteract, true);
+      }
+    };
   }, [hasSessionContainer, session?.sessionId, pinScrollToBottom]);
 
   // Jump to bottom synchronously before paint when switching sessions or remounting the scroll container
   useLayoutEffect(() => {
     cancelSmoothScroll();
     clearMessageFlash();
+    asyncTailSettleUntilRef.current = Date.now() + 1500;
     pendingJumpRef.current = null;
     appliedPinBottomSeqRef.current = pinBottomSeq;
     prependAnchorRef.current = null;
@@ -1825,6 +1845,7 @@ const MessageBubble = React.memo(function MessageBubble({
             <AssistantTextCard
               key={block.id}
               text={block.text}
+              cwd={cwd}
               timestamp={block.timestamp}
               elapsedMs={block.elapsedMs}
               waitMs={block.waitMs}
@@ -1832,11 +1853,11 @@ const MessageBubble = React.memo(function MessageBubble({
               timingSource={block.timingSource}
               turnStatus={block.isTurnFinal ? message.turnStatus : undefined}
               onOpenFile={onOpenFile}
-              onForkTurn={
-                canForkTurn && blockIdx === lastTextBlockIdx && message.acpMessageId
-                  ? () => onForkFromMessage?.(message.acpMessageId!)
-                  : undefined
+              onPreviewImage={onPreviewImage}
+              forkMessageId={
+                canForkTurn && blockIdx === lastTextBlockIdx ? message.acpMessageId : undefined
               }
+              onForkFromMessage={onForkFromMessage}
               forkDisabled={forkDisabled}
             />
           );
@@ -1891,6 +1912,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
 const AssistantTextCard = React.memo(function AssistantTextCard({
   text,
+  cwd,
   timestamp,
   elapsedMs,
   waitMs,
@@ -1898,10 +1920,13 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   timingSource,
   turnStatus,
   onOpenFile,
-  onForkTurn,
+  onPreviewImage,
+  forkMessageId,
+  onForkFromMessage,
   forkDisabled = false,
 }: {
   text: string;
+  cwd?: string;
   timestamp?: string;
   elapsedMs?: number;
   waitMs?: number;
@@ -1909,7 +1934,9 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onForkTurn?: () => void;
+  onPreviewImage?: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
+  forkMessageId?: string;
+  onForkFromMessage?: (acpMessageId: string) => void;
   forkDisabled?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
@@ -1931,7 +1958,12 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   return (
     <div className="group rounded-2xl border border-slate-200/80 bg-white px-4 py-3 text-sm text-slate-800 shadow-xs dark:border-slate-800/80 dark:bg-slate-900/75 dark:text-slate-100">
       <div className="agy-md">
-        <MarkdownContent text={text} onOpenFile={onOpenFile} />
+        <MarkdownContent
+          text={text}
+          workspaceCwd={cwd}
+          onOpenFile={onOpenFile}
+          onPreviewImage={onPreviewImage}
+        />
       </div>
       <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-1.5 dark:border-slate-800/70">
         <div>
@@ -1951,11 +1983,11 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
           )}
         </div>
         <div className="flex items-center gap-1">
-          {onForkTurn && (
+          {forkMessageId && onForkFromMessage && (
             <button
               type="button"
               disabled={forkDisabled}
-              onClick={onForkTurn}
+              onClick={() => onForkFromMessage(forkMessageId)}
               className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-indigo-600 active:scale-95 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-sky-300"
               title="从该回合分叉为新会话（共享同一本地工作目录，不会回滚磁盘文件）"
               aria-label="从该回合分叉为新会话"

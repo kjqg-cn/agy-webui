@@ -91,30 +91,35 @@ export function GitDiffPane({
   }, [active, selectedFile, gitStatus?.files]);
 
   useEffect(() => {
-    if (!active || !cwd || gitStatus?.isRepo === false) return;
+    if (!active || !cwd || gitStatus?.isRepo === false) {
+      setLoading(false);
+      return;
+    }
     if (targetFile && targetFile.seq !== appliedTargetSeq) return;
+    const controller = new AbortController();
     let cancelled = false;
     setLoading(true);
     setDiffError(null);
     void api
-      .getGitDiff(cwd, selectedFile)
+      .getGitDiff(cwd, selectedFile, controller.signal)
       .then((res) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setDiffData(res);
           setDiffError(null);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setDiffData({ diff: '', stagedDiff: '' });
-          setDiffError(err instanceof Error ? err.message : '读取 Git 差异失败');
-        }
+        if (cancelled || controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setDiffData({ diff: '', stagedDiff: '' });
+        setDiffError(err instanceof Error ? err.message : '读取 Git 差异失败');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && !controller.signal.aborted) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [active, cwd, gitStatus?.isRepo, selectedFile, refreshTick, targetFile, appliedTargetSeq]);
 

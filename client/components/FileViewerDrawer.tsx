@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Code2, Copy, Eye, FileCode2, Loader2, X } from 'lucide-react';
-import { classifyMediaKind, type FilePreviewRequest, type FilePreviewResponse } from '@shared/protocol';
+import type { FilePreviewRequest, FilePreviewResponse } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { toDisplayRelativePath } from '../lib/fileLinks';
 import { useHighlightedLines } from '../lib/highlightLoader';
 import { inferHighlightLanguageFromPath } from '../lib/highlightMeta';
+import { resolveWorkspaceLightboxTarget } from '../lib/workspacePanel';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -200,22 +201,15 @@ export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewe
   const handleNestedOpenFile = useCallback(
     (nextReq: FilePreviewRequest, sourceEl?: HTMLElement) => {
       if (onPreviewImage && !nextReq.localContent && !nextReq.attachmentId && !nextReq.startLine) {
-        const mediaKind = classifyMediaKind(undefined, nextReq.path);
-        if (mediaKind) {
-          const effectiveCwd = nextReq.cwd || activeRequest?.cwd;
-          const mediaUrl = api.getWorkspaceMediaUrl(nextReq.path, effectiveCwd);
-          const downloadUrl = api.getWorkspaceMediaUrl(nextReq.path, effectiveCwd, true);
-          onPreviewImage(
-            {
-              kind: mediaKind,
-              src: mediaUrl,
-              name: toDisplayRelativePath(nextReq.path, effectiveCwd),
-              copyPath: nextReq.path,
-              downloadUrl,
-              openInNewTabUrl: mediaUrl,
-            },
-            sourceEl
-          );
+        const effectiveCwd = nextReq.cwd || activeRequest?.cwd;
+        const lightboxTarget = resolveWorkspaceLightboxTarget({
+          path: nextReq.path,
+          cwd: effectiveCwd,
+          name: toDisplayRelativePath(nextReq.path, effectiveCwd),
+          copyPath: nextReq.path,
+        });
+        if (lightboxTarget) {
+          onPreviewImage(lightboxTarget, sourceEl);
           return;
         }
       }

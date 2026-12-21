@@ -78,7 +78,7 @@ function hasBlockedTreeSegment(relPosix: string): boolean {
   for (const part of parts) {
     const lower = part.toLowerCase();
     if (lower === '.' || lower === '..') return true;
-    if (lower === '.git' || SENSITIVE_PATH_SEGMENTS.has(lower) || isInternalTransientDirName(lower)) {
+    if (SENSITIVE_PATH_SEGMENTS.has(lower) || isInternalTransientDirName(lower)) {
       return true;
     }
   }
@@ -571,7 +571,44 @@ export class WorkspaceService {
     }
 
     const safeResults = results.filter((p) => !isSensitiveFilePath(p));
-    return safeResults.slice(0, limit);
+    if (!gitFiles) {
+      return safeResults.slice(0, limit);
+    }
+
+    // Git ls-files can return tracked symlinks whose target is sensitive or outside the workspace.
+    // Validate only the top ranked candidates needed to fill `limit` so large repos stay fast.
+    let realWsPath: string;
+    try {
+      realWsPath = await fs.realpath(ws.path);
+    } catch {
+      return [];
+    }
+
+    const verified: string[] = [];
+    for (const rel of safeResults) {
+      if (verified.length >= limit) break;
+      const absCandidate = path.resolve(ws.path, rel);
+      if (isRelativePathOutsideRoot(path.relative(ws.path, absCandidate))) continue;
+      try {
+        const lst = await fs.lstat(absCandidate);
+        if (lst.isFile()) {
+          verified.push(rel);
+          continue;
+        }
+        if (lst.isSymbolicLink()) {
+          const realTarget = await fs.realpath(absCandidate);
+          if (isRelativePathOutsideRoot(path.relative(realWsPath, realTarget))) continue;
+          if (isSensitiveFilePath(realTarget)) continue;
+          const st = await fs.stat(realTarget);
+          if (st.isFile()) {
+            verified.push(rel);
+          }
+        }
+      } catch {
+        // Ignore broken symlinks or vanishing files
+      }
+    }
+    return verified;
   }
 
   async listWorkspaceTree(
@@ -787,10 +824,13 @@ export class WorkspaceService {
     const truncated = scanTruncated || totalEntries > clampedLimit;
     const sliced = candidates.slice(0, clampedLimit);
 
-    // Populate file sizes only for retained entries (bounds disk IO on huge dirs)
-    await Promise.all(
-      sliced.map(async (item) => {
-        if (!item.needsStat) return;
+    // Populate file sizes only for retained entries with bounded concurrency so large dirs do not saturate libuv threads
+    const statTargets = sliced.filter((item) => item.needsStat);
+    const STAT_CONCURRENCY = 16;
+    let statCursor = 0;
+    const workers = Array.from({ length: Math.min(STAT_CONCURRENCY, statTargets.length) }, async () => {
+      while (statCursor < statTargets.length) {
+        const item = statTargets[statCursor++];
         try {
           const st = await fs.lstat(item.fullPath);
           if (st.isFile()) {
@@ -799,8 +839,9 @@ export class WorkspaceService {
         } catch {
           // ignore transient stat failures
         }
-      })
-    );
+      }
+    });
+    await Promise.all(workers);
 
     return {
       cwd: ws.path,
@@ -828,9 +869,16 @@ export class WorkspaceService {
     }
   }
 
-  async readFilePreview(rawFilePath: string, rawCwd?: string): Promise<FilePreviewResponse> {
+  private async resolveWorkspaceReadTarget(
+    rawFilePath: string,
+    rawCwd: string | undefined,
+    opts: { missingLabel: string; sensitiveLabel: string }
+  ): Promise<{ nativeTarget: string; realTarget: string }> {
     if (!rawFilePath || typeof rawFilePath !== 'string') {
       throw new WorkspaceError('File path is required', 400);
+    }
+    if (rawFilePath.includes('\0')) {
+      throw new WorkspaceError('Invalid file path', 400);
     }
 
     const trimmedRaw = rawFilePath.trim();
@@ -838,14 +886,27 @@ export class WorkspaceService {
       throw new WorkspaceError('Invalid file path', 400);
     }
 
-    // Resolve relative paths (e.g. tool call locations) against the active trusted workspace when provided
+    // Reject Windows drive-relative paths like "C:foo.txt" that would bypass workspace-root resolution
+    if (process.platform === 'win32' && /^[A-Za-z]:(?![\\/])/.test(trimmedRaw)) {
+      throw new WorkspaceError('Invalid drive-relative file path', 400);
+    }
+
+    // Always validate explicitly supplied cwd against trustedWorkspaces before resolving any path
+    const scopedWs = rawCwd && rawCwd.trim() ? this.assertTrusted(rawCwd) : null;
+
     const looksAbsolute =
       path.isAbsolute(trimmedRaw) ||
       (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(trimmedRaw));
+
     let nativeTarget: string;
-    if (!looksAbsolute && rawCwd && rawCwd.trim()) {
-      const ws = this.assertTrusted(rawCwd);
-      nativeTarget = path.resolve(ws.path, trimmedRaw);
+    if (!looksAbsolute) {
+      if (!scopedWs) {
+        throw new WorkspaceError('相对文件路径必须指定受信任的工作区 cwd', 400);
+      }
+      nativeTarget = path.resolve(scopedWs.path, trimmedRaw);
+      if (isRelativePathOutsideRoot(path.relative(scopedWs.path, nativeTarget))) {
+        throw new WorkspaceError('文件路径越出当前工作区边界', 403);
+      }
     } else {
       nativeTarget = toNativePath(trimmedRaw);
     }
@@ -856,20 +917,42 @@ export class WorkspaceService {
 
     // Check sensitive filename / path BEFORE realpath
     if (isSensitiveFilePath(nativeTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程预览敏感文件：${path.basename(nativeTarget)}`, 403);
+      throw new WorkspaceError(`${opts.sensitiveLabel}：${path.basename(nativeTarget)}`, 403);
     }
 
     let realTarget: string;
     try {
       realTarget = await fs.realpath(nativeTarget);
     } catch {
-      throw new WorkspaceError(`文件不存在或无法访问：${nativeTarget}`, 404);
+      throw new WorkspaceError(`${opts.missingLabel}：${nativeTarget}`, 404);
     }
 
-    // Re-check AFTER realpath so symlinks (e.g. safe.txt -> .env) cannot bypass the sensitive-file block
+    // Re-check AFTER realpath so symlinks (e.g. safe.txt -> .env or .git/config) cannot bypass the block
     if (isSensitiveFilePath(realTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程预览敏感文件：${path.basename(realTarget)}`, 403);
+      throw new WorkspaceError(`${opts.sensitiveLabel}：${path.basename(realTarget)}`, 403);
     }
+
+    // For relative paths scoped to a workspace, also enforce realpath containment inside that workspace
+    if (!looksAbsolute && scopedWs) {
+      let realWs: string;
+      try {
+        realWs = await fs.realpath(scopedWs.path);
+      } catch {
+        throw new WorkspaceError(`工作区目录不存在或无法访问：${scopedWs.path}`, 404);
+      }
+      if (isRelativePathOutsideRoot(path.relative(realWs, realTarget))) {
+        throw new WorkspaceError('文件路径越出当前工作区边界', 403);
+      }
+    }
+
+    return { nativeTarget, realTarget };
+  }
+
+  async readFilePreview(rawFilePath: string, rawCwd?: string): Promise<FilePreviewResponse> {
+    const { realTarget } = await this.resolveWorkspaceReadTarget(rawFilePath, rawCwd, {
+      missingLabel: '文件不存在或无法访问',
+      sensitiveLabel: '出于安全保护，禁止远程预览敏感文件',
+    });
 
     const preStat = await fs.stat(realTarget);
     if (!preStat.isFile()) {
@@ -931,44 +1014,10 @@ export class WorkspaceService {
     rawFilePath: string,
     rawCwd?: string
   ): Promise<{ path: string; name: string; mimeType: string; isSvg: boolean; data: Buffer }> {
-    if (!rawFilePath || typeof rawFilePath !== 'string') {
-      throw new WorkspaceError('File path is required', 400);
-    }
-
-    const trimmedRaw = rawFilePath.trim();
-    if (!trimmedRaw) {
-      throw new WorkspaceError('Invalid file path', 400);
-    }
-
-    const looksAbsolute =
-      path.isAbsolute(trimmedRaw) ||
-      (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(trimmedRaw));
-    let nativeTarget: string;
-    if (!looksAbsolute && rawCwd && rawCwd.trim()) {
-      const ws = this.assertTrusted(rawCwd);
-      nativeTarget = path.resolve(ws.path, trimmedRaw);
-    } else {
-      nativeTarget = toNativePath(trimmedRaw);
-    }
-
-    if (!nativeTarget) {
-      throw new WorkspaceError('Invalid file path', 400);
-    }
-
-    if (isSensitiveFilePath(nativeTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(nativeTarget)}`, 403);
-    }
-
-    let realTarget: string;
-    try {
-      realTarget = await fs.realpath(nativeTarget);
-    } catch {
-      throw new WorkspaceError(`图片不存在或无法访问：${nativeTarget}`, 404);
-    }
-
-    if (isSensitiveFilePath(realTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(realTarget)}`, 403);
-    }
+    const { realTarget } = await this.resolveWorkspaceReadTarget(rawFilePath, rawCwd, {
+      missingLabel: '图片不存在或无法访问',
+      sensitiveLabel: '出于安全保护，禁止远程访问敏感文件',
+    });
 
     const ext = path.extname(realTarget).toLowerCase();
     const mimeType = WORKSPACE_IMAGE_MIME_BY_EXT[ext];
@@ -1026,44 +1075,10 @@ export class WorkspaceService {
     rawFilePath: string,
     rawCwd?: string
   ): Promise<{ path: string; name: string; mimeType: string; mediaKind: WorkspaceMediaKind; size: number; mtimeMs: number }> {
-    if (!rawFilePath || typeof rawFilePath !== 'string') {
-      throw new WorkspaceError('File path is required', 400);
-    }
-
-    const trimmedRaw = rawFilePath.trim();
-    if (!trimmedRaw) {
-      throw new WorkspaceError('Invalid file path', 400);
-    }
-
-    const looksAbsolute =
-      path.isAbsolute(trimmedRaw) ||
-      (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(trimmedRaw));
-    let nativeTarget: string;
-    if (!looksAbsolute && rawCwd && rawCwd.trim()) {
-      const ws = this.assertTrusted(rawCwd);
-      nativeTarget = path.resolve(ws.path, trimmedRaw);
-    } else {
-      nativeTarget = toNativePath(trimmedRaw);
-    }
-
-    if (!nativeTarget) {
-      throw new WorkspaceError('Invalid file path', 400);
-    }
-
-    if (isSensitiveFilePath(nativeTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(nativeTarget)}`, 403);
-    }
-
-    let realTarget: string;
-    try {
-      realTarget = await fs.realpath(nativeTarget);
-    } catch {
-      throw new WorkspaceError(`媒体文件不存在或无法访问：${nativeTarget}`, 404);
-    }
-
-    if (isSensitiveFilePath(realTarget)) {
-      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(realTarget)}`, 403);
-    }
+    const { realTarget } = await this.resolveWorkspaceReadTarget(rawFilePath, rawCwd, {
+      missingLabel: '媒体文件不存在或无法访问',
+      sensitiveLabel: '出于安全保护，禁止远程访问敏感文件',
+    });
 
     const mimeType = getWorkspaceMediaMimeByExt(realTarget);
     const mediaKind = mimeType ? classifyMediaKind(mimeType) : null;
@@ -1202,7 +1217,7 @@ const SENSITIVE_EXACT_NAMES = new Set([
   'credentials.json',
 ]);
 
-const SENSITIVE_PATH_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube']);
+const SENSITIVE_PATH_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.git', '.hg', '.svn']);
 
 export function isSensitiveFileName(baseLower: string): boolean {
   if (baseLower === '.env.example' || baseLower === '.env.sample' || baseLower === '.env.template') {
@@ -1218,8 +1233,11 @@ export function isSensitiveFileName(baseLower: string): boolean {
 export function isSensitiveFilePath(fullPath: string): boolean {
   const normalized = fullPath.replace(/\\/g, '/');
   const parts = normalized.split('/').filter(Boolean);
-  for (const part of parts.slice(0, -1)) {
-    if (SENSITIVE_PATH_SEGMENTS.has(part.toLowerCase())) return true;
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (SENSITIVE_PATH_SEGMENTS.has(lower) || isInternalTransientDirName(lower)) {
+      return true;
+    }
   }
   const baseLower = (parts[parts.length - 1] || '').toLowerCase();
   return isSensitiveFileName(baseLower);

@@ -318,7 +318,7 @@ export class AcpClient extends EventEmitter {
     this.rl = rl;
     rl.on('line', (line) => {
       if (this.proc !== child) return;
-      this.handleStdoutLine(line);
+      this.handleStdoutLine(line, child);
     });
 
     child.on('error', (err) => {
@@ -413,7 +413,7 @@ export class AcpClient extends EventEmitter {
     }, delayMs);
   }
 
-  private handleStdoutLine(line: string): void {
+  private handleStdoutLine(line: string, child: ChildProcessWithoutNullStreams | null = this.proc): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg: Record<string, unknown>;
@@ -454,7 +454,7 @@ export class AcpClient extends EventEmitter {
         method,
         params,
         respond: (result: unknown) => {
-          if (replied) return;
+          if (replied || this.proc !== child) return;
           replied = true;
           try {
             this.writeJson({ jsonrpc: '2.0', id: reqId, result });
@@ -463,7 +463,7 @@ export class AcpClient extends EventEmitter {
           }
         },
         reject: (code: number, message: string) => {
-          if (replied) return;
+          if (replied || this.proc !== child) return;
           replied = true;
           try {
             this.writeJson({ jsonrpc: '2.0', id: reqId, error: { code, message } });
@@ -530,6 +530,18 @@ export class AcpClient extends EventEmitter {
   async notify(method: string, params: Record<string, unknown> = {}): Promise<void> {
     await this.ensureStarted();
     this.writeJson({ jsonrpc: '2.0', method, params });
+  }
+
+  /**
+   * Sends a JSON-RPC notification only when an active ACP child process is already connected
+   * (never spawns a replacement child process on disconnect, e.g. for `session/cancel`).
+   */
+  notifyIfConnected(method: string, params: Record<string, unknown> = {}): boolean {
+    if (!this.connected || !this.proc || this.proc.killed || !this.proc.stdin.writable) {
+      return false;
+    }
+    this.writeJson({ jsonrpc: '2.0', method, params });
+    return true;
   }
 
   private rejectAllPending(err: Error): void {

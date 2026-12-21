@@ -83,13 +83,16 @@ interface ComposerProps {
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
   onOpenResume: () => void;
-  onForkSession?: (initialPrompt?: string) => Promise<boolean> | boolean;
+  onForkSession?: (
+    initialPrompt?: string
+  ) => Promise<boolean | { ok: boolean; followUpSent?: boolean }> | boolean;
   onOpenWorkspacePanel?: (
     tab: WorkspacePanelTab,
     opts?: { outlineMode?: 'outline' | 'search'; query?: string }
   ) => void;
   onLocalSlashAction?: (action: LocalExtraSlashAction) => void;
   onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
+  onRevokePreviewUrl?: (url: string) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -107,6 +110,9 @@ interface PendingAttachment {
 const MAX_ATTACHMENTS = 5;
 const MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENTS_BYTES = 20 * 1024 * 1024;
+// WebUI slash commands that accept optional arguments (or trigger side effects like /fork):
+// selecting them from completion/menu inserts `/<cmd> ` so the user can type arguments instead of executing prematurely.
+const WEBUI_ARG_COMMANDS = new Set(['fork', 'btw', 'files', 'diff', 'outline', 'search', 'model', 'effort']);
 const SAFE_RASTER_IMAGE_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -274,6 +280,7 @@ export function Composer({
   onOpenWorkspacePanel,
   onLocalSlashAction,
   onPreviewImage,
+  onRevokePreviewUrl,
   onOpenFile,
   onError,
   inputRef,
@@ -354,16 +361,37 @@ export function Composer({
   const quickTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quickSlashStripRef = useRef<HTMLDivElement | null>(null);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
+  const onRevokePreviewUrlRef = useRef(onRevokePreviewUrl);
+  const failedForkFollowUpRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    onRevokePreviewUrlRef.current = onRevokePreviewUrl;
+  }, [onRevokePreviewUrl]);
+
+  const revokePreviewUrl = (url?: string) => {
+    if (!url) return;
+    if (onRevokePreviewUrlRef.current) {
+      onRevokePreviewUrlRef.current(url);
+    } else {
+      URL.revokeObjectURL(url);
+    }
+  };
 
   useEffect(() => {
     attachmentsRef.current = attachments;
   }, [attachments]);
 
-  // Revoke any remaining local ObjectURLs on unmount
+  // Revoke any remaining local ObjectURLs on unmount (deferring if still open in ImageLightbox)
   useEffect(() => {
     return () => {
       for (const att of attachmentsRef.current) {
-        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+        if (att.previewUrl) {
+          if (onRevokePreviewUrlRef.current) {
+            onRevokePreviewUrlRef.current(att.previewUrl);
+          } else {
+            URL.revokeObjectURL(att.previewUrl);
+          }
+        }
       }
     };
   }, []);
@@ -684,45 +712,69 @@ export function Composer({
 
   const runForkCommand = async (forkPrompt?: string): Promise<boolean> => {
     if (!onForkSession) return false;
+    failedForkFollowUpRef.current = null;
     setAttachMenuOpen(false);
     setQuickMenuOpen(false);
     setSending(true);
     setSendStage({ phase: 'sending' });
     try {
-      return Boolean(await onForkSession(forkPrompt || undefined));
+      const result = await onForkSession(forkPrompt || undefined);
+      if (typeof result === 'boolean') return result;
+      if (result.ok && result.followUpSent === false && forkPrompt?.trim()) {
+        // Fork succeeded and switched to the new session, but the follow-up prompt failed:
+        // record ONLY the plain follow-up text (never `/fork ...`) so retrying won't create a duplicate branch.
+        failedForkFollowUpRef.current = forkPrompt.trim();
+      }
+      return Boolean(result.ok);
     } finally {
       setSending(false);
       setSendStage(null);
     }
   };
 
-  const applySlashCommand = (cmd: AcpSlashCommand) => {
+  const applyPostForkTextUpdate = () => {
+    const failedFollowUp = failedForkFollowUpRef.current;
+    failedForkFollowUpRef.current = null;
+    if (failedFollowUp) {
+      setText(failedFollowUp);
+      pendingCaretPosRef.current = failedFollowUp.length;
+    } else {
+      setText('');
+    }
+  };
+
+  const applySlashCommand = (cmd: AcpSlashCommand, mode: 'complete' | 'select' = 'select') => {
     setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     setSlashDismissed(false);
     setQuickMenuOpen(false);
     const trimmedStart = text.trimStart();
     const isSlashInput = trimmedStart.startsWith('/');
-    if (cmd.source === 'webui') {
-      const localSlash = tryHandleLocalPanelSlash(`/${cmd.name}`);
-      if (localSlash.handled) {
-        if (localSlash.forkPrompt !== undefined) {
-          if (sending || disabled || submitDisabled) return;
-          void runForkCommand(localSlash.forkPrompt).then((ok) => {
-            if (ok && isSlashInput) setText('');
-          });
-          return;
-        }
-        if (isSlashInput) setText('');
+    const shouldOnlyComplete =
+      mode === 'complete' || cmd.source !== 'webui' || WEBUI_ARG_COMMANDS.has(cmd.name.toLowerCase());
+
+    if (shouldOnlyComplete) {
+      if (disabled || sending) return;
+      const nextText = !isSlashInput && text.trim().length > 0 ? `/${cmd.name} ${text}` : `/${cmd.name} `;
+      setText(nextText);
+      pendingCaretPosRef.current = cmd.name.length + 2;
+      textareaRef.current?.focus();
+      return;
+    }
+
+    if (sending || disabled || submitDisabled) return;
+    const localSlash = tryHandleLocalPanelSlash(`/${cmd.name}`);
+    if (localSlash.handled) {
+      if (localSlash.forkPrompt !== undefined) {
+        void runForkCommand(localSlash.forkPrompt).then((ok) => {
+          if (ok && isSlashInput) applyPostForkTextUpdate();
+        });
         return;
       }
       if (isSlashInput) setText('');
-      void onSend(`/${cmd.name}`, []);
       return;
     }
-    const nextText = !isSlashInput && text.trim().length > 0 ? `/${cmd.name} ${text}` : `/${cmd.name} `;
-    setText(nextText);
-    pendingCaretPosRef.current = cmd.name.length + 2;
-    textareaRef.current?.focus();
+    if (isSlashInput) setText('');
+    void onSend(`/${cmd.name}`, []);
   };
 
   const handleSelectSnippet = async (snippet: PromptSnippet, forceInsert = false) => {
@@ -737,7 +789,7 @@ export function Composer({
         if (localSlash.forkPrompt !== undefined) {
           const ok = await runForkCommand(localSlash.forkPrompt);
           if (ok) {
-            setText('');
+            applyPostForkTextUpdate();
             setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
             setSlashDismissed(false);
           } else {
@@ -816,7 +868,7 @@ export function Composer({
         if (localSlash.forkPrompt !== undefined) {
           const ok = await runForkCommand(localSlash.forkPrompt);
           if (ok) {
-            setText('');
+            applyPostForkTextUpdate();
             setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
             setSlashDismissed(false);
           }
@@ -851,7 +903,7 @@ export function Composer({
       if (ok) {
         pendingSubmitRef.current = null;
         for (const item of payloadItems) {
-          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+          revokePreviewUrl(item.previewUrl);
         }
         setText('');
         setAttachments((prev) => prev.filter((a) => !payloadIds.has(a.id)));
@@ -890,16 +942,21 @@ export function Composer({
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         e.preventDefault();
         const chosen = matchedCommands[selectedIndex] || matchedCommands[0];
+        if (!chosen) return;
+        if (e.key === 'Tab') {
+          applySlashCommand(chosen, 'complete');
+          return;
+        }
+        const trimmedLower = text.trim().toLowerCase();
         const exactMatch =
-          e.key === 'Enter' &&
-          chosen &&
-          text.trim().toLowerCase() === `/${chosen.name.toLowerCase()}`;
+          trimmedLower === `/${chosen.name.toLowerCase()}` ||
+          Boolean(chosen.aliases?.some((alias) => trimmedLower === `/${alias.toLowerCase()}`));
         if (exactMatch) {
           setSlashDismissed(true);
           void handleSend();
           return;
         }
-        applySlashCommand(chosen);
+        applySlashCommand(chosen, 'select');
         return;
       }
     }
@@ -1066,11 +1123,11 @@ export function Composer({
 
   const removeAttachment = (id: string) => {
     if (sending) return;
-    setAttachments((prev) => {
-      const target = prev.find((a) => a.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((a) => a.id !== id);
-    });
+    const target = attachmentsRef.current.find((a) => a.id === id);
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+    if (target?.previewUrl) {
+      revokePreviewUrl(target.previewUrl);
+    }
   };
 
   const openPicker = (ref: React.RefObject<HTMLInputElement | null>) => {
@@ -1230,17 +1287,24 @@ export function Composer({
                   )}
                 </div>
                 <div ref={quickSlashStripRef} className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                  {quickSlashCommands.map((cmd) => (
-                    <button
-                      key={cmd.name}
-                      type="button"
-                      onClick={() => applySlashCommand(cmd)}
-                      title={cmd.description}
-                      className="inline-flex shrink-0 items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-500/10 hover:text-indigo-700 active:scale-95 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200"
-                    >
-                      /{cmd.name}
-                    </button>
-                  ))}
+                  {quickSlashCommands.map((cmd) => {
+                    const cmdDisabled =
+                      disabled ||
+                      sending ||
+                      (cmd.source === 'webui' && !WEBUI_ARG_COMMANDS.has(cmd.name.toLowerCase()) && Boolean(submitDisabled));
+                    return (
+                      <button
+                        key={cmd.name}
+                        type="button"
+                        disabled={cmdDisabled}
+                        onClick={() => applySlashCommand(cmd, 'select')}
+                        title={cmd.description}
+                        className="inline-flex shrink-0 items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-500/10 hover:text-indigo-700 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200"
+                      >
+                        /{cmd.name}
+                      </button>
+                    );
+                  })}
                   {availableCommands.length > 0 && (
                     <button
                       type="button"
@@ -1287,28 +1351,35 @@ export function Composer({
               <div className="p-1.5">
               {showAllSlash ? (
                 <div className="space-y-0.5">
-                  {availableCommands.map((cmd) => (
-                    <button
-                      key={cmd.name}
-                      type="button"
-                      onClick={() => applySlashCommand(cmd)}
-                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/90"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-mono font-semibold">/{cmd.name}</span>
-                        <span className="ml-2 text-slate-500 dark:text-slate-400">{cmd.description}</span>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          cmd.source === 'acp'
-                            ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                            : 'bg-purple-500/15 text-purple-600 dark:text-purple-300'
-                        }`}
+                  {availableCommands.map((cmd) => {
+                    const cmdDisabled =
+                      disabled ||
+                      sending ||
+                      (cmd.source === 'webui' && !WEBUI_ARG_COMMANDS.has(cmd.name.toLowerCase()) && Boolean(submitDisabled));
+                    return (
+                      <button
+                        key={cmd.name}
+                        type="button"
+                        disabled={cmdDisabled}
+                        onClick={() => applySlashCommand(cmd, 'select')}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-200 dark:hover:bg-slate-800/90"
                       >
-                        {cmd.source === 'acp' ? 'ACP' : 'WebUI'}
-                      </span>
-                    </button>
-                  ))}
+                        <div className="min-w-0">
+                          <span className="font-mono font-semibold">/{cmd.name}</span>
+                          <span className="ml-2 text-slate-500 dark:text-slate-400">{cmd.description}</span>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            cmd.source === 'acp'
+                              ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                              : 'bg-purple-500/15 text-purple-600 dark:text-purple-300'
+                          }`}
+                        >
+                          {cmd.source === 'acp' ? 'ACP' : 'WebUI'}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : promptSnippets.length === 0 ? (
                 <div className="px-3 py-5 text-center text-xs text-slate-500 dark:text-slate-400">

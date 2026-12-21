@@ -2064,9 +2064,11 @@ test('R8-01/02/03/04/06: AttachmentStore ENOENT recovery & ext fallback, HTTP co
     // 1. R8-02: Missing/octet-stream MIME falls back for safe raster image extensions (never SVG),
     //    and survives external deletion of the temp upload directory without sticky ENOENT.
     const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
-    const savedNoMimePng = await attachments.saveBuffer(pngBytes, 'photo.JPG', 'application/octet-stream');
-    assert.equal(savedNoMimePng.kind, 'image');
-    assert.equal(savedNoMimePng.mimeType, 'image/jpeg');
+    const jpegBytes = Buffer.from('ffd8ffe000104a46494600010100000100010000', 'hex');
+    const webpBytes = Buffer.from('5249464610000000574542505650382004000000', 'hex');
+    const savedNoMimeJpeg = await attachments.saveBuffer(jpegBytes, 'photo.JPG', 'application/octet-stream');
+    assert.equal(savedNoMimeJpeg.kind, 'image');
+    assert.equal(savedNoMimeJpeg.mimeType, 'image/jpeg');
 
     const savedSvg = await attachments.saveBuffer(Buffer.from('<svg></svg>', 'utf8'), 'x.svg', 'application/octet-stream');
     assert.equal(savedSvg.kind, 'file'); // Never promoted to inline image!
@@ -2079,10 +2081,10 @@ test('R8-01/02/03/04/06: AttachmentStore ENOENT recovery & ext fallback, HTTP co
     assert.ok((await attachments.readBuffer(recovered.attachmentId))?.equals(pngBytes));
 
     await fs.rm(uploadDir, { recursive: true, force: true });
-    const recoveredSync = attachments.saveBufferSync(pngBytes, 'after-clean-sync.webp', '');
+    const recoveredSync = attachments.saveBufferSync(webpBytes, 'after-clean-sync.webp', '');
     assert.equal(recoveredSync.kind, 'image');
     assert.equal(recoveredSync.mimeType, 'image/webp');
-    assert.ok((await attachments.readBuffer(recoveredSync.attachmentId))?.equals(pngBytes));
+    assert.ok((await attachments.readBuffer(recoveredSync.attachmentId))?.equals(webpBytes));
 
     // 2. R8-01/03/04: preferredConfig on auto-load, reloaded flag, deterministic replay IDs,
     //    cursorExpired on unknown cursor, desktop subscriber limit preservation, & HTTP cancel/permission/elicitation
@@ -7995,7 +7997,7 @@ test('P3-3: SessionManager sends native ACP audio/video/PDF blocks when supporte
 
     // 1) Native multimodal send when promptCapabilities.audio + embeddedContext are true
     const audioBuf = Buffer.from('ID3-fake-mp3-data');
-    const videoBuf = Buffer.from('fake-mp4-data');
+    const videoBuf = Buffer.from('\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41', 'latin1');
     const pdfBuf = Buffer.from('%PDF-1.4\n%%EOF');
     const audioAtt = await attachments.saveBuffer(audioBuf, 'note.mp3', 'audio/mp3');
     const videoAtt = await attachments.saveBuffer(videoBuf, 'repro.mp4', 'video/mp4');
@@ -8036,7 +8038,11 @@ test('P3-3: SessionManager sends native ACP audio/video/PDF blocks when supporte
 
     // 3) Graceful fallback when attachment exceeds INLINE_MEDIA_MAX_BYTES (10 MB)
     promptCaps = { image: true, audio: true, embeddedContext: true };
-    const bigPdf = await attachments.saveBuffer(Buffer.alloc(INLINE_MEDIA_MAX_BYTES + 128, 0x25), 'huge.pdf', 'application/pdf');
+    const bigPdf = await attachments.saveBuffer(
+      Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(INLINE_MEDIA_MAX_BYTES + 128, 0x25)]),
+      'huge.pdf',
+      'application/pdf'
+    );
     const t3 = await mgr.acceptAndStartPrompt('sess-p33-1', 'Large PDF', [], [bigPdf.attachmentId], wsDir);
     await t3.completion;
     const blocks3 = sentPrompts[2];
@@ -8971,6 +8977,15 @@ test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, a
     emitter.emit('notification', { method: 'session/update', params: { sessionId, update } });
   };
 
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+  };
+  const mgrHolder: { current: SessionManager | null } = { current: null };
   let promptStep = 0;
   const fakeAcp = Object.assign(emitter, {
     getStatus: () => ({ connected: true, serverName: 'mock', version: '1.6.1', stderrTail: [] }),
@@ -9117,8 +9132,10 @@ test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, a
             title: 'read_file',
             status: 'completed',
           });
-          // Allow opening mid-turn manual compact scan to finish before triggering subsequent auto-compaction
-          await new Promise((r) => setTimeout(r, 60));
+          // Wait deterministically for opening mid-turn manual compact scan before triggering subsequent auto-compaction
+          await waitUntil(() =>
+            Boolean(mgrHolder.current?.getCachedSnapshot(sidLive, 0)?.messages.some((m) => m.id === 'msg_compact_121'))
+          );
 
           // Grow context > 100k, emit planner + auto CHECKPOINT, then drop usage < 60%
           emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 220_000, size: 1_000_000 });
@@ -9150,8 +9167,10 @@ test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, a
             'utf8'
           );
           emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 35_000, size: 1_000_000 });
-          // Wait for live mid-turn auto scan to run BEFORE emitting post-compaction reply
-          await new Promise((r) => setTimeout(r, 60));
+          // Wait deterministically for live mid-turn auto scan BEFORE emitting post-compaction reply
+          await waitUntil(() =>
+            Boolean(mgrHolder.current?.getCachedSnapshot(sidLive, 0)?.messages.some((m) => m.id === 'msg_compact_130'))
+          );
 
           await fs.appendFile(
             liveTranscriptPath,
@@ -9210,6 +9229,7 @@ test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, a
     compactRetryDelaysMs: [10],
     brainRoots: [brainDir],
   });
+  mgrHolder.current = mgr;
 
   try {
     const snap = await mgr.loadOrGetSession(sidHist, wsDir, true, undefined, 0);
@@ -9349,6 +9369,509 @@ test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, a
     const boundedTail = selectAdaptiveTailMessages(oversizedSplitTurn, 'mobile');
     assert.ok(boundedTail.length <= 10, `expected bounded tail <= 10, got ${boundedTail.length}`);
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261222_01: SessionManager auth broadcast, turn token isolation, closeSession cleanup, compaction_update delta, fork/preferredMode fail-closed, replay ref-note merge, and slash aliases', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev22-sm-'));
+  const wsA = path.join(tmpDir, 'ws-a');
+  const wsB = path.join(tmpDir, 'ws-b');
+  const brainDir = path.join(tmpDir, 'brain');
+  const uploadDir = path.join(tmpDir, 'uploads');
+  await fs.mkdir(wsA, { recursive: true });
+  await fs.mkdir(wsB, { recursive: true });
+
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ approvalMode: 'auto-edit' }), 'utf8');
+
+  // 1) P2-05: mergeSlashCommands deduplicates WebUI aliases (clear/quota/settings/updates)
+  const mergedCmds = mergeSlashCommands([
+    { name: 'clear', description: 'ACP clear', source: 'acp' },
+    { name: 'quota', description: 'ACP quota', source: 'acp' },
+    { name: 'compact', description: 'ACP compact', source: 'acp' },
+  ]);
+  assert.equal(mergedCmds.filter((c) => c.name === 'clear' || c.name === 'new').length, 1);
+  assert.equal(mergedCmds.filter((c) => c.name === 'quota' || c.name === 'usage').length, 1);
+  assert.equal(mergedCmds.find((c) => c.name === 'new')?.source, 'webui');
+  assert.equal(mergedCmds.find((c) => c.name === 'compact')?.source, 'acp');
+
+  // 2) P2-03 + P1-03: replay merges uploaded-attachment ref notes without splitting userTurnIndex, while still splitting pure `/compact`, and dedupes/binds inline media
+  const attachments = new AttachmentStore(uploadDir);
+  const pngB64 = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex').toString('base64');
+  const makeReplayState = () => ({
+    sessionId: 'sess-replay-p203',
+    cwd: wsA,
+    title: 'Replay',
+    isRunning: false,
+    stateVersion: 0,
+    activePromptCount: 0,
+    isReplaying: true,
+    silentRehydrate: false,
+    pendingLocalPromptTexts: [],
+    lastActiveAt: Date.now(),
+    usage: null,
+    configOptions: [],
+    modes: null,
+    acpCommands: [],
+    messages: [] as ChatMessage[],
+    pendingPermissions: new Map(),
+    pendingElicitations: new Map(),
+    subscribers: new Set<WebSocket>(),
+    lastError: null,
+  });
+  const replayState = makeReplayState();
+  applyAcpSessionUpdate(replayState, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '请帮我看这个大文件' },
+  }, attachments);
+  applyAcpSessionUpdate(replayState, {
+    sessionUpdate: 'user_message_chunk',
+    content: {
+      type: 'text',
+      text: '[用户上传了附件「big.bin」（application/octet-stream，12.0 MB），已保存至临时路径：/tmp/big.bin。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]',
+    },
+  }, attachments);
+  applyAcpSessionUpdate(replayState, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'image', data: pngB64, mimeType: 'image/png' },
+  }, attachments);
+  assert.equal(replayState.messages.length, 1, 'attachment ref note must merge into same user turn');
+  assert.equal(replayState.messages[0].blocks.length, 3);
+  const imgBlk1 = replayState.messages[0].blocks[2];
+  assert.equal(imgBlk1.kind, 'image');
+  assert.ok(imgBlk1.attachmentId);
+  assert.equal(attachments.get(imgBlk1.attachmentId!)?.workspacePath, wsA);
+
+  // Replaying identical image again reuses dedupeKey instead of allocating a second temp file
+  const replayState2 = makeReplayState();
+  applyAcpSessionUpdate(replayState2, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'image', data: pngB64, mimeType: 'image/png' },
+  }, attachments);
+  const imgBlk2 = replayState2.messages[0].blocks[0];
+  assert.equal(imgBlk2.kind, 'image');
+  assert.equal(imgBlk2.attachmentId, imgBlk1.attachmentId);
+
+  // Pure /compact followed by an attachment-only next turn MUST still split into 2 user turns
+  const pureCompactReplay = makeReplayState();
+  applyAcpSessionUpdate(pureCompactReplay, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '/compact' },
+  });
+  applyAcpSessionUpdate(pureCompactReplay, {
+    sessionUpdate: 'user_message_chunk',
+    content: {
+      type: 'text',
+      text: '[用户上传了附件「big.bin」（application/octet-stream，12.0 MB），已保存至临时路径：/tmp/big.bin。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]',
+    },
+  });
+  assert.equal(pureCompactReplay.messages.length, 2);
+
+  // 3) P3-01: AcpClient.notifyIfConnected does not spawn child when disconnected
+  const acpDisconnected = new AcpClient({ agyBin: 'nonexistent-agy-bin' });
+  assert.equal(acpDisconnected.notifyIfConnected('session/cancel', { sessionId: 's-1' }), false);
+
+  // 4) Full SessionManager verification: P1-01, P1-05, P1-06, P1-07, P1-08, P1-09, P2-01, P2-02
+  const emitter = new EventEmitter();
+  let acpConnected = true;
+  const turn1Gate: { release: (() => void) | null } = { release: null };
+  const closeLoadGate: { release: (() => void) | null } = { release: null };
+  let failNextForkLoad = false;
+  let forkCallCount = 0;
+  const closedInAcp: string[] = [];
+  const cancelledInAcp: string[] = [];
+  const setModesInAcp: Array<{ sessionId: string; modeId: string }> = [];
+  let promptCounter = 0;
+
+  const sidMain = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const sidForked = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const sidCloseRace = 'cccccccc-3333-4333-8333-333333333333';
+  const sidPreUsage = 'dddddddd-4444-4444-8444-444444444444';
+
+  const fakeAcp = Object.assign(emitter, {
+    getStatus: () => ({ connected: acpConnected, serverName: 'fake', version: '1.6.1' }),
+    getPromptCapabilities: () => ({ image: true, audio: true, embeddedContext: true }),
+    async recycle() {},
+    notifyIfConnected(method: string, params: Record<string, unknown>) {
+      if (!acpConnected) return false;
+      if (method === 'session/cancel') cancelledInAcp.push(String(params.sessionId));
+      return true;
+    },
+    async notify(method: string, params: Record<string, unknown>) {
+      if (method === 'session/cancel') cancelledInAcp.push(String(params.sessionId));
+    },
+    async request(method: string, params: Record<string, unknown>) {
+      if (method === 'session/list') {
+        return {
+          sessions: [
+            { sessionId: sidMain, cwd: wsA, title: 'Main Session' },
+            { sessionId: sidForked, cwd: wsA, title: 'Forked Session' },
+            { sessionId: sidCloseRace, cwd: wsA, title: 'Close Race' },
+            { sessionId: sidPreUsage, cwd: wsA, title: 'Pre Usage Compact' },
+          ],
+        };
+      }
+      if (method === 'session/close') {
+        closedInAcp.push(String(params.sessionId));
+        return {};
+      }
+      if (method === 'session/set_mode') {
+        setModesInAcp.push({ sessionId: String(params.sessionId), modeId: String(params.modeId) });
+        return {};
+      }
+      if (method === 'session/set_config_option') {
+        return {
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              type: 'select',
+              currentValue: String(params.value),
+              options: [
+                { value: 'model-a', name: 'Model A' },
+                { value: 'model-b', name: 'Model B' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/fork') {
+        forkCallCount += 1;
+        return {
+          sessionId: sidForked,
+          modes: {
+            currentModeId: 'plan',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+              { id: 'auto_edit', name: 'Auto Edit' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [
+                { value: 'model-a', name: 'Model A' },
+                { value: 'model-b', name: 'Model B' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/load') {
+        const sid = String(params.sessionId);
+        if (sid === sidForked && failNextForkLoad) {
+          failNextForkLoad = false;
+          throw new Error('transient load failure');
+        }
+        if (sid === sidCloseRace) {
+          await new Promise<void>((resolve) => {
+            closeLoadGate.release = resolve;
+          });
+        }
+        if (sid === sidForked) {
+          // Return empty metadata so session/fork fallbackMeta (P1-09) is exercised
+          return { sessionId: sid };
+        }
+        return {
+          sessionId: sid,
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+              { id: 'auto_edit', name: 'Auto Edit' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [
+                { value: 'model-a', name: 'Model A' },
+                { value: 'model-b', name: 'Model B' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/prompt') {
+        const sid = String(params.sessionId);
+        promptCounter += 1;
+        if (sid === sidMain && promptCounter === 1) {
+          await new Promise<void>((resolve) => {
+            turn1Gate.release = resolve;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        if (sid === sidPreUsage) {
+          // Simulate multi-step turn: pre-compaction usage_update (240K), then trailing auto CHECKPOINT without post-compact PLANNER_RESPONSE
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 240_000, size: 1_000_000 } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } },
+            },
+          });
+          const logFile = path.join(brainDir, sid, '.system_generated', 'logs', 'transcript.jsonl');
+          await fs.mkdir(path.dirname(logFile), { recursive: true });
+          await fs.writeFile(
+            logFile,
+            [
+              JSON.stringify({
+                step_index: 1,
+                type: 'USER_INPUT',
+                source: 'USER_EXPLICIT',
+                created_at: new Date().toISOString(),
+                content: '<USER_REQUEST>\nLong task\n</USER_REQUEST>',
+              }),
+              JSON.stringify({
+                step_index: 2,
+                type: 'PLANNER_RESPONSE',
+                source: 'MODEL',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 240000,
+                cache_read_tokens: 0,
+                content: 'Working...',
+              }),
+              JSON.stringify({
+                step_index: 3,
+                type: 'CHECKPOINT',
+                source: 'SYSTEM',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 240000,
+                cache_read_tokens: 0,
+                output_tokens: 2000,
+              }),
+            ].join('\n') + '\n',
+            'utf8'
+          );
+          return { stopReason: 'end_turn' };
+        }
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  });
+
+  let revokedSocketAllowed = true;
+  const revokedSent: string[] = [];
+  let revokedClosedCode: number | null = null;
+  const makeFakeWs = (authorizedRef?: () => boolean) => {
+    const sent: string[] = [];
+    const ws = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      readyState: 1,
+      send(data: string) {
+        sent.push(data);
+        if (authorizedRef) revokedSent.push(data);
+      },
+      close(code?: number) {
+        ws.readyState = 3;
+        if (authorizedRef) revokedClosedCode = code ?? 1000;
+      },
+    });
+    return { ws: ws as unknown as WebSocket, sent };
+  };
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token-rev22-sm-0001',
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: true,
+    extraWorkspaces: [wsA, wsB],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    runtimeRoot: tmpDir,
+  } as unknown as ServerConfig;
+  const workspaces = new WorkspaceService(cfg);
+  const { ws: revokedWs } = makeFakeWs(() => revokedSocketAllowed);
+  const { ws: goodWs, sent: goodSent } = makeFakeWs();
+  const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+    initialMetaWaitMs: 0,
+    compactRetryDelaysMs: [10],
+    brainRoots: [brainDir],
+    attachments,
+    isSocketAuthorized: (ws) => (ws === revokedWs ? revokedSocketAllowed : true),
+  });
+
+  try {
+    // P1-01: loadSessionFromAcp reload broadcast MUST check canSendToSocket and close revoked sockets
+    await mgr.subscribe(revokedWs, sidMain, false);
+    await mgr.subscribe(goodWs, sidMain, false);
+    revokedSent.length = 0;
+    goodSent.length = 0;
+    revokedSocketAllowed = false;
+    await mgr.loadOrGetSession(sidMain, wsA, true);
+    assert.equal(revokedSent.length, 0, 'revoked socket must NOT receive reload snapshot');
+    assert.equal(revokedClosedCode, 4001);
+    assert.equal(goodSent.length, 1);
+
+    // P1-05: ACP disconnect while Turn 1 is in flight must not let late Turn 1 finally kill Turn 2
+    const t1 = await mgr.acceptAndStartPrompt(sidMain, 'Turn 1');
+    acpConnected = false;
+    emitter.emit('status', { connected: false, version: '1.6.1', error: 'dropped' });
+    acpConnected = true;
+    emitter.emit('status', { connected: true, version: '1.6.1' });
+    // Now start Turn 2 (blocking? no, Turn 2 finishes normally only after we check Turn 1 settling doesn't clobber)
+    const oldRelease = turn1Gate.release;
+    assert.ok(oldRelease);
+    const t2 = await mgr.acceptAndStartPrompt(sidMain, 'Turn 2');
+    oldRelease(); // Let orphaned Turn 1 resolve concurrently with Turn 2
+    await t1.completion;
+    await t2.completion;
+    const snapAfterDisconnect = mgr.getCachedSnapshot(sidMain, 0);
+    assert.ok(snapAfterDisconnect);
+    assert.equal(snapAfterDisconnect.lastError, null);
+
+    // P1-06: closeSession while loadSessionFromAcp is in flight must NOT resurrect session
+    const loadingCloseRace = mgr.loadOrGetSession(sidCloseRace, wsA, false);
+    await new Promise((r) => setTimeout(r, 15));
+    await mgr.closeSession(sidCloseRace);
+    closeLoadGate.release?.();
+    await assert.rejects(() => loadingCloseRace, /closed while loading/i);
+    assert.equal(mgr.getCachedSnapshot(sidCloseRace, 0), null);
+
+    // P1-08: pre-compaction usage_update (240K) must NOT pollute afterTokens and MUST mark staleAfterCompact: true
+    await mgr.loadOrGetSession(sidPreUsage, wsA, false);
+    const preUsageTurn = await mgr.acceptAndStartPrompt(sidPreUsage, 'Long task');
+    await preUsageTurn.completion;
+    const snapPreUsage = mgr.getCachedSnapshot(sidPreUsage, 0);
+    assert.ok(snapPreUsage);
+    const autoCpMsg = snapPreUsage.messages.find((m) => m.id === 'msg_compact_3');
+    assert.ok(autoCpMsg);
+    const autoCpBlk = autoCpMsg.blocks[0];
+    assert.equal(autoCpBlk.kind, 'compaction');
+    assert.equal(autoCpBlk.compaction.afterTokens, undefined, 'pre-compaction 240K must not fill afterTokens');
+    assert.equal(snapPreUsage.usage?.staleAfterCompact, true, 'trailing auto compact without post-compact usage must be stale');
+
+    // P1-07: fallback compaction reconciliation broadcasts `compaction_update` WS delta
+    const sidFb = 'eeeeeeee-5555-4555-8555-555555555555';
+    const { ws: fbWs, sent: fbSent } = makeFakeWs();
+    await mgr.loadOrGetSession(sidFb, wsA, false);
+    await mgr.subscribe(fbWs, sidFb, true);
+    const fbTurn1 = await mgr.acceptAndStartPrompt(sidFb, '/compact');
+    await fbTurn1.completion;
+    // Write delayed CHECKPOINT before a second /compact (consecutive /compact scenario!)
+    const fbLog = path.join(brainDir, sidFb, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(fbLog), { recursive: true });
+    await fs.writeFile(
+      fbLog,
+      [
+        JSON.stringify({
+          step_index: 10,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 11,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-22T01:05:00Z',
+          input_tokens: 80000,
+          cache_read_tokens: 0,
+          output_tokens: 1200,
+        }),
+        JSON.stringify({
+          step_index: 12,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    fbSent.length = 0;
+    const fbTurn2 = await mgr.acceptAndStartPrompt(sidFb, '/compact');
+    await fbTurn2.completion;
+    const parsedFbDeltas = fbSent
+      .map((raw) => JSON.parse(raw) as { type: string; patch?: SessionDeltaPatch })
+      .filter((m) => m.type === 'session_delta' && m.patch)
+      .map((m) => m.patch!);
+    const updatePatch = parsedFbDeltas.find((p) => p.kind === 'compaction_update');
+    assert.ok(updatePatch && updatePatch.kind === 'compaction_update', 'reconciled fallback must broadcast compaction_update delta');
+    assert.equal(updatePatch.compaction.beforeTokens, 80_000);
+
+    // P1-09 + P2-01 + P2-02: fork validates opts.cwd on cache hit, rolls back with session/close on load error,
+    // retries idempotently without re-calling session/fork, preserves `plan` without syncSessionModeFromSettings override,
+    // and enforces strict preferredMode fail-closed.
+    await assert.rejects(() => mgr.forkSession(sidMain, { cwd: wsB }), /workspace mismatch/i);
+
+    failNextForkLoad = true;
+    const reqId = 'fork-idem-20261222';
+    await assert.rejects(
+      () => mgr.forkSession(sidMain, { cwd: wsA, mode: 'plan', model: 'model-b', clientRequestId: reqId }),
+      /transient load failure/
+    );
+    assert.equal(forkCallCount, 1);
+    assert.ok(closedInAcp.includes(sidForked), 'failed fork load must best-effort close orphaned ACP session');
+
+    setModesInAcp.length = 0;
+    const forkedSnap = await mgr.forkSession(sidMain, { cwd: wsA, mode: 'plan', model: 'model-b', clientRequestId: reqId });
+    assert.equal(forkCallCount, 1, 'idempotent retry after fork_created must reuse sessionId without calling session/fork twice');
+    assert.equal(forkedSnap.modes?.currentModeId, 'plan', 'preserved plan mode must NOT be overwritten by settings.json auto-edit');
+    assert.equal(
+      setModesInAcp.some((m) => m.sessionId === sidForked && m.modeId === 'auto_edit'),
+      false,
+      'must not downgrade preserved plan mode to auto_edit'
+    );
+    assert.equal(
+      forkedSnap.configOptions.find((o) => o.id === 'model')?.currentValue,
+      'model-b',
+      'fallbackMeta must populate configOptions before applyPreferredConfigOptions'
+    );
+
+    // P2-01: preferredMode fail-closed when requested mode is unsupported
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt(sidForked, 'hi', [], [], wsA, undefined, undefined, 'nonexistent_mode'),
+      /不支持请求的安全模式/
+    );
+
+    // P1-03: cross-workspace attachment reuse blocked with 403
+    const wsAAtt = await attachments.saveBuffer(
+      Buffer.from('hello ws-a', 'utf8'),
+      'a.txt',
+      'text/plain',
+      { workspacePath: wsA }
+    );
+    const sidWsB = 'ffffffff-6666-4666-8666-666666666666';
+    await mgr.loadOrGetSession(sidWsB, wsB, false);
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt(sidWsB, 'steal', [], [wsAAtt.attachmentId], wsB),
+      /禁止跨工作区引用/
+    );
+  } finally {
+    attachments.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -33,6 +33,7 @@ import {
   isWorkspaceImagePath,
   lookupTreeGitStatus,
   mergeFileTreeSearchMatches,
+  resolveWorkspaceLightboxTarget,
   shouldAllowTreeDirectoryRecursion,
 } from '../lib/workspacePanel';
 import type { ImagePreviewTarget } from './ImageLightbox';
@@ -161,12 +162,13 @@ export function WorkspaceFileTreePane({
   const [dirStates, setDirStates] = useState<Record<string, DirNodeState>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [filterQuery, setFilterQuery] = useState('');
-  const [appliedQuerySeq, setAppliedQuerySeq] = useState(0);
   const [searchResults, setSearchResults] = useState<string[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchRefreshTick, setSearchRefreshTick] = useState(0);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const appliedQuerySeqRef = useRef(0);
+  const focusTimerRef = useRef<number | null>(null);
 
   const epochRef = useRef(0);
   const dirStatesRef = useRef<Record<string, DirNodeState>>({});
@@ -285,13 +287,33 @@ export function WorkspaceFileTreePane({
 
   // Apply external search query requests (e.g. `/files <query>` bridged slash command)
   useEffect(() => {
-    if (!requestedQuery || requestedQuery.seq === appliedQuerySeq) return;
-    setAppliedQuerySeq(requestedQuery.seq);
+    if (!requestedQuery || requestedQuery.seq === appliedQuerySeqRef.current) return;
+    appliedQuerySeqRef.current = requestedQuery.seq;
     setFilterQuery(requestedQuery.query);
-    if (active) {
-      window.setTimeout(() => filterInputRef.current?.focus(), 60);
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
     }
-  }, [requestedQuery, appliedQuerySeq, active]);
+    if (active) {
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        filterInputRef.current?.focus();
+      }, 60);
+    }
+  }, [requestedQuery, active]);
+
+  useEffect(() => {
+    if (!active && focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, [active]);
 
   const handleRefreshAll = useCallback(() => {
     if (!cwd) return;
@@ -397,37 +419,17 @@ export function WorkspaceFileTreePane({
       sourceEl?: HTMLElement
     ) => {
       if (!cwd || !relPath) return;
-      if (isImage || isWorkspaceImagePath(relPath)) {
-        const url = api.getWorkspaceImageUrl(relPath, cwd);
-        onPreviewImage(
-          {
-            kind: 'image',
-            src: url,
-            name: relPath,
-            copyPath: relPath,
-            size,
-            downloadUrl: url,
-          },
-          sourceEl
-        );
-        return;
-      }
-      const effectiveMedia = mediaKind ?? classifyMediaKind(undefined, relPath);
-      if (effectiveMedia) {
-        const mediaUrl = api.getWorkspaceMediaUrl(relPath, cwd);
-        const downloadUrl = api.getWorkspaceMediaUrl(relPath, cwd, true);
-        onPreviewImage(
-          {
-            kind: effectiveMedia,
-            src: mediaUrl,
-            name: relPath,
-            copyPath: relPath,
-            size,
-            downloadUrl,
-            openInNewTabUrl: mediaUrl,
-          },
-          sourceEl
-        );
+      const lightboxTarget = resolveWorkspaceLightboxTarget({
+        path: relPath,
+        cwd,
+        name: relPath,
+        copyPath: relPath,
+        size,
+        isImage,
+        mediaKind,
+      });
+      if (lightboxTarget) {
+        onPreviewImage(lightboxTarget, sourceEl);
         return;
       }
       onOpenFile({ path: relPath, cwd }, sourceEl);
@@ -694,8 +696,21 @@ export function WorkspaceFileTreePane({
               <span>正在检索文件...</span>
             </div>
           ) : searchError && mergedSearchMatches.length === 0 ? (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300">
-              {searchError}
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="break-words">{searchError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSearchRefreshTick((n) => n + 1)}
+                className="shrink-0 rounded-md border border-rose-500/30 bg-white/80 px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/15 dark:bg-slate-900/80 dark:text-rose-300"
+              >
+                重试
+              </button>
             </div>
           ) : mergedSearchMatches.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400 dark:text-slate-500">

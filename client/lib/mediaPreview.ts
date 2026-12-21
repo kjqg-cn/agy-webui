@@ -175,3 +175,59 @@ export function computeAnchoredZoom(params: {
     ),
   };
 }
+
+export const PDF_MAX_CANVAS_DIM = 4096;
+export const PDF_MAX_CANVAS_PIXELS = 16_777_216; // 4096 x 4096 safe cap for mobile Safari/WebView
+
+/**
+ * Computes bounded backing-store pixel dimensions and render scale for a PDF.js page canvas
+ * while preserving the requested CSS display size (`cssWidth` / `cssHeight`).
+ * Prevents oversized zoomed or tall single-page PDFs from exceeding browser canvas limits (OOM / blank canvas).
+ */
+export function computePdfCanvasDimensions(params: {
+  pageWidth: number;
+  pageHeight: number;
+  targetWidth: number;
+  dpr?: number;
+  maxDim?: number;
+  maxPixels?: number;
+}): {
+  cssWidth: number;
+  cssHeight: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  renderScale: number;
+  effectiveDpr: number;
+} {
+  const safePageW = Number.isFinite(params.pageWidth) && params.pageWidth > 0 ? params.pageWidth : 1;
+  const safePageH = Number.isFinite(params.pageHeight) && params.pageHeight > 0 ? params.pageHeight : 1;
+  const safeTargetW = Number.isFinite(params.targetWidth) && params.targetWidth > 0 ? params.targetWidth : safePageW;
+  const cssScale = safeTargetW / safePageW;
+  const rawCssW = safePageW * cssScale;
+  const rawCssH = safePageH * cssScale;
+  const cssWidth = Math.max(1, Math.round(rawCssW));
+  const cssHeight = Math.max(1, Math.round(rawCssH));
+
+  const requestedDpr = Math.max(1, Math.min(Number.isFinite(params.dpr) && (params.dpr ?? 0) > 0 ? params.dpr! : 1, 2));
+  const maxDim = Math.max(64, params.maxDim ?? PDF_MAX_CANVAS_DIM);
+  const maxPixels = Math.max(64 * 64, params.maxPixels ?? PDF_MAX_CANVAS_PIXELS);
+
+  const maxCssSide = Math.max(1, rawCssW, rawCssH);
+  const cssArea = Math.max(1, rawCssW * rawCssH);
+  const dimLimitedDpr = maxDim / maxCssSide;
+  const areaLimitedDpr = Math.sqrt(maxPixels / cssArea);
+  const effectiveDpr = Math.max(0.1, Math.min(requestedDpr, dimLimitedDpr, areaLimitedDpr));
+  const renderScale = cssScale * effectiveDpr;
+
+  const canvasWidth = Math.max(1, Math.min(maxDim, Math.floor(safePageW * renderScale)));
+  const canvasHeight = Math.max(1, Math.min(maxDim, Math.floor(safePageH * renderScale)));
+
+  return {
+    cssWidth,
+    cssHeight,
+    canvasWidth,
+    canvasHeight,
+    renderScale,
+    effectiveDpr,
+  };
+}

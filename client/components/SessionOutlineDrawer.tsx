@@ -109,12 +109,16 @@ export function SessionOutlinePane({
   const [outlineData, setOutlineData] = useState<SessionOutlineResponse | null>(null);
   const [outlineLoading, setOutlineLoading] = useState(false);
   const [outlineError, setOutlineError] = useState<string | null>(null);
-  const [outlineFilter, setOutlineFilter] = useState('');
+  const [outlineFilter, setOutlineFilter] = useState(() =>
+    requestedMode && requestedMode.mode !== 'search' && requestedMode.query !== undefined ? requestedMode.query : ''
+  );
   const [newestFirst, setNewestFirst] = useState(false);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
 
   // Search tab state
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(() =>
+    requestedMode?.mode === 'search' && requestedMode.query !== undefined ? requestedMode.query : ''
+  );
   const [searchScope, setSearchScope] = useState<SessionSearchScope>('all');
   const [searchData, setSearchData] = useState<SessionSearchResponse | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);

@@ -16,6 +16,9 @@ const MAX_STORE_ITEMS = 500;
 const MAX_STORE_BYTES = 200 * 1024 * 1024; // 200 MB total owned temp storage cap
 const MAX_READONLY_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB cap for read-only historical media references
 const STALE_FILE_AGE_MS = 24 * 60 * 60 * 1000; // 24h orphaned temp file sweep
+const STALE_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6h low-frequency orphan sweep
+const PDF_MAGIC_BUF = Buffer.from('%PDF-', 'ascii');
+const QUICKTIME_ATOM_TYPES = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
 
 // Only raster image MIME types are ever served with Content-Disposition: inline (never SVG/HTML)
 const SAFE_INLINE_IMAGE_MIMES = new Set([
@@ -143,12 +146,130 @@ const MIME_TO_EXT: Record<string, string> = {
   'text/csv': '.csv',
 };
 
+export interface AttachmentOwnerOptions {
+  workspacePath?: string;
+  sessionId?: string;
+  dedupeKey?: string;
+}
+
 export interface StoredAttachment extends AttachmentMeta {
   diskPath: string;
   owned: boolean; // Only temp files created by AttachmentStore may be unlinked on eviction/shutdown
   createdAt: number;
   workspacePath?: string; // Workspace trust boundary for session-scoped/historical read-only references (R12-07)
   sessionId?: string;
+  sessionIds?: Set<string>;
+  dedupeKey?: string;
+}
+
+function normalizeScopeWorkspacePath(raw: string): string {
+  const resolved = path.resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function asciiAt(buf: Buffer, offset: number, len: number): string {
+  if (offset < 0 || offset + len > buf.length) return '';
+  return buf.toString('ascii', offset, offset + len);
+}
+
+/**
+ * Verifies file header magic bytes for MIME types eligible for inline serving (`SAFE_INLINE_IMAGE_MIMES`
+ * and `SAFE_INLINE_MEDIA_MIMES`). Prevents spoofed `X-File-Mime` uploads (e.g. HTML disguised as PDF/PNG)
+ * from receiving inline Content-Disposition or relaxed PDF CSP headers.
+ */
+export function matchesSafeInlineMagic(buf: Buffer, mimeType: string): boolean {
+  if (!Buffer.isBuffer(buf) || buf.length < 2) return false;
+  switch (mimeType) {
+    case 'image/png':
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case 'image/jpeg':
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case 'image/gif':
+      return buf.length >= 6 && (asciiAt(buf, 0, 6) === 'GIF87a' || asciiAt(buf, 0, 6) === 'GIF89a');
+    case 'image/webp':
+      return buf.length >= 12 && asciiAt(buf, 0, 4) === 'RIFF' && asciiAt(buf, 8, 4) === 'WEBP';
+    case 'image/avif': {
+      if (buf.length < 12 || asciiAt(buf, 4, 4) !== 'ftyp') return false;
+      const major = asciiAt(buf, 8, 4);
+      if (major === 'avif' || major === 'avis') return true;
+      const declaredSize = buf.readUInt32BE(0);
+      const boxEnd =
+        declaredSize >= 16 && declaredSize <= buf.length ? Math.min(declaredSize, 512) : Math.min(buf.length, 512);
+      for (let off = 16; off + 4 <= boxEnd; off += 4) {
+        const brand = asciiAt(buf, off, 4);
+        if (brand === 'avif' || brand === 'avis') return true;
+      }
+      return false;
+    }
+    case 'application/pdf':
+      return buf.length >= 5 && buf.subarray(0, Math.min(buf.length, 1024)).includes(PDF_MAGIC_BUF);
+    case 'audio/wav': {
+      if (buf.length < 12) return false;
+      const head = asciiAt(buf, 0, 4);
+      return (head === 'RIFF' || head === 'RF64') && asciiAt(buf, 8, 4) === 'WAVE';
+    }
+    case 'audio/ogg':
+    case 'video/ogg':
+      return buf.length >= 4 && asciiAt(buf, 0, 4) === 'OggS';
+    case 'audio/flac':
+      return (
+        (buf.length >= 4 && asciiAt(buf, 0, 4) === 'fLaC') ||
+        (buf.length >= 3 && asciiAt(buf, 0, 3) === 'ID3')
+      );
+    case 'audio/opus':
+      return (
+        (buf.length >= 4 && asciiAt(buf, 0, 4) === 'OggS') ||
+        (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3)
+      );
+    case 'audio/webm':
+    case 'video/webm':
+      return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+    case 'audio/mp4':
+    case 'video/mp4':
+      return buf.length >= 8 && asciiAt(buf, 4, 4) === 'ftyp';
+    case 'video/quicktime':
+      return buf.length >= 8 && QUICKTIME_ATOM_TYPES.has(asciiAt(buf, 4, 4));
+    case 'audio/mpeg': {
+      if (buf.length >= 3 && asciiAt(buf, 0, 3) === 'ID3') return true;
+      const scanCap = Math.min(buf.length - 1, 256);
+      let off = 0;
+      while (off < scanCap && buf[off] === 0x00) off += 1;
+      if (off + 1 >= buf.length) return false;
+      const b0 = buf[off];
+      const b1 = buf[off + 1];
+      // Valid MPEG audio frame sync: 11 sync bits, MPEG version != reserved (01), layer != reserved (00)
+      return b0 === 0xff && (b1 & 0xe0) === 0xe0 && (b1 & 0x18) !== 0x08 && (b1 & 0x06) !== 0x00;
+    }
+    case 'audio/aac':
+      return (
+        (buf.length >= 4 && asciiAt(buf, 0, 4) === 'ADIF') ||
+        (buf.length >= 2 && buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) ||
+        (buf.length >= 2 && buf[0] === 0x56 && (buf[1] & 0xe0) === 0xe0) ||
+        (buf.length >= 8 && asciiAt(buf, 4, 4) === 'ftyp')
+      );
+    default:
+      return true;
+  }
+}
+
+function resolveVerifiedAttachmentMime(buf: Buffer, rawMimeType: string | undefined, rawName: string | undefined): string {
+  const resolved = resolveAttachmentMime(rawMimeType, rawName);
+  if (SAFE_INLINE_IMAGE_MIMES.has(resolved) || isSafeInlineMediaMime(resolved)) {
+    if (!matchesSafeInlineMagic(buf, resolved)) {
+      return 'application/octet-stream';
+    }
+  }
+  return resolved;
 }
 
 export class AttachmentError extends Error {
@@ -280,13 +401,22 @@ export class AttachmentStore {
   private readonly maxBytes: number;
   private readonly items = new Map<string, StoredAttachment>();
   private readonly pinnedCounts = new Map<string, number>();
+  private readonly dedupeIndex = new Map<string, string>();
+  private readonly inFlightPaths = new Set<string>();
   private totalBytes = 0;
+  private pendingOwnedBytes = 0;
+  private pendingOwnedItems = 0;
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(baseDir: string = getDefaultUploadsDir(), limits?: AttachmentStoreLimits) {
     this.baseDir = baseDir;
     this.maxItems = Math.max(1, limits?.maxItems ?? MAX_STORE_ITEMS);
     this.maxBytes = Math.max(1, limits?.maxBytes ?? MAX_STORE_BYTES);
     void this.sweepStaleTempFiles();
+    this.sweepTimer = setInterval(() => {
+      void this.sweepStaleTempFiles();
+    }, STALE_SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref();
   }
 
   private ensureDirSync(): void {
@@ -316,12 +446,17 @@ export class AttachmentStore {
     try {
       const entries = await fsp.readdir(this.baseDir, { withFileTypes: true });
       const cutoff = Date.now() - STALE_FILE_AGE_MS;
+      const activePaths = new Set<string>();
+      for (const item of this.items.values()) {
+        if (item.owned) activePaths.add(item.diskPath);
+      }
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const full = path.join(this.baseDir, entry.name);
+        if (activePaths.has(full) || this.inFlightPaths.has(full)) continue;
         try {
           const st = await fsp.stat(full);
-          if (st.mtimeMs < cutoff) {
+          if (st.mtimeMs < cutoff && !this.inFlightPaths.has(full)) {
             await fsp.unlink(full).catch(() => {});
           }
         } catch {
@@ -333,16 +468,76 @@ export class AttachmentStore {
     }
   }
 
-  saveBufferSync(buf: Buffer, rawName?: string, rawMimeType?: string): StoredAttachment {
+  private applyOwnerToRecord(record: StoredAttachment, owner?: { workspacePath?: string; sessionId?: string }): void {
+    if (!owner) return;
+    const rawWorkspace = owner.workspacePath?.trim();
+    if (rawWorkspace) {
+      if (record.workspacePath) {
+        if (normalizeScopeWorkspacePath(record.workspacePath) !== normalizeScopeWorkspacePath(rawWorkspace)) {
+          throw new AttachmentError('该附件归属其他工作区，禁止跨工作区引用', 403);
+        }
+      } else {
+        record.workspacePath = rawWorkspace;
+      }
+    }
+    const rawSessionId = owner.sessionId?.trim();
+    if (rawSessionId) {
+      if (!record.sessionIds) {
+        record.sessionIds = new Set<string>();
+        if (record.sessionId) record.sessionIds.add(record.sessionId);
+      }
+      record.sessionIds.add(rawSessionId);
+      record.sessionId = rawSessionId;
+    }
+  }
+
+  private findReusableByDedupeKey(owner?: AttachmentOwnerOptions): StoredAttachment | null {
+    const key = owner?.dedupeKey?.trim();
+    if (!key) return null;
+    const existingId = this.dedupeIndex.get(key);
+    if (!existingId) return null;
+    const existing = this.items.get(existingId);
+    if (!existing || !existing.owned) {
+      this.dedupeIndex.delete(key);
+      return null;
+    }
+    if (!fs.existsSync(existing.diskPath)) {
+      this.revoke(existingId);
+      return null;
+    }
+    this.applyOwnerToRecord(existing, owner);
+    // Refresh LRU order
+    this.items.delete(existingId);
+    this.items.set(existingId, existing);
+    return existing;
+  }
+
+  bindOwner(id: string, owner: { workspacePath?: string; sessionId?: string }): StoredAttachment | null {
+    if (!isValidAttachmentId(id)) return null;
+    const item = this.items.get(id);
+    if (!item) return null;
+    this.applyOwnerToRecord(item, owner);
+    return item;
+  }
+
+  saveBufferSync(
+    buf: Buffer,
+    rawName?: string,
+    rawMimeType?: string,
+    owner?: AttachmentOwnerOptions
+  ): StoredAttachment {
     if (!Buffer.isBuffer(buf) || buf.length === 0) {
       throw new AttachmentError('上传文件不能为空', 400);
     }
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new AttachmentError(`单文件大小不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB`, 413);
     }
+    const reused = this.findReusableByDedupeKey(owner);
+    if (reused) return reused;
+
     this.assertOwnedCapacity(buf.length);
 
-    const mimeType = resolveAttachmentMime(rawMimeType, rawName);
+    const mimeType = resolveVerifiedAttachmentMime(buf, rawMimeType, rawName);
     const name = sanitizeAttachmentName(rawName, mimeType);
     const kind: 'image' | 'file' = SAFE_INLINE_IMAGE_MIMES.has(mimeType) ? 'image' : 'file';
     const isText = kind === 'file' && isLikelyTextBuffer(buf, mimeType, name);
@@ -372,38 +567,60 @@ export class AttachmentStore {
       diskPath,
       owned: true,
       createdAt: Date.now(),
+      ...(owner?.dedupeKey?.trim() ? { dedupeKey: owner.dedupeKey.trim() } : {}),
     };
+    this.applyOwnerToRecord(record, owner);
     this.registerRecord(record);
     return record;
   }
 
-  async saveBuffer(buf: Buffer, rawName?: string, rawMimeType?: string): Promise<StoredAttachment> {
+  async saveBuffer(
+    buf: Buffer,
+    rawName?: string,
+    rawMimeType?: string,
+    owner?: AttachmentOwnerOptions
+  ): Promise<StoredAttachment> {
     if (!Buffer.isBuffer(buf) || buf.length === 0) {
       throw new AttachmentError('上传文件不能为空', 400);
     }
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new AttachmentError(`单文件大小不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB`, 413);
     }
+    const reused = this.findReusableByDedupeKey(owner);
+    if (reused) return reused;
+
     this.assertOwnedCapacity(buf.length);
 
-    const mimeType = resolveAttachmentMime(rawMimeType, rawName);
+    const mimeType = resolveVerifiedAttachmentMime(buf, rawMimeType, rawName);
     const name = sanitizeAttachmentName(rawName, mimeType);
     const kind: 'image' | 'file' = SAFE_INLINE_IMAGE_MIMES.has(mimeType) ? 'image' : 'file';
     const isText = kind === 'file' && isLikelyTextBuffer(buf, mimeType, name);
     const id = crypto.randomBytes(12).toString('hex');
     const diskPath = path.join(this.baseDir, `${id}-${toSafeDiskName(name)}`);
 
-    this.ensureDirSync();
+    this.pendingOwnedBytes += buf.length;
+    this.pendingOwnedItems += 1;
+    this.inFlightPaths.add(diskPath);
     try {
-      await fsp.writeFile(diskPath, buf, { mode: 0o600 });
-    } catch (err) {
-      // Recover automatically if OS temp cleanup removed baseDir between ensureDirSync and writeFile
-      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
-        this.ensureDirSync();
+      this.ensureDirSync();
+      try {
         await fsp.writeFile(diskPath, buf, { mode: 0o600 });
-      } else {
-        throw err;
+      } catch (err) {
+        // Recover automatically if OS temp cleanup removed baseDir between ensureDirSync and writeFile
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          this.ensureDirSync();
+          await fsp.writeFile(diskPath, buf, { mode: 0o600 });
+        } else {
+          throw err;
+        }
       }
+    } catch (err) {
+      void fsp.unlink(diskPath).catch(() => {});
+      throw err;
+    } finally {
+      this.pendingOwnedBytes = Math.max(0, this.pendingOwnedBytes - buf.length);
+      this.pendingOwnedItems = Math.max(0, this.pendingOwnedItems - 1);
+      this.inFlightPaths.delete(diskPath);
     }
 
     const record: StoredAttachment = {
@@ -416,7 +633,9 @@ export class AttachmentStore {
       diskPath,
       owned: true,
       createdAt: Date.now(),
+      ...(owner?.dedupeKey?.trim() ? { dedupeKey: owner.dedupeKey.trim() } : {}),
     };
+    this.applyOwnerToRecord(record, owner);
     this.registerRecord(record);
     return record;
   }
@@ -441,8 +660,17 @@ export class AttachmentStore {
     const id = crypto.createHash('sha256').update(`ro-img:${realDiskPath}`).digest('hex').slice(0, 24);
     const existing = this.items.get(id);
     if (existing) {
-      if (owner?.workspacePath) existing.workspacePath = owner.workspacePath;
-      if (owner?.sessionId) existing.sessionId = owner.sessionId;
+      if (owner?.workspacePath) {
+        existing.workspacePath = owner.workspacePath;
+      }
+      if (owner?.sessionId) {
+        if (!existing.sessionIds) {
+          existing.sessionIds = new Set<string>();
+          if (existing.sessionId) existing.sessionIds.add(existing.sessionId);
+        }
+        existing.sessionIds.add(owner.sessionId);
+        existing.sessionId = owner.sessionId;
+      }
       this.items.delete(id);
       this.items.set(id, existing);
       return existing;
@@ -466,6 +694,7 @@ export class AttachmentStore {
       createdAt: Date.now(),
       workspacePath: owner?.workspacePath,
       sessionId: owner?.sessionId,
+      ...(owner?.sessionId ? { sessionIds: new Set([owner.sessionId]) } : {}),
     };
     this.registerRecord(record);
     return record;
@@ -503,7 +732,14 @@ export class AttachmentStore {
     const existing = this.items.get(id);
     if (existing) {
       if (owner?.workspacePath) existing.workspacePath = owner.workspacePath;
-      if (owner?.sessionId) existing.sessionId = owner.sessionId;
+      if (owner?.sessionId) {
+        if (!existing.sessionIds) {
+          existing.sessionIds = new Set<string>();
+          if (existing.sessionId) existing.sessionIds.add(existing.sessionId);
+        }
+        existing.sessionIds.add(owner.sessionId);
+        existing.sessionId = owner.sessionId;
+      }
       this.items.delete(id);
       this.items.set(id, existing);
       return existing;
@@ -527,28 +763,39 @@ export class AttachmentStore {
       createdAt: Date.now(),
       workspacePath: owner?.workspacePath,
       sessionId: owner?.sessionId,
+      ...(owner?.sessionId ? { sessionIds: new Set([owner.sessionId]) } : {}),
     };
     this.registerRecord(record);
     return record;
   }
 
-  saveBase64Sync(base64: string, rawName?: string, rawMimeType?: string): StoredAttachment | null {
+  saveBase64Sync(
+    base64: string,
+    rawName?: string,
+    rawMimeType?: string,
+    owner?: AttachmentOwnerOptions
+  ): StoredAttachment | null {
     if (!base64 || typeof base64 !== 'string') return null;
     try {
       const buf = Buffer.from(base64, 'base64');
       if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) return null;
-      return this.saveBufferSync(buf, rawName, rawMimeType);
+      return this.saveBufferSync(buf, rawName, rawMimeType, owner);
     } catch {
       return null;
     }
   }
 
-  saveTextSync(text: string, rawName?: string, rawMimeType = 'text/plain'): StoredAttachment | null {
+  saveTextSync(
+    text: string,
+    rawName?: string,
+    rawMimeType = 'text/plain',
+    owner?: AttachmentOwnerOptions
+  ): StoredAttachment | null {
     if (typeof text !== 'string') return null;
     try {
       const buf = Buffer.from(text, 'utf8');
       if (buf.length === 0 || buf.length > MAX_ATTACHMENT_BYTES) return null;
-      return this.saveBufferSync(buf, rawName || 'context.txt', rawMimeType);
+      return this.saveBufferSync(buf, rawName || 'context.txt', rawMimeType, owner);
     } catch {
       return null;
     }
@@ -592,8 +839,23 @@ export class AttachmentStore {
 
   private assertOwnedCapacity(newSize: number): void {
     const { pinnedItems, pinnedOwnedBytes } = this.getPinnedUsage();
-    if (pinnedItems + 1 > this.maxItems || pinnedOwnedBytes + newSize > this.maxBytes) {
+    if (
+      pinnedItems + this.pendingOwnedItems + 1 > this.maxItems ||
+      pinnedOwnedBytes + this.pendingOwnedBytes + newSize > this.maxBytes
+    ) {
       throw new AttachmentError('当前运行中回合占用的附件临时存储已达上限，请等待回合完成后重试', 507);
+    }
+  }
+
+  private removeRecordEntry(id: string, item: StoredAttachment): void {
+    this.items.delete(id);
+    this.pinnedCounts.delete(id);
+    if (item.dedupeKey && this.dedupeIndex.get(item.dedupeKey) === id) {
+      this.dedupeIndex.delete(item.dedupeKey);
+    }
+    if (item.owned) {
+      this.totalBytes = Math.max(0, this.totalBytes - item.size);
+      void fsp.unlink(item.diskPath).catch(() => {});
     }
   }
 
@@ -607,6 +869,9 @@ export class AttachmentStore {
       }
     }
     this.items.set(record.attachmentId, record);
+    if (record.owned && record.dedupeKey) {
+      this.dedupeIndex.set(record.dedupeKey, record.attachmentId);
+    }
     if (record.owned) {
       this.totalBytes += record.size;
     }
@@ -635,10 +900,8 @@ export class AttachmentStore {
       }
       if (!victimKey) break;
       const victim = this.items.get(victimKey);
-      this.items.delete(victimKey);
-      if (victim?.owned) {
-        this.totalBytes = Math.max(0, this.totalBytes - victim.size);
-        void fsp.unlink(victim.diskPath).catch(() => {});
+      if (victim) {
+        this.removeRecordEntry(victimKey, victim);
       }
     }
   }
@@ -650,30 +913,29 @@ export class AttachmentStore {
     if (!isValidAttachmentId(id)) return false;
     const item = this.items.get(id);
     if (!item) return false;
-    this.items.delete(id);
-    this.pinnedCounts.delete(id);
-    if (item.owned) {
-      this.totalBytes = Math.max(0, this.totalBytes - item.size);
-      void fsp.unlink(item.diskPath).catch(() => {});
-    }
+    this.removeRecordEntry(id, item);
     return true;
   }
 
   /**
-   * Revokes all registered attachments owned by a specific session (e.g. after workspace trust revocation).
+   * Revokes all registered attachments owned by a specific session (e.g. after workspace trust revocation
+   * or session closure). Shared attachments remain active until all owning sessions are revoked.
    * Never unlinks `owned: false` read-only historical disk files (R12-07).
    */
   revokeBySession(sessionId: string): number {
     if (!sessionId) return 0;
     let removed = 0;
     for (const [id, item] of Array.from(this.items.entries())) {
-      if (item.sessionId !== sessionId) continue;
-      this.items.delete(id);
-      this.pinnedCounts.delete(id);
-      if (item.owned) {
-        this.totalBytes = Math.max(0, this.totalBytes - item.size);
-        void fsp.unlink(item.diskPath).catch(() => {});
+      const hasInSet = item.sessionIds?.has(sessionId) === true;
+      if (!hasInSet && item.sessionId !== sessionId) continue;
+      if (item.sessionIds) {
+        item.sessionIds.delete(sessionId);
+        if (item.sessionIds.size > 0) {
+          item.sessionId = item.sessionIds.values().next().value;
+          continue;
+        }
       }
+      this.removeRecordEntry(id, item);
       removed += 1;
     }
     return removed;
@@ -768,6 +1030,10 @@ export class AttachmentStore {
   }
 
   dispose(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     for (const item of this.items.values()) {
       if (!item.owned) continue;
       try {
@@ -778,6 +1044,10 @@ export class AttachmentStore {
     }
     this.items.clear();
     this.pinnedCounts.clear();
+    this.dedupeIndex.clear();
+    this.inFlightPaths.clear();
     this.totalBytes = 0;
+    this.pendingOwnedBytes = 0;
+    this.pendingOwnedItems = 0;
   }
 }

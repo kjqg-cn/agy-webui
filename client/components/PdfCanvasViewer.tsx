@@ -16,15 +16,21 @@ import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import type {
   PDFDocumentLoadingTask,
   PDFDocumentProxy,
+  PDFPageProxy,
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
+import { computePdfCanvasDimensions } from '../lib/mediaPreview';
 import { fetchPdfBytesWithCache } from '../lib/pdfCache';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-const PDFJS_ASSET_BASE = typeof __PDFJS_ASSET_BASE__ === 'string' ? __PDFJS_ASSET_BASE__ : '';
+const RAW_PDFJS_ASSET_REL =
+  typeof __PDFJS_ASSET_BASE__ === 'string' ? __PDFJS_ASSET_BASE__.replace(/^\/+/, '') : '';
+const VITE_BASE = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+const PDFJS_ASSET_BASE = RAW_PDFJS_ASSET_REL ? `${VITE_BASE}/${RAW_PDFJS_ASSET_REL}` : '';
 const CMAP_URL = PDFJS_ASSET_BASE ? `${PDFJS_ASSET_BASE}/cmaps/` : undefined;
 const STANDARD_FONT_URL = PDFJS_ASSET_BASE ? `${PDFJS_ASSET_BASE}/standard_fonts/` : undefined;
+const WASM_URL = PDFJS_ASSET_BASE ? `${PDFJS_ASSET_BASE}/wasm/` : undefined;
 
 const MIN_ZOOM = 0.6;
 const MAX_ZOOM = 2.4;
@@ -58,9 +64,13 @@ const PdfPageCanvas = React.memo(function PdfPageCanvas({
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeRenderRef = useRef<{ task: RenderTask; promise: Promise<void> } | null>(null);
+  const pageProxyRef = useRef<PDFPageProxy | null>(null);
   const [inRenderWindow, setInRenderWindow] = useState(pageNumber <= 2);
   const [pageRatio, setPageRatio] = useState(fallbackRatio);
   const [rendered, setRendered] = useState(false);
+  const [renderError, setRenderError] = useState(false);
+  const [pageRetryToken, setPageRetryToken] = useState(0);
 
   const setRefs = useCallback(
     (el: HTMLDivElement | null) => {
@@ -110,66 +120,161 @@ const PdfPageCanvas = React.memo(function PdfPageCanvas({
     };
   }, [pageNumber, scrollRoot, onBecomeVisible]);
 
+  // Release backing canvas bitmap and PDF.js page resources on unmount or document switch
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      const active = activeRenderRef.current;
+      activeRenderRef.current = null;
+      if (active) {
+        try {
+          active.task.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+      }
+      const cleanupResources = () => {
+        if (canvas && (canvas.width > 0 || canvas.height > 0)) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        try {
+          pageProxyRef.current?.cleanup();
+        } catch {
+          // ignore cleanup errors on destroyed doc
+        }
+        pageProxyRef.current = null;
+      };
+      if (active) {
+        void active.promise.catch(() => {}).finally(cleanupResources);
+      } else {
+        cleanupResources();
+      }
+    };
+  }, [doc]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!inRenderWindow || targetWidth <= 0) {
-      if (canvas && canvas.width > 0) {
-        canvas.width = 0;
-        canvas.height = 0;
-        setRendered(false);
+      const prev = activeRenderRef.current;
+      activeRenderRef.current = null;
+      if (prev) {
+        try {
+          prev.task.cancel();
+        } catch {
+          // ignore cancellation errors
+        }
       }
+      const releaseOffscreen = () => {
+        if (canvas && (canvas.width > 0 || canvas.height > 0)) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        try {
+          pageProxyRef.current?.cleanup();
+        } catch {
+          // ignore cleanup errors
+        }
+        pageProxyRef.current = null;
+      };
+      if (prev) {
+        void prev.promise.catch(() => {}).finally(releaseOffscreen);
+      } else {
+        releaseOffscreen();
+      }
+      setRendered(false);
+      setRenderError(false);
       return;
     }
 
     let cancelled = false;
-    let renderTask: RenderTask | null = null;
+    let currentEntry: { task: RenderTask; promise: Promise<void> } | null = null;
+    setRenderError(false);
 
     void (async () => {
       try {
+        // Strictly serialize renders against this canvas: wait for any cancelled previous task before resizing
+        const prev = activeRenderRef.current;
+        if (prev) {
+          try {
+            prev.task.cancel();
+          } catch {
+            // ignore cancellation errors
+          }
+          await prev.promise.catch(() => {});
+          if (activeRenderRef.current === prev) {
+            activeRenderRef.current = null;
+          }
+        }
+        if (cancelled) return;
+
         const page = await doc.getPage(pageNumber);
         if (cancelled) return;
+        pageProxyRef.current = page;
+
         const baseViewport = page.getViewport({ scale: 1 });
         if (baseViewport.width > 0 && baseViewport.height > 0) {
           setPageRatio(baseViewport.height / baseViewport.width);
         }
-        const cssScale = baseViewport.width > 0 ? targetWidth / baseViewport.width : 1;
-        const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
-        const renderViewport = page.getViewport({ scale: cssScale * dpr });
+        const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        const dims = computePdfCanvasDimensions({
+          pageWidth: baseViewport.width,
+          pageHeight: baseViewport.height,
+          targetWidth,
+          dpr: rawDpr,
+        });
+        const renderViewport = page.getViewport({ scale: dims.renderScale });
         const targetCanvas = canvasRef.current;
         if (!targetCanvas || cancelled) return;
 
-        targetCanvas.width = Math.max(1, Math.floor(renderViewport.width));
-        targetCanvas.height = Math.max(1, Math.floor(renderViewport.height));
-        targetCanvas.style.width = `${Math.round(baseViewport.width * cssScale)}px`;
-        targetCanvas.style.height = `${Math.round(baseViewport.height * cssScale)}px`;
+        targetCanvas.width = dims.canvasWidth;
+        targetCanvas.height = dims.canvasHeight;
+        targetCanvas.style.width = `${dims.cssWidth}px`;
+        targetCanvas.style.height = `${dims.cssHeight}px`;
 
-        renderTask = page.render({
+        const renderTask = page.render({
           canvas: targetCanvas,
           viewport: renderViewport,
         });
-        await renderTask.promise;
+        const settledPromise = renderTask.promise.then(
+          () => undefined,
+          (err) => {
+            throw err;
+          }
+        );
+        currentEntry = { task: renderTask, promise: settledPromise };
+        activeRenderRef.current = currentEntry;
+
+        await settledPromise;
         if (!cancelled) {
           setRendered(true);
+          setRenderError(false);
         }
       } catch (err) {
         const errName = err && typeof err === 'object' ? (err as { name?: string }).name : '';
         if (!cancelled && errName !== 'RenderingCancelledException') {
           setRendered(false);
+          setRenderError(true);
+        }
+      } finally {
+        if (currentEntry && activeRenderRef.current === currentEntry) {
+          activeRenderRef.current = null;
         }
       }
     })();
 
     return () => {
       cancelled = true;
-      if (renderTask) {
+      const running = currentEntry ?? activeRenderRef.current;
+      if (running) {
         try {
-          renderTask.cancel();
+          running.task.cancel();
         } catch {
           // ignore cancellation errors
         }
       }
     };
-  }, [doc, pageNumber, targetWidth, inRenderWindow]);
+  }, [doc, pageNumber, targetWidth, inRenderWindow, pageRetryToken]);
 
   const estimatedHeight = Math.max(120, Math.round(targetWidth * pageRatio));
 
@@ -181,10 +286,23 @@ const PdfPageCanvas = React.memo(function PdfPageCanvas({
       style={{ width: `${Math.round(targetWidth)}px`, minHeight: `${estimatedHeight}px` }}
     >
       <canvas ref={canvasRef} className={rendered ? 'block' : 'block opacity-0'} />
-      {!rendered && (
+      {!rendered && !renderError && (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-slate-100 text-[11px] text-slate-500">
           <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />
           <span>第 {pageNumber} 页</span>
+        </div>
+      )}
+      {renderError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100 px-3 text-center text-[11px] text-rose-600">
+          <span>第 {pageNumber} 页渲染失败</span>
+          <button
+            type="button"
+            onClick={() => setPageRetryToken((n) => n + 1)}
+            className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-600 shadow-2xs transition hover:bg-rose-50"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>重试本页</span>
+          </button>
         </div>
       )}
     </div>
@@ -205,7 +323,20 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
   const [loading, setLoading] = useState(true);
   const [fromMemoryCache, setFromMemoryCache] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [reloadToken, setReloadToken] = useState(0);
+  const [reloadState, setReloadState] = useState<{ src: string; token: number }>({ src, token: 0 });
+  const prevSrcRef = useRef(src);
+
+  // Defense-in-depth reset if parent ever changes `src` without remounting via `key={src}`
+  useEffect(() => {
+    if (prevSrcRef.current !== src) {
+      prevSrcRef.current = src;
+      setZoom(1);
+      setFallbackRatio(1.414);
+      setFromMemoryCache(false);
+    }
+  }, [src]);
+
+  const effectiveReloadToken = reloadState.src === src ? reloadState.token : 0;
 
   const registerPageEl = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -268,7 +399,7 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
       try {
         const { data, fromMemoryCache: cached } = await fetchPdfBytesWithCache(src, {
           signal: controller.signal,
-          forceRefresh: reloadToken > 0,
+          forceRefresh: effectiveReloadToken > 0,
         });
         if (disposed) return;
         setFromMemoryCache(cached);
@@ -277,6 +408,7 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
           data,
           ...(CMAP_URL ? { cMapUrl: CMAP_URL, cMapPacked: true } : {}),
           ...(STANDARD_FONT_URL ? { standardFontDataUrl: STANDARD_FONT_URL } : {}),
+          ...(WASM_URL ? { wasmUrl: WASM_URL } : {}),
           useSystemFonts: true,
           useWasm: false,
         });
@@ -325,7 +457,7 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
         void activeLoadingTask.destroy().catch(() => {});
       }
     };
-  }, [src, reloadToken]);
+  }, [src, effectiveReloadToken]);
 
   const scrollToPage = useCallback(
     (targetPage: number) => {
@@ -415,11 +547,16 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
           >
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
-          {!src.startsWith('blob:') && (
+          {!src.startsWith('blob:') && !src.startsWith('data:') && (
             <button
               type="button"
               disabled={loading}
-              onClick={() => setReloadToken((n) => n + 1)}
+              onClick={() =>
+                setReloadState((prev) => ({
+                  src,
+                  token: prev.src === src ? prev.token + 1 : 1,
+                }))
+              }
               className="ml-0.5 flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition hover:bg-white/10 hover:text-white disabled:opacity-35"
               title="强制重新拉取最新版本"
               aria-label="重新加载 PDF"
@@ -449,7 +586,12 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => setReloadToken((n) => n + 1)}
+                onClick={() =>
+                  setReloadState((prev) => ({
+                    src,
+                    token: prev.src === src ? prev.token + 1 : 1,
+                  }))
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-white/10"
               >
                 <RotateCcw className="h-3.5 w-3.5" />

@@ -301,8 +301,11 @@ export function useAgyWebUI() {
   const [sideChatStore, setSideChatStore] = useState<SideChatStoreData>(() => readSideChatStore());
   const [sideChatSession, setSideChatSession] = useState<ClientSessionSnapshot | null>(null);
   const [sideChatLoading, setSideChatLoading] = useState(false);
-  const [sideChatSending, setSideChatSending] = useState(false);
-  const [sideChatError, setSideChatError] = useState<string | null>(null);
+  const [sideChatSendingParents, setSideChatSendingParents] = useState<Set<string>>(() => new Set());
+  const [sideChatErrorState, setSideChatErrorState] = useState<{
+    parentId: string | null;
+    message: string;
+  } | null>(null);
   const [backgroundNotice, setBackgroundNotice] = useState<BackgroundSessionNotice | null>(null);
   const [infoModalTab, setInfoModalTab] = useState<InfoModalTab>(null);
   const [soundVolume, setSoundVolume] = useState<NotificationVolume>(() => readStoredNotificationVolume());
@@ -353,7 +356,19 @@ export function useAgyWebUI() {
     promise: Promise<boolean>;
   } | null>(null);
   const sideChatModeRestoreRef = useRef<Map<string, Promise<AcpModesState | null>>>(new Map());
-  const sideChatSendingRef = useRef(false);
+  const sideChatSendingParentsRef = useRef<Set<string>>(new Set());
+  const setSideChatErrorForParent = useCallback((parentId: string | null, message: string | null) => {
+    if (!message) {
+      setSideChatErrorState((prev) => {
+        if (!prev) return null;
+        if (parentId !== null && prev.parentId !== null && prev.parentId !== parentId) return prev;
+        return null;
+      });
+      return;
+    }
+    if (parentId !== null && activeSessionIdRef.current !== parentId) return;
+    setSideChatErrorState({ parentId, message });
+  }, []);
   const selectedWorkspaceRef = useRef<string>('');
   const showAllWorkspacesRef = useRef<boolean>(false);
   const openRequestIdRef = useRef(0);
@@ -649,7 +664,7 @@ export function useAgyWebUI() {
       sideChatLoadReqIdRef.current += 1;
       sideChatLoadInFlightRef.current = null;
       setSideChatLoading(false);
-      setSideChatError(null);
+      setSideChatErrorState(null);
       const prevSideId = sideChatSessionIdRef.current;
       if (prevSideId && prevSideId !== activeSessionIdRef.current && prevSideId !== keepSubscribedSessionId) {
         wsRef.current?.send({ type: 'unsubscribe', sessionId: prevSideId });
@@ -1305,7 +1320,10 @@ export function useAgyWebUI() {
               const targetSid = msg.snapshot.sessionId;
               void ensureSideChatPlanMode(targetSid, msg.snapshot.modes, false).then((res) => {
                 if (!res.ok && sideChatSessionIdRef.current === targetSid) {
-                  setSideChatError('无法恢复侧聊只读 Plan 模式，当前处于非只读模式；发送前将再次尝试恢复或请刷新重试。');
+                  setSideChatErrorForParent(
+                    activeSessionIdRef.current,
+                    '无法恢复侧聊只读 Plan 模式，当前处于非只读模式；发送前将再次尝试恢复或请刷新重试。'
+                  );
                 }
               });
             }
@@ -1402,6 +1420,26 @@ export function useAgyWebUI() {
             if (sideTurnJustFinished) {
               if (sideChatVisibleRef.current && !document.hidden) {
                 markSessionViewed(msg.sessionId, true);
+              }
+              const currentSideSnap = sideChatSessionRef.current;
+              if (
+                currentSideSnap &&
+                currentSideSnap.sessionId === msg.sessionId &&
+                currentSideSnap.modes &&
+                currentSideSnap.modes.currentModeId !== 'plan' &&
+                currentSideSnap.modes.availableModes.some((m) => m.id === 'plan') &&
+                sideChatStoreRef.current.sideSessionIds[msg.sessionId]
+              ) {
+                const targetSid = msg.sessionId;
+                const ownerParentId = activeSessionIdRef.current;
+                void ensureSideChatPlanMode(targetSid, currentSideSnap.modes, false).then((res) => {
+                  if (!res.ok && sideChatSessionIdRef.current === targetSid) {
+                    setSideChatErrorForParent(
+                      ownerParentId,
+                      '无法恢复侧聊只读 Plan 模式，当前处于非只读模式；发送前将再次尝试恢复或请刷新重试。'
+                    );
+                  }
+                });
               }
               const sideCwd = sideChatSessionRef.current?.cwd || activeSessionMetaRef.current.cwd;
               if (sideCwd) {
@@ -1763,8 +1801,14 @@ export function useAgyWebUI() {
           }
         }
       }
-      if (e.key === SIDECHAT_BINDINGS_STORAGE_KEY) {
-        setSideChatStoreSync(parseSideChatStore(e.newValue));
+      if (e.key === SIDECHAT_BINDINGS_STORAGE_KEY || e.key === null) {
+        const nextStore = parseSideChatStore(e.key === null ? null : e.newValue);
+        setSideChatStoreSync(nextStore);
+        const currActiveId = activeSessionIdRef.current;
+        const expectedSideId = currActiveId ? (nextStore.byParent[currActiveId]?.sideSessionId ?? null) : null;
+        if (sideChatSessionIdRef.current && sideChatSessionIdRef.current !== expectedSideId) {
+          detachSideChatView();
+        }
       }
       if (e.key === DESKTOP_NOTIFICATION_STORAGE_KEY || e.key === null) {
         const nextEnabled = parseDesktopNotificationEnabled(e.newValue);
@@ -1810,6 +1854,7 @@ export function useAgyWebUI() {
   }, [
     authenticated,
     confirmInFlightPrompt,
+    detachSideChatView,
     ensureSideChatPlanMode,
     invalidateOlderMessagesLoad,
     markSessionViewed,
@@ -1821,6 +1866,7 @@ export function useAgyWebUI() {
     refreshAppearance,
     setActiveSessionSync,
     setSessionLoadingSync,
+    setSideChatErrorForParent,
     setSideChatStoreSync,
     showBackgroundNotice,
     showError,
@@ -2050,40 +2096,56 @@ export function useAgyWebUI() {
         const sessionChanged = prevId !== snap.sessionId;
         const commitLoadedSession = (): boolean => {
           if (openRequestIdRef.current !== reqId) return false;
-          options?.onBeforeCommit?.(snap.sessionId);
-          if (prevId && prevId !== snap.sessionId && prevId !== sideChatSessionIdRef.current) {
-            wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
-            pendingPromptAttemptRef.current = null;
+          try {
+            options?.onBeforeCommit?.(snap.sessionId);
+            if (prevId && prevId !== snap.sessionId && prevId !== sideChatSessionIdRef.current) {
+              wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
+              pendingPromptAttemptRef.current = null;
+            }
+            if (prevId !== snap.sessionId) {
+              detachSideChatView(snap.sessionId);
+            }
+            setActiveSessionSync(snap);
+            syncPendingFromSnapshot(snap);
+            prevRunningRef.current = snap.isRunning;
+            writeSessionIdToHash(snap.sessionId);
+            if (workspaceChanged) {
+              setSelectedWorkspaceSync(snap.cwd);
+            }
+            setSessionLoadingSync(false);
+            // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: snap.sessionId,
+              messageLimit: getAdaptiveMessageLimit(),
+            });
+            if (!workspaceChanged) {
+              void refreshGitStatus(snap.cwd);
+            }
+            return true;
+          } finally {
+            if (openRequestIdRef.current === reqId) {
+              setSessionLoadingSync(false);
+            }
           }
-          if (prevId !== snap.sessionId) {
-            detachSideChatView(snap.sessionId);
-          }
-          setActiveSessionSync(snap);
-          syncPendingFromSnapshot(snap);
-          prevRunningRef.current = snap.isRunning;
-          writeSessionIdToHash(snap.sessionId);
-          if (workspaceChanged) {
-            setSelectedWorkspaceSync(snap.cwd);
-          }
-          setSessionLoadingSync(false);
-          // Receive fresh post-subscribe snapshot so streaming deltas in the HTTP->WS gap are never lost (R49-02)
-          wsRef.current?.send({
-            type: 'subscribe',
-            sessionId: snap.sessionId,
-            messageLimit: getAdaptiveMessageLimit(),
-          });
-          if (!workspaceChanged) {
-            void refreshGitStatus(snap.cwd);
-          }
-          return true;
         };
 
         if (workspaceChanged && options?.wrapWorkspaceCommit && snap.cwd) {
           deferredCommit = true;
-          options.wrapWorkspaceCommit(snap.cwd, commitLoadedSession);
+          try {
+            options.wrapWorkspaceCommit(snap.cwd, commitLoadedSession);
+          } catch (wrapErr) {
+            deferredCommit = false;
+            throw wrapErr;
+          }
         } else if (sessionChanged && options?.wrapSessionCommit) {
           deferredCommit = true;
-          options.wrapSessionCommit(commitLoadedSession);
+          try {
+            options.wrapSessionCommit(commitLoadedSession);
+          } catch (wrapErr) {
+            deferredCommit = false;
+            throw wrapErr;
+          }
         } else {
           return commitLoadedSession();
         }
@@ -2542,9 +2604,10 @@ export function useAgyWebUI() {
         onStage?.({ phase: 'uploading', uploaded: 0, total: files.length });
         try {
           let uploadedCount = 0;
+          const uploadWorkspace = initialCwd || initialWorkspace || undefined;
           const uploaded = await Promise.all(
             files.map(async (f) => {
-              const res = await api.uploadAttachment(f);
+              const res = await api.uploadAttachment(f, 60_000, uploadWorkspace);
               uploadedCount += 1;
               onStage?.({ phase: 'uploading', uploaded: uploadedCount, total: files.length });
               return res;
@@ -3069,7 +3132,7 @@ export function useAgyWebUI() {
       messageId?: string;
       initialPrompt?: string;
       wrapSessionCommit?: (commit: () => boolean) => void;
-    }): Promise<{ ok: boolean; sessionId?: string; error?: string }> => {
+    }): Promise<{ ok: boolean; sessionId?: string; followUpSent?: boolean; error?: string }> => {
       const current = activeSessionRef.current;
       if (!current) {
         const msg = '请先打开一个会话再执行分叉';
@@ -3131,45 +3194,65 @@ export function useAgyWebUI() {
         }
         versionTrackerRef.current.shouldApplySnapshot(forked.sessionId, forked.stateVersion, forked.bootId);
         const followUp = opts?.initialPrompt?.trim();
+        let resolveCommit!: (committed: boolean) => void;
+        const commitPromise = new Promise<boolean>((resolve) => {
+          resolveCommit = resolve;
+        });
         const commitForked = (): boolean => {
-          if (openRequestIdRef.current !== reqId) return false;
-          const prevId = activeSessionIdRef.current;
-          if (prevId && prevId !== forked.sessionId && prevId !== sideChatSessionIdRef.current) {
-            wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
-            pendingPromptAttemptRef.current = null;
-          }
-          detachSideChatView(forked.sessionId);
-          setActiveSessionSync(forked);
-          syncPendingFromSnapshot(forked);
-          prevRunningRef.current = forked.isRunning;
-          writeSessionIdToHash(forked.sessionId);
-          setSessionLoadingSync(false);
-          setPinBottomSeq((n) => n + 1);
-          wsRef.current?.send({
-            type: 'subscribe',
-            sessionId: forked.sessionId,
-            messageLimit: getAdaptiveMessageLimit(),
-          });
-          void refreshGitStatus(forked.cwd);
-          showForkNotice(
-            opts?.messageId
-              ? '已从所选回合分叉为新会话（原会话不受影响，与原会话共享同一本地工作目录，不会回滚磁盘文件）'
-              : '已分叉为新会话（原会话不受影响，与原会话共享同一本地工作目录，不会回滚磁盘文件）'
-          );
-          if (followUp) {
-            queueMicrotask(() => {
-              if (activeSessionIdRef.current === forked.sessionId) {
-                void sendPrompt(followUp, []);
-              }
+          let committed = false;
+          try {
+            if (openRequestIdRef.current !== reqId) return false;
+            const prevId = activeSessionIdRef.current;
+            if (prevId && prevId !== forked.sessionId && prevId !== sideChatSessionIdRef.current) {
+              wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
+              pendingPromptAttemptRef.current = null;
+            }
+            detachSideChatView(forked.sessionId);
+            setActiveSessionSync(forked);
+            syncPendingFromSnapshot(forked);
+            prevRunningRef.current = forked.isRunning;
+            writeSessionIdToHash(forked.sessionId);
+            setSessionLoadingSync(false);
+            setPinBottomSeq((n) => n + 1);
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: forked.sessionId,
+              messageLimit: getAdaptiveMessageLimit(),
             });
+            void refreshGitStatus(forked.cwd);
+            showForkNotice(
+              opts?.messageId
+                ? '已从所选回合分叉为新会话（原会话不受影响，与原会话共享同一本地工作目录，不会回滚磁盘文件）'
+                : '已分叉为新会话（原会话不受影响，与原会话共享同一本地工作目录，不会回滚磁盘文件）'
+            );
+            committed = true;
+            return true;
+          } finally {
+            if (openRequestIdRef.current === reqId) {
+              setSessionLoadingSync(false);
+            }
+            resolveCommit(committed);
           }
-          return true;
         };
         if (opts?.wrapSessionCommit) {
           deferredCommit = true;
-          opts.wrapSessionCommit(commitForked);
+          try {
+            opts.wrapSessionCommit(commitForked);
+          } catch (wrapErr) {
+            deferredCommit = false;
+            resolveCommit(false);
+            throw wrapErr;
+          }
         } else {
           commitForked();
+        }
+        const didCommit = await commitPromise;
+        // Release the fork lock before sending the optional follow-up prompt so the new session is interactive immediately
+        forkingSessionRef.current = false;
+        setForkingSession(false);
+        if (didCommit && followUp && activeSessionIdRef.current === forked.sessionId) {
+          const followUpSent = await sendPrompt(followUp, []);
+          return { ok: true, sessionId: forked.sessionId, followUpSent };
         }
         return { ok: true, sessionId: forked.sessionId };
       } catch (err) {
@@ -3209,6 +3292,13 @@ export function useAgyWebUI() {
     return sideChatStore.byParent[parentId] ?? null;
   }, [activeSession?.sessionId, sideChatStore.byParent]);
 
+  const sideChatSending = Boolean(activeSession?.sessionId && sideChatSendingParents.has(activeSession.sessionId));
+  const sideChatError =
+    sideChatErrorState &&
+    (sideChatErrorState.parentId === null || sideChatErrorState.parentId === activeSession?.sessionId)
+      ? sideChatErrorState.message
+      : null;
+
   const sideChatBadgeIds = useMemo<ReadonlySet<string>>(
     () => new Set(Object.keys(sideChatStore.sideSessionIds)),
     [sideChatStore.sideSessionIds]
@@ -3237,7 +3327,7 @@ export function useAgyWebUI() {
     }
     const reqId = ++sideChatLoadReqIdRef.current;
     setSideChatLoading(true);
-    setSideChatError(null);
+    setSideChatErrorForParent(parentId, null);
     const loadPromise = (async (): Promise<boolean> => {
       try {
         const snap = await api.loadSession(
@@ -3267,7 +3357,10 @@ export function useAgyWebUI() {
         setSideChatSessionSync(effectiveSnap);
         syncPendingFromSnapshot(effectiveSnap);
         if (!modeRes.ok) {
-          setSideChatError('无法恢复侧聊只读 Plan 模式，当前处于非只读模式；发送前将再次尝试恢复或请刷新重试。');
+          setSideChatErrorForParent(
+            parentId,
+            '无法恢复侧聊只读 Plan 模式，当前处于非只读模式；发送前将再次尝试恢复或请刷新重试。'
+          );
         }
         if (sideChatVisibleRef.current && (typeof document === 'undefined' || !document.hidden)) {
           markSessionViewed(effectiveSnap.sessionId);
@@ -3288,10 +3381,10 @@ export function useAgyWebUI() {
           // Side chat conversation was deleted externally: clear stale binding cleanly so user can start a fresh one
           setSideChatStoreSync(unbindSideChatForParent(parentId));
           setSideChatSessionSync(null);
-          setSideChatError(null);
+          setSideChatErrorForParent(parentId, null);
           return false;
         }
-        setSideChatError(err instanceof Error ? err.message : '加载侧聊会话失败');
+        setSideChatErrorForParent(parentId, err instanceof Error ? err.message : '加载侧聊会话失败');
         return false;
       } finally {
         if (sideChatLoadReqIdRef.current === reqId) {
@@ -3310,6 +3403,7 @@ export function useAgyWebUI() {
     detachSideChatView,
     ensureSideChatPlanMode,
     markSessionViewed,
+    setSideChatErrorForParent,
     setSideChatSessionSync,
     setSideChatStoreSync,
     syncPendingFromSnapshot,
@@ -3321,16 +3415,16 @@ export function useAgyWebUI() {
       if (!trimmed) return false;
       const parent = activeSessionRef.current;
       if (!parent) {
-        setSideChatError('请先打开一个主会话，再基于该会话上下文发起侧聊');
+        setSideChatErrorForParent(null, '请先打开一个主会话，再基于该会话上下文发起侧聊');
         return false;
       }
-      if (sideChatSendingRef.current) return false;
-
       const parentId = parent.sessionId;
       const parentCwd = parent.cwd;
-      sideChatSendingRef.current = true;
-      setSideChatSending(true);
-      setSideChatError(null);
+      if (sideChatSendingParentsRef.current.has(parentId)) return false;
+
+      sideChatSendingParentsRef.current.add(parentId);
+      setSideChatSendingParents(new Set(sideChatSendingParentsRef.current));
+      setSideChatErrorForParent(parentId, null);
 
       try {
         let binding = sideChatStoreRef.current.byParent[parentId] ?? null;
@@ -3408,7 +3502,7 @@ export function useAgyWebUI() {
           if (!loaded || sideChatSessionIdRef.current !== targetSideId) {
             const refreshedBinding = sideChatStoreRef.current.byParent[parentId];
             if (!refreshedBinding) {
-              setSideChatError('原侧聊会话已失效，请重新发送以创建新侧聊');
+              setSideChatErrorForParent(parentId, '原侧聊会话已失效，请重新发送以创建新侧聊');
             }
             return false;
           }
@@ -3428,12 +3522,12 @@ export function useAgyWebUI() {
           currentSide.modes?.currentModeId !== 'plan'
         ) {
           if (justLoadedSideChat) {
-            setSideChatError('无法恢复侧聊只读 Plan 模式，已阻止本次发送以避免越权执行，请重试');
+            setSideChatErrorForParent(parentId, '无法恢复侧聊只读 Plan 模式，已阻止本次发送以避免越权执行，请重试');
             return false;
           }
           const restored = await ensureSideChatPlanMode(targetSideId, currentSide.modes, false);
           if (!restored.ok) {
-            setSideChatError('无法恢复侧聊只读 Plan 模式，已阻止本次发送以避免越权执行，请重试');
+            setSideChatErrorForParent(parentId, '无法恢复侧聊只读 Plan 模式，已阻止本次发送以避免越权执行，请重试');
             return false;
           }
         }
@@ -3477,17 +3571,26 @@ export function useAgyWebUI() {
           isRunning?: boolean;
           fromWs?: boolean;
         };
+        const httpAbort = new AbortController();
         try {
-          const httpPromise = api.sendPrompt(targetSideId, {
-            text: trimmed,
-            cwd: parentCwd,
-            clientMessageId,
-            preferredMode: sideSupportsPlan ? 'plan' : undefined,
-          });
+          const httpPromise = api.sendPrompt(
+            targetSideId,
+            {
+              text: trimmed,
+              cwd: parentCwd,
+              clientMessageId,
+              preferredMode: sideSupportsPlan ? 'plan' : undefined,
+            },
+            45_000,
+            httpAbort.signal
+          );
           httpPromise.catch(() => {});
           const winner = await Promise.race([
             httpPromise.then((res) => ({ source: 'http' as const, res })),
-            wsConfirmPromise.then((res) => ({ source: 'ws' as const, res: { ...res, fromWs: true } })),
+            wsConfirmPromise.then((res) => {
+              httpAbort.abort();
+              return { source: 'ws' as const, res: { ...res, fromWs: true } };
+            }),
           ]);
           ack = winner.res;
         } catch (err) {
@@ -3500,6 +3603,8 @@ export function useAgyWebUI() {
           inFlightPromptAcksRef.current.delete(clientMessageId);
         }
 
+        const activeBootId = versionTrackerRef.current.getBootId();
+        const ackBootMismatch = Boolean(ack.bootId && activeBootId && ack.bootId !== activeBootId);
         const shouldMarkRunning =
           ack.isRunning !== false &&
           shouldApplyRunningFromPromptAck(versionTrackerRef.current, targetSideId, {
@@ -3507,55 +3612,73 @@ export function useAgyWebUI() {
             stateVersion: ack.stateVersion,
             bootId: ack.bootId,
           });
-        if (shouldMarkRunning) {
-          sideChatPrevRunningRef.current = true;
-        }
-        updateSideChatSession((prev) => {
-          if (!prev || prev.sessionId !== targetSideId) return prev;
-          const exists = prev.messages.some((m) => m.id === ack.message.id);
-          const nextMessages = exists ? prev.messages : [...prev.messages, ack.message];
-          return {
-            ...prev,
-            isRunning: shouldMarkRunning ? true : prev.isRunning,
-            turnStartedAt: shouldMarkRunning ? (prev.turnStartedAt ?? new Date().toISOString()) : prev.turnStartedAt,
-            messages: nextMessages,
-            totalMessages: exists ? prev.totalMessages : (prev.totalMessages ?? prev.messages.length) + 1,
-          };
-        });
-        if (activeSessionIdRef.current === parentId && sideChatSessionIdRef.current === targetSideId) {
-          wsRef.current?.send({
-            type: 'subscribe',
-            sessionId: targetSideId,
-            skipSnapshot: !ack.reloaded,
-            messageLimit: getAdaptiveMessageLimit(),
+        if (ackBootMismatch) {
+          void refreshStatus();
+        } else {
+          if (shouldMarkRunning) {
+            sideChatPrevRunningRef.current = true;
+          }
+          updateSideChatSession((prev) => {
+            if (!prev || prev.sessionId !== targetSideId) return prev;
+            const exists = prev.messages.some((m) => m.id === ack.message.id);
+            const nextMessages = exists ? prev.messages : [...prev.messages, ack.message];
+            return {
+              ...prev,
+              isRunning: shouldMarkRunning ? true : prev.isRunning,
+              turnStartedAt: shouldMarkRunning ? (prev.turnStartedAt ?? new Date().toISOString()) : prev.turnStartedAt,
+              messages: nextMessages,
+              totalMessages: exists ? prev.totalMessages : (prev.totalMessages ?? prev.messages.length) + 1,
+            };
           });
+          if (shouldMarkRunning) {
+            recordSessionRunEpoch(targetSideId);
+            updateSessionActivity((prev) => markSessionLocallyRunning(prev, targetSideId));
+            removeStoredSessionUnread(targetSideId);
+            setSessions((prev) =>
+              prev.map((s) => (s.sessionId === targetSideId ? { ...s, isRunning: true } : s))
+            );
+          }
+          if (activeSessionIdRef.current === parentId && sideChatSessionIdRef.current === targetSideId) {
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: targetSideId,
+              skipSnapshot: !ack.reloaded,
+              messageLimit: getAdaptiveMessageLimit(),
+            });
+          }
         }
+        wsRef.current?.probeOrReconnect();
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
-          setSideChatError('登录会话已过期，请重新登录');
+          setSideChatErrorForParent(parentId, '登录会话已过期，请重新登录');
         } else {
-          setSideChatError(err instanceof Error ? err.message : '侧聊发送失败，请重试');
+          setSideChatErrorForParent(parentId, err instanceof Error ? err.message : '侧聊发送失败，请重试');
         }
         return false;
       } finally {
-        sideChatSendingRef.current = false;
-        setSideChatSending(false);
+        sideChatSendingParentsRef.current.delete(parentId);
+        setSideChatSendingParents(new Set(sideChatSendingParentsRef.current));
       }
     },
     [
       ensureSideChatLoaded,
       ensureSideChatPlanMode,
+      recordSessionRunEpoch,
       refreshSessions,
+      refreshStatus,
+      setSideChatErrorForParent,
       setSideChatSessionSync,
       setSideChatStoreSync,
+      updateSessionActivity,
       updateSideChatSession,
     ]
   );
 
   const cancelSideChatTurn = useCallback(() => {
     const sid = sideChatSessionIdRef.current;
+    const ownerParentId = activeSessionIdRef.current;
     if (!sid) return;
     void api
       .cancelTurn(sid)
@@ -3565,12 +3688,12 @@ export function useAgyWebUI() {
       .catch((err) => {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
-          setSideChatError('登录会话已过期，请重新登录');
+          setSideChatErrorForParent(ownerParentId, '登录会话已过期，请重新登录');
         } else {
-          setSideChatError(err instanceof Error ? err.message : '中断侧聊失败，请重试');
+          setSideChatErrorForParent(ownerParentId, err instanceof Error ? err.message : '中断侧聊失败，请重试');
         }
       });
-  }, []);
+  }, [setSideChatErrorForParent]);
 
   const resetSideChat = useCallback(() => {
     const parentId = activeSessionIdRef.current;

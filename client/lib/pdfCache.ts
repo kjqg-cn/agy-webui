@@ -119,8 +119,8 @@ export async function fetchPdfBytesWithCache(
   src: string,
   opts?: { signal?: AbortSignal; forceRefresh?: boolean }
 ): Promise<{ data: Uint8Array; fromMemoryCache: boolean }> {
-  const isBlobUrl = src.startsWith('blob:');
-  if (isBlobUrl) {
+  const isLocalUrl = src.startsWith('blob:') || src.startsWith('data:');
+  if (isLocalUrl) {
     const res = await fetch(src, { signal: opts?.signal });
     if (!res.ok) {
       throw new Error(`PDF 加载失败（HTTP ${res.status}）`);
@@ -194,5 +194,6 @@ export async function fetchPdfBytesWithCache(
     // Only cache responses that carry an ETag so future opens can always revalidate conditionally
     pdfByteCache.delete(src);
   }
-  return { data: bytes.slice(), fromMemoryCache: false };
+  // pdfByteCache.set already stored an isolated copy, so we can return `bytes` directly without a 3rd allocation
+  return { data: bytes, fromMemoryCache: false };
 }

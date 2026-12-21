@@ -1118,9 +1118,16 @@ html[data-content-width="wide"] .agy-composer-inner {
   max-width: 78rem;
 }
 
-@media (min-width: 80rem) {
+@media (min-width: 64rem) {
+  /* Smooth monotonic wide-panel sizing across lg (1024px) through ultrawide:
+     preserves at least 456px chat space around 1144px–1300px, eliminates the 1280px width jump,
+     and retains full 540px–860px expansion on 1440px / 1920px / 2560px monitors. */
   .agy-workspace-panel[data-workspace-panel-wide="true"] {
-    width: clamp(540px, calc(100vw - var(--agy-workspace-panel-chat-reserve)), 860px);
+    width: clamp(
+      384px,
+      max(min(540px, calc(100vw - 760px)), calc(100vw - var(--agy-workspace-panel-chat-reserve))),
+      860px
+    );
   }
 }
 

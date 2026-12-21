@@ -199,18 +199,38 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
   useEffect(() => {
     if (!fullscreenOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setFullscreenOpen(false);
-      } else if (e.key === '+' || e.key === '=') {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
         setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100));
       } else if (e.key === '-') {
+        e.preventDefault();
         setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100));
       } else if (e.key === '0') {
+        e.preventDefault();
         setZoom(1);
       }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
   }, [fullscreenOpen]);
 
   const handleCopy = () => {
@@ -314,7 +334,10 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="agy-fade-in fixed inset-0 z-50 flex flex-col bg-slate-950/75 p-3 backdrop-blur-xs sm:p-6"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mermaid 图表预览"
+            className="agy-fade-in fixed inset-0 z-[60] flex flex-col bg-slate-950/75 p-3 backdrop-blur-xs sm:p-6"
             onClick={() => setFullscreenOpen(false)}
           >
             <div
