@@ -2599,12 +2599,19 @@ export function useAgyWebUI() {
           ? pendingPromptAttemptRef.current
           : null;
 
+      let sid = cachedAttempt?.sessionId || initialSessionId;
+      let targetCwd = cachedAttempt ? cachedAttempt.cwd : initialCwd;
+      if (!sid && !initialWorkspace) {
+        showError('请先选择一个工作空间');
+        return false;
+      }
+
       let attachmentIds: string[] = cachedAttempt ? cachedAttempt.attachmentIds : [];
       if (!cachedAttempt && files.length > 0) {
         onStage?.({ phase: 'uploading', uploaded: 0, total: files.length });
         try {
           let uploadedCount = 0;
-          const uploadWorkspace = initialCwd || initialWorkspace || undefined;
+          const uploadWorkspace = targetCwd || initialWorkspace || undefined;
           const uploaded = await Promise.all(
             files.map(async (f) => {
               const res = await api.uploadAttachment(f, 60_000, uploadWorkspace);
@@ -2618,7 +2625,7 @@ export function useAgyWebUI() {
             pendingPromptAttemptRef.current = {
               clientMessageId,
               sessionId: initialSessionId || '',
-              cwd: initialCwd || initialWorkspace,
+              cwd: targetCwd || initialWorkspace,
               attachmentIds,
             };
           }
@@ -2633,13 +2640,7 @@ export function useAgyWebUI() {
         }
       }
 
-      let sid = cachedAttempt?.sessionId || initialSessionId;
-      let targetCwd = cachedAttempt ? cachedAttempt.cwd : initialCwd;
       if (!sid) {
-        if (!initialWorkspace) {
-          showError('请先选择一个工作空间');
-          return false;
-        }
         onStage?.({ phase: 'creating' });
         try {
           const snap = await api.createSession(

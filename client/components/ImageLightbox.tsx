@@ -107,7 +107,7 @@ class PdfViewerErrorBoundary extends Component<PdfErrorBoundaryProps, PdfErrorBo
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), audio[controls], video[controls], iframe, [tabindex]:not([tabindex="-1"])';
 
 export type LightboxMediaKind = 'image' | 'audio' | 'video' | 'pdf';
 
@@ -458,7 +458,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
         const active = document.activeElement as HTMLElement | null;
-        if (!active || !dialogRef.current.contains(active)) {
+        if (!active || !dialogRef.current.contains(active) || active === dialogRef.current) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus({ preventScroll: true });
           return;

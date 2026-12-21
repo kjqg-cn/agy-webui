@@ -657,20 +657,15 @@ export class AttachmentStore {
     const mimeType = EXT_TO_SAFE_IMAGE_MIME[ext];
     if (!mimeType) return null;
 
-    const id = crypto.createHash('sha256').update(`ro-img:${realDiskPath}`).digest('hex').slice(0, 24);
+    const wsScope = owner?.workspacePath ? normalizeScopeWorkspacePath(owner.workspacePath) : '';
+    const id = crypto
+      .createHash('sha256')
+      .update(`ro-img:${wsScope}:${realDiskPath}`)
+      .digest('hex')
+      .slice(0, 24);
     const existing = this.items.get(id);
     if (existing) {
-      if (owner?.workspacePath) {
-        existing.workspacePath = owner.workspacePath;
-      }
-      if (owner?.sessionId) {
-        if (!existing.sessionIds) {
-          existing.sessionIds = new Set<string>();
-          if (existing.sessionId) existing.sessionIds.add(existing.sessionId);
-        }
-        existing.sessionIds.add(owner.sessionId);
-        existing.sessionId = owner.sessionId;
-      }
+      this.applyOwnerToRecord(existing, owner);
       this.items.delete(id);
       this.items.set(id, existing);
       return existing;
@@ -728,18 +723,15 @@ export class AttachmentStore {
       return null;
     }
 
-    const id = crypto.createHash('sha256').update(`ro-media:${realDiskPath}`).digest('hex').slice(0, 24);
+    const wsScope = owner?.workspacePath ? normalizeScopeWorkspacePath(owner.workspacePath) : '';
+    const id = crypto
+      .createHash('sha256')
+      .update(`ro-media:${wsScope}:${realDiskPath}`)
+      .digest('hex')
+      .slice(0, 24);
     const existing = this.items.get(id);
     if (existing) {
-      if (owner?.workspacePath) existing.workspacePath = owner.workspacePath;
-      if (owner?.sessionId) {
-        if (!existing.sessionIds) {
-          existing.sessionIds = new Set<string>();
-          if (existing.sessionId) existing.sessionIds.add(existing.sessionId);
-        }
-        existing.sessionIds.add(owner.sessionId);
-        existing.sessionId = owner.sessionId;
-      }
+      this.applyOwnerToRecord(existing, owner);
       this.items.delete(id);
       this.items.set(id, existing);
       return existing;

@@ -64,13 +64,32 @@ const PdfPageCanvas = React.memo(function PdfPageCanvas({
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const activeRenderRef = useRef<{ task: RenderTask; promise: Promise<void> } | null>(null);
+  const renderChainRef = useRef<Promise<void>>(Promise.resolve());
+  const renderSeqRef = useRef(0);
+  const activeTaskRef = useRef<RenderTask | null>(null);
   const pageProxyRef = useRef<PDFPageProxy | null>(null);
+  const renderedDocRef = useRef<PDFDocumentProxy | null>(null);
+  const mountedRef = useRef(true);
   const [inRenderWindow, setInRenderWindow] = useState(pageNumber <= 2);
   const [pageRatio, setPageRatio] = useState(fallbackRatio);
   const [rendered, setRendered] = useState(false);
   const [renderError, setRenderError] = useState(false);
   const [pageRetryToken, setPageRetryToken] = useState(0);
+
+  const releasePageResources = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (canvas && (canvas.width > 0 || canvas.height > 0)) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    try {
+      pageProxyRef.current?.cleanup();
+    } catch {
+      // ignore cleanup errors on destroyed doc
+    }
+    pageProxyRef.current = null;
+    renderedDocRef.current = null;
+  }, []);
 
   const setRefs = useCallback(
     (el: HTMLDivElement | null) => {
@@ -120,161 +139,130 @@ const PdfPageCanvas = React.memo(function PdfPageCanvas({
     };
   }, [pageNumber, scrollRoot, onBecomeVisible]);
 
-  // Release backing canvas bitmap and PDF.js page resources on unmount or document switch
+  // Serialize unmount cleanup onto the same per-page render queue so canvas/page teardown never races an active task
   useEffect(() => {
-    const canvas = canvasRef.current;
+    mountedRef.current = true;
     return () => {
-      const active = activeRenderRef.current;
-      activeRenderRef.current = null;
+      mountedRef.current = false;
+      renderSeqRef.current += 1;
+      const active = activeTaskRef.current;
       if (active) {
         try {
-          active.task.cancel();
+          active.cancel();
         } catch {
           // ignore cancel errors
         }
       }
-      const cleanupResources = () => {
-        if (canvas && (canvas.width > 0 || canvas.height > 0)) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-        try {
-          pageProxyRef.current?.cleanup();
-        } catch {
-          // ignore cleanup errors on destroyed doc
-        }
-        pageProxyRef.current = null;
-      };
-      if (active) {
-        void active.promise.catch(() => {}).finally(cleanupResources);
-      } else {
-        cleanupResources();
-      }
+      renderChainRef.current = renderChainRef.current
+        .then(() => {
+          if (mountedRef.current) return;
+          releasePageResources();
+        })
+        .catch(() => {});
     };
-  }, [doc]);
+  }, [releasePageResources]);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!inRenderWindow || targetWidth <= 0) {
-      const prev = activeRenderRef.current;
-      activeRenderRef.current = null;
-      if (prev) {
-        try {
-          prev.task.cancel();
-        } catch {
-          // ignore cancellation errors
-        }
+    const mySeq = ++renderSeqRef.current;
+    const active = activeTaskRef.current;
+    if (active) {
+      try {
+        active.cancel();
+      } catch {
+        // ignore cancellation errors
       }
-      const releaseOffscreen = () => {
-        if (canvas && (canvas.width > 0 || canvas.height > 0)) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-        try {
-          pageProxyRef.current?.cleanup();
-        } catch {
-          // ignore cleanup errors
-        }
-        pageProxyRef.current = null;
-      };
-      if (prev) {
-        void prev.promise.catch(() => {}).finally(releaseOffscreen);
-      } else {
-        releaseOffscreen();
-      }
-      setRendered(false);
-      setRenderError(false);
-      return;
     }
 
-    let cancelled = false;
-    let currentEntry: { task: RenderTask; promise: Promise<void> } | null = null;
+    if (!inRenderWindow || targetWidth <= 0) {
+      setRendered(false);
+      setRenderError(false);
+      renderChainRef.current = renderChainRef.current
+        .then(() => {
+          // Skip offscreen teardown if a newer render was already queued (e.g. rapid scroll back into viewport)
+          if (!mountedRef.current || renderSeqRef.current !== mySeq) return;
+          releasePageResources();
+        })
+        .catch(() => {});
+      return () => {
+        if (renderSeqRef.current === mySeq) {
+          renderSeqRef.current += 1;
+        }
+      };
+    }
+
     setRenderError(false);
+    renderChainRef.current = renderChainRef.current
+      .then(async () => {
+        if (!mountedRef.current || renderSeqRef.current !== mySeq) return;
+        if (renderedDocRef.current && renderedDocRef.current !== doc) {
+          releasePageResources();
+        }
+        try {
+          const page = await doc.getPage(pageNumber);
+          if (!mountedRef.current || renderSeqRef.current !== mySeq) return;
+          pageProxyRef.current = page;
+          renderedDocRef.current = doc;
 
-    void (async () => {
-      try {
-        // Strictly serialize renders against this canvas: wait for any cancelled previous task before resizing
-        const prev = activeRenderRef.current;
-        if (prev) {
+          const baseViewport = page.getViewport({ scale: 1 });
+          if (baseViewport.width > 0 && baseViewport.height > 0) {
+            setPageRatio(baseViewport.height / baseViewport.width);
+          }
+          const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+          const dims = computePdfCanvasDimensions({
+            pageWidth: baseViewport.width,
+            pageHeight: baseViewport.height,
+            targetWidth,
+            dpr: rawDpr,
+          });
+          const renderViewport = page.getViewport({ scale: dims.renderScale });
+          const targetCanvas = canvasRef.current;
+          if (!targetCanvas || !mountedRef.current || renderSeqRef.current !== mySeq) return;
+
+          targetCanvas.width = dims.canvasWidth;
+          targetCanvas.height = dims.canvasHeight;
+          targetCanvas.style.width = `${dims.cssWidth}px`;
+          targetCanvas.style.height = `${dims.cssHeight}px`;
+
+          const renderTask = page.render({
+            canvas: targetCanvas,
+            viewport: renderViewport,
+          });
+          activeTaskRef.current = renderTask;
           try {
-            prev.task.cancel();
-          } catch {
-            // ignore cancellation errors
+            await renderTask.promise;
+          } finally {
+            if (activeTaskRef.current === renderTask) {
+              activeTaskRef.current = null;
+            }
           }
-          await prev.promise.catch(() => {});
-          if (activeRenderRef.current === prev) {
-            activeRenderRef.current = null;
+          if (mountedRef.current && renderSeqRef.current === mySeq) {
+            setRendered(true);
+            setRenderError(false);
+          }
+        } catch (err) {
+          const errName = err && typeof err === 'object' ? (err as { name?: string }).name : '';
+          if (mountedRef.current && renderSeqRef.current === mySeq && errName !== 'RenderingCancelledException') {
+            setRendered(false);
+            setRenderError(true);
           }
         }
-        if (cancelled) return;
-
-        const page = await doc.getPage(pageNumber);
-        if (cancelled) return;
-        pageProxyRef.current = page;
-
-        const baseViewport = page.getViewport({ scale: 1 });
-        if (baseViewport.width > 0 && baseViewport.height > 0) {
-          setPageRatio(baseViewport.height / baseViewport.width);
-        }
-        const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-        const dims = computePdfCanvasDimensions({
-          pageWidth: baseViewport.width,
-          pageHeight: baseViewport.height,
-          targetWidth,
-          dpr: rawDpr,
-        });
-        const renderViewport = page.getViewport({ scale: dims.renderScale });
-        const targetCanvas = canvasRef.current;
-        if (!targetCanvas || cancelled) return;
-
-        targetCanvas.width = dims.canvasWidth;
-        targetCanvas.height = dims.canvasHeight;
-        targetCanvas.style.width = `${dims.cssWidth}px`;
-        targetCanvas.style.height = `${dims.cssHeight}px`;
-
-        const renderTask = page.render({
-          canvas: targetCanvas,
-          viewport: renderViewport,
-        });
-        const settledPromise = renderTask.promise.then(
-          () => undefined,
-          (err) => {
-            throw err;
-          }
-        );
-        currentEntry = { task: renderTask, promise: settledPromise };
-        activeRenderRef.current = currentEntry;
-
-        await settledPromise;
-        if (!cancelled) {
-          setRendered(true);
-          setRenderError(false);
-        }
-      } catch (err) {
-        const errName = err && typeof err === 'object' ? (err as { name?: string }).name : '';
-        if (!cancelled && errName !== 'RenderingCancelledException') {
-          setRendered(false);
-          setRenderError(true);
-        }
-      } finally {
-        if (currentEntry && activeRenderRef.current === currentEntry) {
-          activeRenderRef.current = null;
-        }
-      }
-    })();
+      })
+      .catch(() => {});
 
     return () => {
-      cancelled = true;
-      const running = currentEntry ?? activeRenderRef.current;
+      if (renderSeqRef.current === mySeq) {
+        renderSeqRef.current += 1;
+      }
+      const running = activeTaskRef.current;
       if (running) {
         try {
-          running.task.cancel();
+          running.cancel();
         } catch {
           // ignore cancellation errors
         }
       }
     };
-  }, [doc, pageNumber, targetWidth, inRenderWindow, pageRetryToken]);
+  }, [doc, pageNumber, targetWidth, inRenderWindow, pageRetryToken, releasePageResources]);
 
   const estimatedHeight = Math.max(120, Math.round(targetWidth * pageRatio));
 

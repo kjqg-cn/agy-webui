@@ -129,7 +129,7 @@ async function streamFileWithRange(
     }
   };
 
-  let handle: fsp.FileHandle;
+  let handle: fsp.FileHandle | null = null;
   let liveSize: number;
   let liveMtimeMs: number;
   try {
@@ -151,6 +151,9 @@ async function streamFileWithRange(
     liveSize = stat.size;
     liveMtimeMs = stat.mtimeMs;
   } catch {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
     sendStreamFailure(500, '媒体文件读取失败');
     return;
   }
@@ -262,7 +265,14 @@ async function streamFileWithRange(
     return;
   }
 
-  const stream = handle.createReadStream({ start, end, autoClose: true });
+  let stream: ReturnType<fsp.FileHandle['createReadStream']>;
+  try {
+    stream = handle.createReadStream({ start, end, autoClose: true });
+  } catch {
+    await handle.close().catch(() => {});
+    sendStreamFailure(500, '媒体文件读取失败');
+    return;
+  }
   writeMediaHeaders();
   stream.on('error', () => {
     sendStreamFailure(500, '媒体文件读取失败');

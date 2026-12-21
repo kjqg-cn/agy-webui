@@ -9875,3 +9875,354 @@ test('REVIEW_20261222_01: SessionManager auth broadcast, turn token isolation, c
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('REVIEW_20261222_02: turnEpoch isolation in post-turn scan window, fork close/load serialization & eviction, fallback userTurnIndex match, rehydrate liveness, and unsubscribe snapshot reset', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev22-r2-sm-'));
+  const wsA = path.join(tmpDir, 'ws-a');
+  const brainDir = path.join(tmpDir, 'brain');
+  await fs.mkdir(wsA, { recursive: true });
+  await fs.mkdir(brainDir, { recursive: true });
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token-rev22-r2-sm',
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: path.join(tmpDir, 'settings.json'),
+    applyCliPermissions: true,
+    extraWorkspaces: [wsA],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    runtimeRoot: tmpDir,
+  } as unknown as ServerConfig;
+  const ws = new WorkspaceService(cfg);
+  const attachments = new AttachmentStore(path.join(tmpDir, 'att'));
+
+  const emitter = new EventEmitter();
+  const events: string[] = [];
+  let forkSeq = 0;
+  let loadMode: 'ok' | 'transient' | 'not_found' | 'missing_plan' = 'ok';
+  let slowCloseMs = 0;
+  let promptBehavior: 'ok' | 'fail' = 'ok';
+  let holdConfigSetGate: { resolve: () => void } | null = null;
+  let onConfigSetEntered: (() => void) | null = null;
+
+  const fakeAcp = {
+    on: emitter.on.bind(emitter),
+    off: emitter.off.bind(emitter),
+    getStatus: () => ({ connected: true, version: '1.6.1' }),
+    getPromptCapabilities: () => ({ image: true, audio: false, embeddedContext: true }),
+    recycle: async () => {},
+    notify: async () => {},
+    notifyIfConnected: () => true,
+    request: async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session/fork') {
+        forkSeq += 1;
+        return {
+          sessionId: `fork-r2-${forkSeq}`,
+          modes:
+            loadMode === 'missing_plan'
+              ? { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] }
+              : {
+                  currentModeId: 'plan',
+                  availableModes: [
+                    { id: 'default', name: 'Default' },
+                    { id: 'plan', name: 'Plan' },
+                  ],
+                },
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [{ value: 'model-a', name: 'Model A' }],
+            },
+          ],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params?.sessionId || '');
+        events.push(`close:start:${sid}`);
+        if (slowCloseMs > 0) {
+          await new Promise((r) => setTimeout(r, slowCloseMs));
+        }
+        events.push(`close:end:${sid}`);
+        return {};
+      }
+      if (method === 'session/load') {
+        const sid = String(params?.sessionId || '');
+        events.push(`load:start:${sid}`);
+        if (sid.startsWith('fork-r2-')) {
+          if (loadMode === 'transient') {
+            loadMode = 'ok';
+            throw new Error('transient load failure');
+          }
+          if (loadMode === 'not_found') {
+            loadMode = 'ok';
+            throw new Error('ACP error (-32002): Session not found');
+          }
+        }
+        return {
+          sessionId: sid,
+          modes:
+            loadMode === 'missing_plan'
+              ? { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] }
+              : {
+                  currentModeId: 'default',
+                  availableModes: [
+                    { id: 'default', name: 'Default' },
+                    { id: 'plan', name: 'Plan' },
+                  ],
+                },
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: holdConfigSetGate ? 'model-b' : 'model-a',
+              options: [
+                { value: 'model-a', name: 'Model A' },
+                { value: 'model-b', name: 'Model B' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/set_config_option') {
+        onConfigSetEntered?.();
+        if (holdConfigSetGate) {
+          await new Promise<void>((resolve) => {
+            holdConfigSetGate = { resolve };
+          });
+        }
+        return {};
+      }
+      if (method === 'session/set_mode') {
+        return {};
+      }
+      if (method === 'session/prompt') {
+        const sid = String(params?.sessionId || '');
+        events.push(`prompt:${sid}`);
+        if (promptBehavior === 'fail') {
+          throw new Error('turn2 immediate boom');
+        }
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  } as unknown as AcpClient;
+
+  const finishedHooks: string[] = [];
+  const mgr = new SessionManager(fakeAcp, ws, {
+    attachments,
+    brainRoots: [brainDir],
+    initialMetaWaitMs: 0,
+    compactRetryDelaysMs: [70],
+    onTurnFinished: (sid) => finishedHooks.push(sid),
+  });
+
+  const makeFakeWs = () => {
+    const sent: string[] = [];
+    const sock = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      readyState: 1,
+      send: (data: string) => sent.push(data),
+      close: () => {},
+    }) as unknown as WebSocket;
+    return { ws: sock, sent };
+  };
+
+  try {
+    // 1) P1-01: Turn 2 arriving during Turn 1 post-turn compaction window advances turnEpoch so Turn 1's
+    // finally & staleAfterCompact do NOT clobber Turn 2's failed status, usage, or double-fire onTurnFinished.
+    const sidEpoch = '11111111-2222-4333-8444-555555555555';
+    const { ws: globalWs, sent: globalSent } = makeFakeWs();
+    mgr.registerSocket(globalWs);
+    await mgr.loadOrGetSession(sidEpoch, wsA, false);
+    await mgr.subscribe(globalWs, sidEpoch, true);
+
+    promptBehavior = 'ok';
+    const turn1 = await mgr.acceptAndStartPrompt(sidEpoch, '/compact');
+    // Wait until Turn 1 finished session/prompt and entered its 70ms post-turn compaction retry window
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Launch Turn 2 while Turn 1 is still inside detectAndEmitPostTurnCompaction; Turn 2 reports fresh usage and fails
+    promptBehavior = 'fail';
+    const turn2 = await mgr.acceptAndStartPrompt(sidEpoch, 'Turn 2 fast failure');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: {
+        sessionId: sidEpoch,
+        update: { sessionUpdate: 'usage_update', used: 18_500, size: 1_000_000 },
+      },
+    });
+    await Promise.all([turn1.completion, turn2.completion]);
+
+    const runFalseEvents = globalSent
+      .map((raw) => JSON.parse(raw) as { type: string; isRunning?: boolean; turnStatus?: string })
+      .filter((m) => m.type === 'session_run_state' && m.isRunning === false);
+    assert.equal(runFalseEvents.length, 1, 'only Turn 2 must emit session_run_state(false)');
+    assert.equal(runFalseEvents[0].turnStatus, 'failed', 'final run state must preserve Turn 2 failed status');
+    assert.equal(finishedHooks.length, 0, 'failed Turn 2 must not trigger onTurnFinished');
+    const epochSnap = await mgr.loadOrGetSession(sidEpoch, wsA, false);
+    assert.equal(epochSnap.usage?.used, 18_500);
+    assert.equal(epochSnap.usage?.staleAfterCompact, undefined, 'Turn 1 must not clobber Turn 2 fresh usage with staleAfterCompact');
+
+    // 2) P1-02: Failed hydrateForkedSession registers session/close in closingPromises so retry load waits for close;
+    // -32002 / 409 evict fork_created idempotency entry instead of looping forever on a dead sessionId.
+    const sidForkSrc = '22222222-2222-4333-8444-555555555555';
+    await mgr.loadOrGetSession(sidForkSrc, wsA, false);
+    events.length = 0;
+    slowCloseMs = 45;
+    loadMode = 'transient';
+    await assert.rejects(
+      () => mgr.forkSession(sidForkSrc, { cwd: wsA, clientRequestId: 'r2-idem-serial' }),
+      /transient load failure/
+    );
+    // Immediately retry while session/close is still running (~45ms)
+    const retriedFork = await mgr.forkSession(sidForkSrc, { cwd: wsA, clientRequestId: 'r2-idem-serial' });
+    assert.equal(retriedFork.sessionId, 'fork-r2-1');
+    const closeEndIdx = events.indexOf('close:end:fork-r2-1');
+    const retryLoadIdx = events.lastIndexOf('load:start:fork-r2-1');
+    assert.ok(closeEndIdx >= 0 && retryLoadIdx > closeEndIdx, `retry load must wait for tracked close: ${JSON.stringify(events)}`);
+
+    // If retry hits -32002 (branch destroyed on close), idemKey must be evicted so next attempt creates a new fork
+    slowCloseMs = 0;
+    loadMode = 'transient';
+    await assert.rejects(
+      () => mgr.forkSession(sidForkSrc, { cwd: wsA, clientRequestId: 'r2-idem-notfound' }),
+      /transient load failure/
+    );
+    loadMode = 'not_found';
+    await assert.rejects(
+      () => mgr.forkSession(sidForkSrc, { cwd: wsA, clientRequestId: 'r2-idem-notfound' }),
+      /Session not found/
+    );
+    const freshForkAfterNotFound = await mgr.forkSession(sidForkSrc, {
+      cwd: wsA,
+      clientRequestId: 'r2-idem-notfound',
+    });
+    assert.notEqual(freshForkAfterNotFound.sessionId, 'fork-r2-2', 'evicted -32002 idemKey must allow a fresh fork');
+
+    // Non-retryable 409 strictPreservedMode error on first attempt must NOT cache fork_created
+    loadMode = 'missing_plan';
+    await assert.rejects(
+      () => mgr.forkSession(sidForkSrc, { cwd: wsA, mode: 'plan', clientRequestId: 'r2-idem-409' }),
+      /不支持请求的安全模式/
+    );
+    loadMode = 'ok';
+    const forkAfter409 = await mgr.forkSession(sidForkSrc, {
+      cwd: wsA,
+      mode: 'plan',
+      clientRequestId: 'r2-idem-409',
+    });
+    assert.equal(forkAfter409.modes?.currentModeId, 'plan');
+
+    // 3) P2-03: Fallback compaction matches exact userTurnIndex and prunes dead earlier empty-session placeholder
+    const sidFbIdx = '33333333-2222-4333-8444-555555555555';
+    await mgr.loadOrGetSession(sidFbIdx, wsA, false);
+    promptBehavior = 'ok';
+    // Turn 0: empty-session /compact -> fallback #0 (never writes a CHECKPOINT)
+    const t0 = await mgr.acceptAndStartPrompt(sidFbIdx, '/compact');
+    await t0.completion;
+    // Turn 1: normal prompt (still no transcript yet)
+    const t1 = await mgr.acceptAndStartPrompt(sidFbIdx, 'hello turn 1');
+    await t1.completion;
+    // Turn 2: real /compact -> fallback #2 (checkpoint delayed)
+    const t2 = await mgr.acceptAndStartPrompt(sidFbIdx, '/compact');
+    await t2.completion;
+    // Transcript flushes with Turn 0, Turn 1, Turn 2 + CHECKPOINT (afterUserTurnIndex = 2) + Turn 3
+    const fbIdxLog = path.join(brainDir, sidFbIdx, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(fbIdxLog), { recursive: true });
+    await fs.writeFile(
+      fbIdxLog,
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-22T02:00:00Z', content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-22T02:00:05Z', content: '<USER_REQUEST>\nhello turn 1\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-22T02:00:10Z', content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 4, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: '2026-12-22T02:00:12Z', input_tokens: 99_000, cache_read_tokens: 0, output_tokens: 1_500 }),
+        JSON.stringify({ step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-22T02:00:20Z', content: '<USER_REQUEST>\nhello turn 3\n</USER_REQUEST>' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const t3 = await mgr.acceptAndStartPrompt(sidFbIdx, 'hello turn 3');
+    await t3.completion;
+    const snapFbIdx = await mgr.loadOrGetSession(sidFbIdx, wsA, false);
+    const t0Idx = snapFbIdx.messages.findIndex((m) => m.id === t0.message.id);
+    const t2Idx = snapFbIdx.messages.findIndex((m) => m.id === t2.message.id);
+    const t0Sys = snapFbIdx.messages[t0Idx + 1];
+    const t2Sys = snapFbIdx.messages[t2Idx + 1];
+    assert.equal(t0Sys?.role, 'system');
+    assert.equal(t2Sys?.role, 'system');
+    assert.equal(
+      t0Sys.blocks[0].kind === 'compaction' ? t0Sys.blocks[0].compaction.beforeTokens : undefined,
+      undefined,
+      'Turn 0 dead fallback must NOT steal Turn 2 checkpoint stats'
+    );
+    assert.equal(
+      t2Sys.blocks[0].kind === 'compaction' ? t2Sys.blocks[0].compaction.beforeTokens : undefined,
+      99_000,
+      'Turn 2 fallback must be reconciled with Turn 2 checkpoint stats'
+    );
+
+    // 4) P2-04: unsubscribe() clears lastReloadSnapshotSent so re-subscribe sends fresh snapshot;
+    // closeSession during ensureSessionLoadedInAcp config re-apply aborts before sending ghost session/prompt.
+    const sidUnsub = '44444444-2222-4333-8444-555555555555';
+    const { ws: subWs, sent: subSent } = makeFakeWs();
+    await mgr.loadOrGetSession(sidUnsub, wsA, false);
+    await mgr.subscribe(subWs, sidUnsub, false);
+    await mgr.loadOrGetSession(sidUnsub, wsA, true); // triggers reload snapshot broadcast recording lastReloadSnapshotSent
+    subSent.length = 0;
+    mgr.unsubscribe(subWs, sidUnsub);
+    await mgr.subscribe(subWs, sidUnsub, false);
+    const reSubSnaps = subSent
+      .map((raw) => JSON.parse(raw) as { type: string })
+      .filter((m) => m.type === 'session_snapshot');
+    assert.equal(reSubSnaps.length, 1, 're-subscribe after unsubscribe must receive a fresh session_snapshot');
+
+    // Simulate ACP disconnect so next prompt must rehydrate via ensureSessionLoadedInAcp, then close mid-config-apply
+    const sidRehyd = '55555555-2222-4333-8444-555555555555';
+    await mgr.loadOrGetSession(sidRehyd, wsA, false);
+    emitter.emit('status', { connected: false });
+    emitter.emit('status', { connected: true });
+    events.length = 0;
+    let configEnteredResolve!: () => void;
+    const configEntered = new Promise<void>((r) => {
+      configEnteredResolve = r;
+    });
+    holdConfigSetGate = { resolve: () => {} };
+    onConfigSetEntered = () => configEnteredResolve();
+
+    const promptPromise = mgr.acceptAndStartPrompt(sidRehyd, 'should not run after close');
+    await configEntered;
+    await mgr.closeSession(sidRehyd);
+    holdConfigSetGate.resolve();
+    holdConfigSetGate = null;
+    onConfigSetEntered = null;
+
+    await assert.rejects(() => promptPromise, /closed/i);
+    assert.equal(
+      events.some((e) => e === `prompt:${sidRehyd}`),
+      false,
+      'must not send ghost session/prompt after closeSession during rehydrate'
+    );
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

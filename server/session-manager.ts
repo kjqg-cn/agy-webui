@@ -1825,7 +1825,11 @@ export class SessionManager {
             },
             (err) => {
               if (this.forkSessionIdempotency.get(idemKey)?.status === 'pending') {
-                this.forkSessionIdempotency.set(idemKey, existing);
+                if (this.isNonRetryableForkHydrateError(err)) {
+                  this.forkSessionIdempotency.delete(idemKey);
+                } else {
+                  this.forkSessionIdempotency.set(idemKey, existing);
+                }
               }
               throw err;
             }
@@ -1891,7 +1895,7 @@ export class SessionManager {
         },
         (err) => {
           if (this.forkSessionIdempotency.get(idemKey)?.status === 'pending') {
-            if (createdFallbackEntry) {
+            if (createdFallbackEntry && !this.isNonRetryableForkHydrateError(err)) {
               this.forkSessionIdempotency.set(idemKey, createdFallbackEntry);
             } else {
               this.forkSessionIdempotency.delete(idemKey);
@@ -1905,6 +1909,30 @@ export class SessionManager {
     }
 
     return this.executeForkSession(cleanSourceId, rawMsgId || undefined, opts);
+  }
+
+  private closeAcpSessionTracked(sessionId: string, timeoutMs = 5_000): Promise<void> {
+    if (!this.acp.getStatus().connected) return Promise.resolve();
+    const existing = this.closingPromises.get(sessionId);
+    if (existing) return existing;
+    const closeTask = this.acp
+      .request('session/close', { sessionId }, timeoutMs)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.closingPromises.get(sessionId) === closeTask) {
+          this.closingPromises.delete(sessionId);
+        }
+      });
+    this.closingPromises.set(sessionId, closeTask);
+    return closeTask;
+  }
+
+  private isNonRetryableForkHydrateError(err: unknown): boolean {
+    if (err instanceof WorkspaceError) return true;
+    if (err instanceof SessionOperationError && err.statusCode >= 400 && err.statusCode < 500) return true;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /\(-32002\)|session not found|unknown session|does not exist/i.test(msg);
   }
 
   private async hydrateForkedSession(params: {
@@ -1953,9 +1981,7 @@ export class SessionManager {
       newState = await loadTask;
     } catch (err) {
       this.loadedInCurrentAcp.delete(newSessionId);
-      if (this.acp.getStatus().connected) {
-        void this.acp.request('session/close', { sessionId: newSessionId }, 5_000).catch(() => {});
-      }
+      void this.closeAcpSessionTracked(newSessionId, 5_000);
       throw err;
     }
 
@@ -2716,6 +2742,17 @@ export class SessionManager {
         (o) => o.id === 'thought_level' || o.category === 'thought_level'
       )?.currentValue;
       const prevModeId = state.modes?.currentModeId;
+      const assertRehydrateStillAlive = () => {
+        if (
+          this.sessions.get(state.sessionId) !== state ||
+          (this.sessionCloseSeq.get(state.sessionId) ?? 0) !== startCloseSeq
+        ) {
+          this.loadedInCurrentAcp.delete(state.sessionId);
+          void this.closeAcpSessionTracked(state.sessionId, 5_000);
+          throw new SessionOperationError(`Session was closed while rehydrating: ${state.sessionId}`, 409);
+        }
+      };
+
       state.silentRehydrate = true;
       try {
         const resp = await this.acp.request<{
@@ -2731,16 +2768,7 @@ export class SessionManager {
           },
           60_000
         );
-        if (
-          this.sessions.get(state.sessionId) !== state ||
-          (this.sessionCloseSeq.get(state.sessionId) ?? 0) !== startCloseSeq
-        ) {
-          this.loadedInCurrentAcp.delete(state.sessionId);
-          if (this.acp.getStatus().connected) {
-            void this.acp.request('session/close', { sessionId: state.sessionId }, 5_000).catch(() => {});
-          }
-          throw new SessionOperationError(`Session was closed while rehydrating: ${state.sessionId}`, 409);
-        }
+        assertRehydrateStillAlive();
         if (resp?.modes) state.modes = resp.modes;
         if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
           state.configOptions = normalizeConfigOptions(resp.configOptions);
@@ -2754,6 +2782,7 @@ export class SessionManager {
             { model: prevModel, thoughtLevel: prevThought },
             true
           );
+          assertRehydrateStillAlive();
         }
         if (
           prevModeId &&
@@ -2763,11 +2792,15 @@ export class SessionManager {
         ) {
           try {
             await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId: prevModeId });
+            assertRehydrateStillAlive();
             state.modes = { ...state.modes, currentModeId: prevModeId };
-          } catch {
+          } catch (err) {
+            if (err instanceof SessionOperationError) throw err;
+            assertRehydrateStillAlive();
             // Best-effort mode restore
           }
         }
+        assertRehydrateStillAlive();
       } finally {
         state.silentRehydrate = false;
       }
@@ -2856,8 +2889,8 @@ export class SessionManager {
         this.sessions.get(sessionId) !== state
       ) {
         this.loadedInCurrentAcp.delete(sessionId);
-        if (acpLoaded && this.acp.getStatus().connected) {
-          void this.acp.request('session/close', { sessionId }, 5_000).catch(() => {});
+        if (acpLoaded) {
+          void this.closeAcpSessionTracked(sessionId, 5_000);
         }
         throw new SessionOperationError('Session was closed while loading', 409);
       }
@@ -3402,6 +3435,8 @@ export class SessionManager {
   unsubscribe(ws: WebSocket, sessionId: string): void {
     this.socketDesiredSubs.get(ws)?.delete(sessionId);
     this.subscriberLimits.get(ws)?.delete(sessionId);
+    this.skipReloadSnapshotSubs.get(ws)?.delete(sessionId);
+    this.lastReloadSnapshotSent.get(ws)?.delete(sessionId);
     this.bumpSocketSubSeq(ws, sessionId);
     this.sessions.get(sessionId)?.subscribers.delete(ws);
   }
@@ -3630,8 +3665,19 @@ export class SessionManager {
         this.assertSessionTrusted(state);
       }
 
+      const promptStartCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
+      const assertPromptSessionAlive = () => {
+        if (
+          this.sessions.get(sessionId) !== state ||
+          (this.sessionCloseSeq.get(sessionId) ?? 0) !== promptStartCloseSeq
+        ) {
+          throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
+        }
+      };
+
       // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
       await this.ensureSessionLoadedInAcp(state);
+      assertPromptSessionAlive();
 
       // Re-enforce caller-requested mode (e.g. unpromoted side chat's read-only `plan` mode)
       // before starting a turn, strictly failing closed if metadata is missing, unsupported,
@@ -3651,6 +3697,7 @@ export class SessionManager {
             throw new SessionOperationError(`当前会话不支持请求的安全模式：${preferredMode}`, 400);
           }
           await this.applyModeOnAcp(state, preferredMode, true);
+          assertPromptSessionAlive();
         }
       }
 
@@ -3851,6 +3898,9 @@ export class SessionManager {
           compactIsOpeningPrompt: isCompactPrompt,
           isPureManualCompact: isPureCompactPrompt,
         };
+        // Advance turnEpoch on every fresh logical turn so any previous turn still awaiting
+        // post-turn compaction scan short-circuits its `finally` & stale-usage broadcast.
+        state.turnEpoch = (state.turnEpoch ?? 0) + 1;
         state.turnStartedAt = promptStartIso;
       } else {
         state.activeTurn.userMessageIds.push(userMsg.id);
@@ -5653,22 +5703,35 @@ export class SessionManager {
     }
 
     const scanNewCheckpoints = async (): Promise<{
+      cursor: TranscriptTailCursor | null;
       fresh: TranscriptCheckpointRecord[];
       trailingCompactPending: boolean;
       lastUserTurnIndex: number;
       hasTranscriptActivity: boolean;
     }> => {
       if (!SESSION_UUID_RE.test(state.sessionId)) {
-        return { fresh: [], trailingCompactPending: false, lastUserTurnIndex: -1, hasTranscriptActivity: false };
+        return {
+          cursor: state.transcriptCursor ?? null,
+          fresh: [],
+          trailingCompactPending: false,
+          lastUserTurnIndex: -1,
+          hasTranscriptActivity: false,
+        };
       }
       const transcriptPath = findSessionTranscriptPath(this.brainRoots, state.sessionId);
       if (!transcriptPath) {
-        return { fresh: [], trailingCompactPending: false, lastUserTurnIndex: -1, hasTranscriptActivity: false };
+        return {
+          cursor: state.transcriptCursor ?? null,
+          fresh: [],
+          trailingCompactPending: false,
+          lastUserTurnIndex: -1,
+          hasTranscriptActivity: false,
+        };
       }
       const res = await readTranscriptTailCheckpoints(transcriptPath, state.transcriptCursor ?? null);
-      state.transcriptCursor = res.cursor;
       const fresh = res.checkpoints.filter((cp) => !state.seenCheckpointStepIndices!.has(cp.stepIndex));
       return {
+        cursor: res.cursor,
         fresh,
         trailingCompactPending: res.trailingCompactPending,
         lastUserTurnIndex: res.cursor.lastUserTurnIndex,
@@ -5677,6 +5740,15 @@ export class SessionManager {
     };
 
     let detected = await scanNewCheckpoints();
+    if (
+      this.sessions.get(state.sessionId) !== state ||
+      (opts.expectedEpoch !== undefined && (state.turnEpoch ?? 0) !== opts.expectedEpoch)
+    ) {
+      return;
+    }
+    if (detected.cursor) {
+      state.transcriptCursor = detected.cursor;
+    }
     if (detected.fresh.length === 0 && isManualCompact && !opts.cancelledOrErrored) {
       for (const delayMs of this.compactRetryDelaysMs) {
         if (delayMs > 0) {
@@ -5690,6 +5762,15 @@ export class SessionManager {
           return;
         }
         detected = await scanNewCheckpoints();
+        if (
+          this.sessions.get(state.sessionId) !== state ||
+          (opts.expectedEpoch !== undefined && (state.turnEpoch ?? 0) !== opts.expectedEpoch)
+        ) {
+          return;
+        }
+        if (detected.cursor) {
+          state.transcriptCursor = detected.cursor;
+        }
         if (detected.fresh.length > 0) break;
       }
     }
@@ -5711,45 +5792,72 @@ export class SessionManager {
         if (cp.trigger === 'manual') {
           const belongsToEarlierTurn =
             detected.lastUserTurnIndex >= 0 && cp.afterUserTurnIndex < detected.lastUserTurnIndex;
-          const canReconcileFallback =
+          const allowReconcile =
             Boolean(state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) &&
             (belongsToEarlierTurn || !isManualCompact || remainingManualCount > 1);
           remainingManualCount -= 1;
-          if (canReconcileFallback) {
-            const reconciled = state.pendingFallbackCompacts!.shift()!;
-            const existingFallback = state.messages.find((m) => m.id === reconciled.messageId);
-            const existingBlock = existingFallback?.blocks.find(
-              (b): b is Extract<ChatBlock, { kind: 'compaction' }> => b.kind === 'compaction'
-            );
-            if (existingFallback && existingBlock) {
-              existingBlock.compaction = {
-                ...existingBlock.compaction,
-                stepIndex: cp.stepIndex,
-                trigger: 'manual',
-                ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
-                ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
-                ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
-                ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
-                ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
-              };
-              if (cp.timestamp) {
-                existingFallback.timestamp = cp.timestamp;
+          if (allowReconcile && state.pendingFallbackCompacts) {
+            let matchedIdx = -1;
+            if (belongsToEarlierTurn && cp.afterUserTurnIndex >= 0) {
+              const turnsAgo = detected.lastUserTurnIndex - cp.afterUserTurnIndex;
+              const expectedUserTurnIndex = currentUserTurnIndex - turnsAgo;
+              // Transcript is append-only: once a checkpoint for a later turn arrives, any strictly
+              // older unresolved fallback placeholder can never receive a checkpoint and must be pruned.
+              while (
+                state.pendingFallbackCompacts.length > 0 &&
+                state.pendingFallbackCompacts[0].userTurnIndex < expectedUserTurnIndex
+              ) {
+                state.pendingFallbackCompacts.shift();
               }
-              state.stateVersion += 1;
-              this.recordSessionStateVersion(state.sessionId, state.stateVersion);
-              this.broadcastSession(state, {
-                type: 'session_delta',
-                sessionId: state.sessionId,
-                patch: {
-                  kind: 'compaction_update',
-                  messageId: existingFallback.id,
-                  blockId: existingBlock.id,
-                  compaction: { ...existingBlock.compaction },
-                  ...(existingFallback.timestamp ? { timestamp: existingFallback.timestamp } : {}),
-                },
-              });
+              matchedIdx = state.pendingFallbackCompacts.findIndex(
+                (entry) => entry.userTurnIndex === expectedUserTurnIndex
+              );
+            } else if (cp.afterUserTurnIndex >= 0) {
+              // Current turn's own USER_INPUT has not flushed yet (only a prior /compact flushed)
+              // or multiple manual checkpoints arrived together; require matching turn index rather
+              // than blindly shifting an unrelated stale placeholder.
+              matchedIdx = state.pendingFallbackCompacts.findIndex(
+                (entry) =>
+                  entry.userTurnIndex === cp.afterUserTurnIndex ||
+                  entry.userTurnIndex === currentUserTurnIndex - 1
+              );
             }
-            continue;
+            if (matchedIdx >= 0) {
+              const [reconciled] = state.pendingFallbackCompacts.splice(matchedIdx, 1);
+              const existingFallback = state.messages.find((m) => m.id === reconciled.messageId);
+              const existingBlock = existingFallback?.blocks.find(
+                (b): b is Extract<ChatBlock, { kind: 'compaction' }> => b.kind === 'compaction'
+              );
+              if (existingFallback && existingBlock) {
+                existingBlock.compaction = {
+                  ...existingBlock.compaction,
+                  stepIndex: cp.stepIndex,
+                  trigger: 'manual',
+                  ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
+                  ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
+                  ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
+                  ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
+                  ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
+                };
+                if (cp.timestamp) {
+                  existingFallback.timestamp = cp.timestamp;
+                }
+                state.stateVersion += 1;
+                this.recordSessionStateVersion(state.sessionId, state.stateVersion);
+                this.broadcastSession(state, {
+                  type: 'session_delta',
+                  sessionId: state.sessionId,
+                  patch: {
+                    kind: 'compaction_update',
+                    messageId: existingFallback.id,
+                    blockId: existingBlock.id,
+                    compaction: { ...existingBlock.compaction },
+                    ...(existingFallback.timestamp ? { timestamp: existingFallback.timestamp } : {}),
+                  },
+                });
+              }
+              continue;
+            }
           }
         }
         const cpHasPriorAssistantBlocks = totalBlockCounts(cp.turnBlocksBefore) > 0;

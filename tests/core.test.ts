@@ -10685,3 +10685,166 @@ test('REVIEW_20261222_01: workspace .git/path-boundary guards, upload magic & ra
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('REVIEW_20261222_02: readonly media cross-workspace isolation & streamFileWithRange fd/pin cleanup on stat/stream throw', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev22-r2-'));
+  const wsA = path.join(tmpRoot, 'ws-a');
+  const wsB = path.join(tmpRoot, 'ws-b');
+  const sharedDir = path.join(tmpRoot, 'shared');
+  await fs.mkdir(wsA, { recursive: true });
+  await fs.mkdir(wsB, { recursive: true });
+  await fs.mkdir(sharedDir, { recursive: true });
+
+  const sharedPng = path.join(sharedDir, 'shared.png');
+  const sharedPdf = path.join(sharedDir, 'shared.pdf');
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  ]);
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << >> endobj\n%%EOF\n', 'ascii');
+  await fs.writeFile(sharedPng, pngBytes);
+  await fs.writeFile(sharedPdf, pdfBytes);
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token-rev22-r2-0001',
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: path.join(tmpRoot, 'missing-settings.json'),
+    applyCliPermissions: true,
+    extraWorkspaces: [wsA, wsB],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpRoot,
+    runtimeRoot: tmpRoot,
+  } as unknown as ServerConfig;
+  const attachments = new AttachmentStore(path.join(tmpRoot, 'att'));
+  const ws = new WorkspaceService(cfg);
+  const auth = new AuthService(cfg.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${cfg.authToken}` };
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: cfg,
+      auth,
+      acp: { getStatus: () => ({ connected: true, version: '1.6.1' }) } as never,
+      cli: {} as never,
+      workspaces: ws,
+      sessions: {} as never,
+      attachments,
+      bootId: 'boot-r2',
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // P2-01: same disk path registered by two workspaces must get separate workspace-scoped IDs
+    const imgA = attachments.registerReadOnlyImage(sharedPng, pngBytes.length, 'shared.png', {
+      workspacePath: wsA,
+      sessionId: 'sess-a',
+    });
+    const imgB = attachments.registerReadOnlyImage(sharedPng, pngBytes.length, 'shared.png', {
+      workspacePath: wsB,
+      sessionId: 'sess-b',
+    });
+    assert.ok(imgA && imgB);
+    assert.notEqual(imgA.attachmentId, imgB.attachmentId, 'different workspaces must not share a read-only image ID');
+    assert.equal(imgA.workspacePath, wsA);
+    assert.equal(imgB.workspacePath, wsB);
+
+    const pdfA = attachments.registerReadOnlyMedia(sharedPdf, pdfBytes.length, 'shared.pdf', {
+      workspacePath: wsA,
+      sessionId: 'sess-a',
+    });
+    const pdfB = attachments.registerReadOnlyMedia(sharedPdf, pdfBytes.length, 'shared.pdf', {
+      workspacePath: wsB,
+      sessionId: 'sess-b',
+    });
+    assert.ok(pdfA && pdfB);
+    assert.notEqual(pdfA.attachmentId, pdfB.attachmentId, 'different workspaces must not share a read-only media ID');
+
+    // Revoking sess-a must remove wsA records without affecting wsB records
+    attachments.revokeBySession('sess-a');
+    assert.equal(attachments.get(imgA.attachmentId), undefined);
+    assert.equal(attachments.get(pdfA.attachmentId), undefined);
+    assert.ok(attachments.get(imgB.attachmentId));
+    assert.ok(attachments.get(pdfB.attachmentId));
+
+    // P2-02: streamFileWithRange closes FileHandle and releases attachments.pin when stat() or createReadStream() throws
+    const ownedAtt = await attachments.saveBuffer(pngBytes, 'pin-test.png', 'image/png', {
+      workspacePath: wsA,
+      sessionId: 'sess-pin',
+    });
+    const origOpen = fs.open;
+    try {
+      // Case 1: handle.stat() throws
+      let statCloseCount = 0;
+      (fs as unknown as { open: typeof fs.open }).open = (async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+        if (String(p) === ownedAtt.diskPath) {
+          return {
+            stat: async () => {
+              throw new Error('simulated stat EIO');
+            },
+            close: async () => {
+              statCloseCount += 1;
+            },
+          } as unknown as Awaited<ReturnType<typeof fs.open>>;
+        }
+        return (origOpen as (...args: unknown[]) => ReturnType<typeof fs.open>).call(fs, p, ...rest);
+      }) as typeof fs.open;
+
+      const r1 = await fetch(`${baseUrl}/api/attachments/${ownedAtt.attachmentId}`, { headers: authHeaders });
+      assert.equal(r1.status, 500);
+      assert.equal(statCloseCount, 1, 'handle.close() must be called when handle.stat() throws');
+
+      // Case 2: handle.createReadStream() throws synchronously
+      let streamCloseCount = 0;
+      (fs as unknown as { open: typeof fs.open }).open = (async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+        if (String(p) === ownedAtt.diskPath) {
+          return {
+            stat: async () => ({ isFile: () => true, size: pngBytes.length, mtimeMs: Date.now() }),
+            createReadStream: () => {
+              throw new Error('simulated createReadStream failure');
+            },
+            close: async () => {
+              streamCloseCount += 1;
+            },
+          } as unknown as Awaited<ReturnType<typeof fs.open>>;
+        }
+        return (origOpen as (...args: unknown[]) => ReturnType<typeof fs.open>).call(fs, p, ...rest);
+      }) as typeof fs.open;
+
+      const r2 = await fetch(`${baseUrl}/api/attachments/${ownedAtt.attachmentId}`, { headers: authHeaders });
+      assert.equal(r2.status, 500);
+      assert.equal(streamCloseCount, 1, 'handle.close() must be called when createReadStream() throws');
+    } finally {
+      (fs as unknown as { open: typeof fs.open }).open = origOpen;
+    }
+
+    // Verify attachments.pin did NOT leak (eviction / revoke must succeed and remove disk file immediately)
+    assert.equal(attachments.revoke(ownedAtt.attachmentId), true);
+    assert.equal(attachments.get(ownedAtt.attachmentId), undefined);
+    await assert.rejects(() => fs.stat(ownedAtt.diskPath), /ENOENT/);
+  } finally {
+    attachments.dispose();
+    server.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
