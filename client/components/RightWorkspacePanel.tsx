@@ -67,7 +67,7 @@ export interface RightWorkspacePanelProps {
   onJumpToMessage: (messageId: string) => void;
   onRefreshGitStatus: () => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onPreviewImage: (target: ImagePreviewTarget) => void;
+  onPreviewImage: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   onOpenGitDiff: (filePath?: string) => void;
   onEnsureSideChatLoaded?: () => Promise<boolean> | void;
   onSendSideChatPrompt?: (text: string) => Promise<boolean>;

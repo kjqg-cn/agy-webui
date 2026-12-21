@@ -3,10 +3,12 @@ import {
   AlertCircle,
   ChevronRight,
   ChevronsDownUp,
+  FileAudio,
   FileCode2,
   FileImage,
   FileJson,
   FileText,
+  FileVideo,
   Folder,
   FolderOpen,
   GitCompare,
@@ -15,11 +17,13 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type {
-  FilePreviewRequest,
-  GitStatusSummary,
-  WorkspaceTreeEntry,
-  WorkspaceTreeResponse,
+import {
+  classifyMediaKind,
+  type FilePreviewRequest,
+  type GitStatusSummary,
+  type WorkspaceMediaKind,
+  type WorkspaceTreeEntry,
+  type WorkspaceTreeResponse,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import {
@@ -45,7 +49,7 @@ export interface WorkspaceFileTreePaneProps {
   gitStatus: GitStatusSummary | null;
   requestedQuery?: WorkspaceFileQueryRequest | null;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onPreviewImage: (target: ImagePreviewTarget) => void;
+  onPreviewImage: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   onOpenGitDiff?: (filePath: string) => void;
   onRefreshSignalRef?: React.MutableRefObject<(() => void) | null>;
 }
@@ -93,12 +97,22 @@ const CODE_EXTS = new Set([
 
 const JSON_EXTS = new Set(['.json', '.jsonc', '.webmanifest']);
 
-function renderFileIcon(name: string, isImage?: boolean): React.ReactNode {
+function renderFileIcon(name: string, isImage?: boolean, mediaKind?: WorkspaceMediaKind | null): React.ReactNode {
   const lower = name.toLowerCase();
   const dot = lower.lastIndexOf('.');
   const ext = dot >= 0 ? lower.slice(dot) : '';
   if (isImage || isWorkspaceImagePath(name)) {
     return <FileImage className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />;
+  }
+  const effectiveMedia = mediaKind ?? classifyMediaKind(undefined, name);
+  if (effectiveMedia === 'audio') {
+    return <FileAudio className="h-3.5 w-3.5 shrink-0 text-violet-500 dark:text-violet-400" />;
+  }
+  if (effectiveMedia === 'video') {
+    return <FileVideo className="h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400" />;
+  }
+  if (effectiveMedia === 'pdf') {
+    return <FileText className="h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />;
   }
   if (JSON_EXTS.has(ext)) {
     return <FileJson className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />;
@@ -375,16 +389,45 @@ export function WorkspaceFileTreePane({
   );
 
   const handleOpenTreeFile = useCallback(
-    (relPath: string, size: number | undefined, isImage: boolean | undefined, sourceEl?: HTMLElement) => {
+    (
+      relPath: string,
+      size: number | undefined,
+      isImage: boolean | undefined,
+      mediaKind: WorkspaceMediaKind | null | undefined,
+      sourceEl?: HTMLElement
+    ) => {
       if (!cwd || !relPath) return;
       if (isImage || isWorkspaceImagePath(relPath)) {
         const url = api.getWorkspaceImageUrl(relPath, cwd);
-        onPreviewImage({
-          src: url,
-          name: relPath,
-          size,
-          downloadUrl: url,
-        });
+        onPreviewImage(
+          {
+            kind: 'image',
+            src: url,
+            name: relPath,
+            copyPath: relPath,
+            size,
+            downloadUrl: url,
+          },
+          sourceEl
+        );
+        return;
+      }
+      const effectiveMedia = mediaKind ?? classifyMediaKind(undefined, relPath);
+      if (effectiveMedia) {
+        const mediaUrl = api.getWorkspaceMediaUrl(relPath, cwd);
+        const downloadUrl = api.getWorkspaceMediaUrl(relPath, cwd, true);
+        onPreviewImage(
+          {
+            kind: effectiveMedia,
+            src: mediaUrl,
+            name: relPath,
+            copyPath: relPath,
+            size,
+            downloadUrl,
+            openInNewTabUrl: mediaUrl,
+          },
+          sourceEl
+        );
         return;
       }
       onOpenFile({ path: relPath, cwd }, sourceEl);
@@ -535,12 +578,12 @@ export function WorkspaceFileTreePane({
         >
           <button
             type="button"
-            onClick={(e) => handleOpenTreeFile(entry.path, entry.size, entry.isImage, e.currentTarget)}
+            onClick={(e) => handleOpenTreeFile(entry.path, entry.size, entry.isImage, entry.mediaKind, e.currentTarget)}
             style={{ paddingLeft: `${indentPx + 18}px` }}
             className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1.5 text-left text-xs text-slate-700 dark:text-slate-200"
             title={entry.path}
           >
-            {renderFileIcon(entry.name, entry.isImage)}
+            {renderFileIcon(entry.name, entry.isImage, entry.mediaKind)}
             <span className="min-w-0 flex-1 truncate">{entry.name}</span>
             {gitCode && (
               <span
@@ -684,16 +727,17 @@ export function WorkspaceFileTreePane({
                 const fileName = slash >= 0 ? norm.slice(slash + 1) : norm;
                 const parentDir = slash >= 0 ? norm.slice(0, slash) : '';
                 const isImg = isWorkspaceImagePath(norm);
+                const mediaKind = classifyMediaKind(undefined, norm);
                 const gitCode = lookupTreeGitStatus(gitBadges, norm);
                 return (
                   <button
                     key={norm}
                     type="button"
-                    onClick={(e) => handleOpenTreeFile(norm, undefined, isImg, e.currentTarget)}
+                    onClick={(e) => handleOpenTreeFile(norm, undefined, isImg, mediaKind, e.currentTarget)}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-slate-100 dark:hover:bg-slate-800/80"
                     title={norm}
                   >
-                    {renderFileIcon(fileName, isImg)}
+                    {renderFileIcon(fileName, isImg, mediaKind)}
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
                         {highlightMatchText(fileName, trimmedFilter)}

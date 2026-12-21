@@ -583,6 +583,12 @@ export const api = {
     if (cwd) params.set('cwd', cwd);
     return `/api/workspaces/image?${params.toString()}`;
   },
+  getWorkspaceMediaUrl: (filePath: string, cwd?: string, download = false) => {
+    const params = new URLSearchParams({ path: filePath });
+    if (cwd) params.set('cwd', cwd);
+    if (download) params.set('download', '1');
+    return `/api/workspaces/media?${params.toString()}`;
+  },
   checkUpdates: async (refresh = false, timeoutMs = 35_000): Promise<UpdateCheckResponse> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);

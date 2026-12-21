@@ -3,12 +3,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type {
-  FilePreviewResponse,
-  GitStatusSummary,
-  WorkspaceInfo,
-  WorkspaceTreeEntry,
-  WorkspaceTreeResponse,
+import {
+  classifyMediaKind,
+  getWorkspaceMediaMimeByExt,
+  type FilePreviewResponse,
+  type GitStatusSummary,
+  type WorkspaceInfo,
+  type WorkspaceMediaKind,
+  type WorkspaceTreeEntry,
+  type WorkspaceTreeResponse,
 } from '../shared/protocol.js';
 import { loadTrustedWorkspaces, normalizeWorkspacePath, toNativePath, type ServerConfig } from './config.js';
 
@@ -24,6 +27,8 @@ const WORKSPACE_IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.svg': 'image/svg+xml',
 };
+
+export const MAX_WORKSPACE_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB streaming cap for audio/video/PDF
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -722,8 +727,9 @@ export class WorkspaceService {
             if (isSensitiveFileName(lower) || isSensitiveFilePath(fullPath) || isSensitiveFilePath(resolved)) {
               continue;
             }
-            // Match readWorkspaceImage(), which determines image support from the resolved target extension
+            // Match readWorkspaceImage()/resolveWorkspaceMedia(), which determine support from the resolved target extension
             const targetExt = path.extname(resolved).toLowerCase();
+            const targetMediaKind = classifyMediaKind(undefined, resolved);
             candidates.push({
               entry: {
                 name,
@@ -731,6 +737,7 @@ export class WorkspaceService {
                 kind: 'file',
                 size: st.size,
                 ...(WORKSPACE_IMAGE_MIME_BY_EXT[targetExt] ? { isImage: true } : {}),
+                ...(targetMediaKind ? { mediaKind: targetMediaKind } : {}),
               },
               fullPath: resolved,
               needsStat: false,
@@ -763,6 +770,7 @@ export class WorkspaceService {
             path: relPath,
             kind: 'file',
             ...(WORKSPACE_IMAGE_MIME_BY_EXT[ext] ? { isImage: true } : {}),
+            ...(classifyMediaKind(undefined, name) ? { mediaKind: classifyMediaKind(undefined, name)! } : {}),
           },
           fullPath,
           needsStat: true,
@@ -1011,6 +1019,82 @@ export class WorkspaceService {
       mimeType,
       isSvg: ext === '.svg',
       data,
+    };
+  }
+
+  async resolveWorkspaceMedia(
+    rawFilePath: string,
+    rawCwd?: string
+  ): Promise<{ path: string; name: string; mimeType: string; mediaKind: WorkspaceMediaKind; size: number; mtimeMs: number }> {
+    if (!rawFilePath || typeof rawFilePath !== 'string') {
+      throw new WorkspaceError('File path is required', 400);
+    }
+
+    const trimmedRaw = rawFilePath.trim();
+    if (!trimmedRaw) {
+      throw new WorkspaceError('Invalid file path', 400);
+    }
+
+    const looksAbsolute =
+      path.isAbsolute(trimmedRaw) ||
+      (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(trimmedRaw));
+    let nativeTarget: string;
+    if (!looksAbsolute && rawCwd && rawCwd.trim()) {
+      const ws = this.assertTrusted(rawCwd);
+      nativeTarget = path.resolve(ws.path, trimmedRaw);
+    } else {
+      nativeTarget = toNativePath(trimmedRaw);
+    }
+
+    if (!nativeTarget) {
+      throw new WorkspaceError('Invalid file path', 400);
+    }
+
+    if (isSensitiveFilePath(nativeTarget)) {
+      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(nativeTarget)}`, 403);
+    }
+
+    let realTarget: string;
+    try {
+      realTarget = await fs.realpath(nativeTarget);
+    } catch {
+      throw new WorkspaceError(`媒体文件不存在或无法访问：${nativeTarget}`, 404);
+    }
+
+    if (isSensitiveFilePath(realTarget)) {
+      throw new WorkspaceError(`出于安全保护，禁止远程访问敏感文件：${path.basename(realTarget)}`, 403);
+    }
+
+    const mimeType = getWorkspaceMediaMimeByExt(realTarget);
+    const mediaKind = mimeType ? classifyMediaKind(mimeType) : null;
+    if (!mimeType || !mediaKind) {
+      throw new WorkspaceError('仅支持预览常见音频、视频与 PDF 格式（MP3/WAV/OGG/M4A/AAC/FLAC/OPUS/MP4/WebM/MOV/PDF）', 415);
+    }
+
+    const stat = await fs.stat(realTarget);
+    if (!stat.isFile()) {
+      throw new WorkspaceError('目标路径不是普通文件', 400);
+    }
+
+    const allowed = await this.resolveAllowedFileScope(realTarget, false);
+    if (!allowed) {
+      throw new WorkspaceError('该媒体文件不在 trustedWorkspaces 白名单或会话产物目录内，已拒绝远程读取', 403);
+    }
+
+    if (stat.size > MAX_WORKSPACE_MEDIA_BYTES) {
+      throw new WorkspaceError(
+        `媒体文件体积超过 ${Math.round(MAX_WORKSPACE_MEDIA_BYTES / (1024 * 1024))} MB 流式预览限制`,
+        413
+      );
+    }
+
+    return {
+      path: realTarget,
+      name: path.basename(realTarget),
+      mimeType,
+      mediaKind,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
     };
   }
 

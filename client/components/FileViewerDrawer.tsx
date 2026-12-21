@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Code2, Copy, Eye, FileCode2, Loader2, X } from 'lucide-react';
-import type { FilePreviewRequest, FilePreviewResponse } from '@shared/protocol';
+import { classifyMediaKind, type FilePreviewRequest, type FilePreviewResponse } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { toDisplayRelativePath } from '../lib/fileLinks';
@@ -45,7 +45,7 @@ type PendingScrollAction =
 interface FileViewerDrawerProps {
   request: FilePreviewRequest | null;
   onClose: () => void;
-  onPreviewImage?: (target: ImagePreviewTarget) => void;
+  onPreviewImage?: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }
 
 function getPreviewCacheKey(req: FilePreviewRequest): string | null {
@@ -199,6 +199,26 @@ export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewe
 
   const handleNestedOpenFile = useCallback(
     (nextReq: FilePreviewRequest, sourceEl?: HTMLElement) => {
+      if (onPreviewImage && !nextReq.localContent && !nextReq.attachmentId && !nextReq.startLine) {
+        const mediaKind = classifyMediaKind(undefined, nextReq.path);
+        if (mediaKind) {
+          const effectiveCwd = nextReq.cwd || activeRequest?.cwd;
+          const mediaUrl = api.getWorkspaceMediaUrl(nextReq.path, effectiveCwd);
+          const downloadUrl = api.getWorkspaceMediaUrl(nextReq.path, effectiveCwd, true);
+          onPreviewImage(
+            {
+              kind: mediaKind,
+              src: mediaUrl,
+              name: toDisplayRelativePath(nextReq.path, effectiveCwd),
+              copyPath: nextReq.path,
+              downloadUrl,
+              openInNewTabUrl: mediaUrl,
+            },
+            sourceEl
+          );
+          return;
+        }
+      }
       const scrollTop = readCurrentScrollTop();
       const currentRenderMd = renderMdRef.current;
       let clickedLinkIndex: number | undefined;
@@ -235,7 +255,7 @@ export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewe
         return { sourceRequest: prev.sourceRequest, entries: nextEntries, index: nextEntries.length - 1 };
       });
     },
-    [readCurrentScrollTop]
+    [readCurrentScrollTop, onPreviewImage, activeRequest?.cwd]
   );
 
   const navigateDelta = useCallback(

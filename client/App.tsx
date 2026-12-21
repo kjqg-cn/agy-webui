@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { AlertCircle, CheckCircle2, GitFork, Loader2, ShieldAlert, X } from 'lucide-react';
 import {
+  classifyMediaKind,
   type AppearanceConfig,
   type ColorModePreference,
   type FilePreviewRequest,
@@ -27,8 +28,10 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
+import { api } from './lib/api';
 import { copyText } from './lib/clipboard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
+import { toDisplayRelativePath } from './lib/fileLinks';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
 import { hasCompletedTurnBeforeActiveTurn } from './lib/sessionWindow';
@@ -181,6 +184,7 @@ export default function App() {
   const activeSessionIdRef = useRef<string | null>(null);
   const activeLoadedMsgIdsRef = useRef<Set<string>>(new Set());
   const fileReturnTargetRef = useRef<HTMLElement | null>(null);
+  const imageReturnTargetRef = useRef<HTMLElement | null>(null);
   const flashedFileSourceRef = useRef<HTMLElement | null>(null);
   const fileReturnDelayTimerRef = useRef<number | null>(null);
   const fileReturnFlashTimerRef = useRef<number | null>(null);
@@ -206,14 +210,67 @@ export default function App() {
 
   useEffect(() => clearFileReturnFlash, [clearFileReturnFlash]);
 
+  const triggerReturnFlash = React.useCallback(
+    (targetEl: HTMLElement | null, delayMs: number) => {
+      if (!targetEl || !targetEl.isConnected) return;
+      clearFileReturnFlash();
+      fileReturnDelayTimerRef.current = window.setTimeout(() => {
+        fileReturnDelayTimerRef.current = null;
+        if (!targetEl.isConnected) return;
+        if (isElementClippedOutsideView(targetEl)) {
+          targetEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+        targetEl.classList.remove('agy-return-flash');
+        void targetEl.offsetWidth;
+        targetEl.classList.add('agy-return-flash');
+        flashedFileSourceRef.current = targetEl;
+        fileReturnFlashTimerRef.current = window.setTimeout(() => {
+          targetEl.classList.remove('agy-return-flash');
+          if (flashedFileSourceRef.current === targetEl) flashedFileSourceRef.current = null;
+          fileReturnFlashTimerRef.current = null;
+        }, 1550);
+      }, delayMs);
+    },
+    [clearFileReturnFlash]
+  );
+
+  const openImagePreview = React.useCallback(
+    (target: ImagePreviewTarget, sourceEl?: HTMLElement) => {
+      clearFileReturnFlash();
+      imageReturnTargetRef.current = sourceEl ?? null;
+      setPreviewImage(target);
+    },
+    [clearFileReturnFlash]
+  );
+
   const openFilePreview = React.useCallback(
     (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
+      const effectiveCwd = req.cwd || activeCwdRef.current || undefined;
+      if (!req.localContent && !req.attachmentId && !req.startLine) {
+        const mediaKind = classifyMediaKind(undefined, req.path);
+        if (mediaKind) {
+          const mediaUrl = api.getWorkspaceMediaUrl(req.path, effectiveCwd);
+          const downloadUrl = api.getWorkspaceMediaUrl(req.path, effectiveCwd, true);
+          openImagePreview(
+            {
+              kind: mediaKind,
+              src: mediaUrl,
+              name: toDisplayRelativePath(req.path, effectiveCwd),
+              copyPath: req.path,
+              downloadUrl,
+              openInNewTabUrl: mediaUrl,
+            },
+            sourceEl
+          );
+          return;
+        }
+      }
       clearFileReturnFlash();
       fileReturnTargetRef.current = sourceEl ?? null;
       setFileDrawerMounted(true);
-      setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
+      setFilePreviewReq({ ...req, cwd: effectiveCwd });
     },
-    [clearFileReturnFlash]
+    [clearFileReturnFlash, openImagePreview]
   );
   const refreshGitStatus = ui.refreshGitStatus;
   const setSideChatVisible = ui.setSideChatVisible;
@@ -368,29 +425,15 @@ export default function App() {
     setFilePreviewReq(null);
     const targetEl = fileReturnTargetRef.current;
     fileReturnTargetRef.current = null;
-    if (!targetEl || !targetEl.isConnected) return;
-    clearFileReturnFlash();
     // Wait for drawer fade-out transition so the full two-pulse amber flash is clearly visible
-    fileReturnDelayTimerRef.current = window.setTimeout(() => {
-      fileReturnDelayTimerRef.current = null;
-      if (!targetEl.isConnected) return;
-      if (isElementClippedOutsideView(targetEl)) {
-        targetEl.scrollIntoView({ block: 'center', inline: 'nearest' });
-      }
-      targetEl.classList.remove('agy-return-flash');
-      void targetEl.offsetWidth;
-      targetEl.classList.add('agy-return-flash');
-      flashedFileSourceRef.current = targetEl;
-      fileReturnFlashTimerRef.current = window.setTimeout(() => {
-        targetEl.classList.remove('agy-return-flash');
-        if (flashedFileSourceRef.current === targetEl) flashedFileSourceRef.current = null;
-        fileReturnFlashTimerRef.current = null;
-      }, 1550);
-    }, 180);
-  }, [clearFileReturnFlash]);
+    triggerReturnFlash(targetEl, 180);
+  }, [triggerReturnFlash]);
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
-  }, []);
+    const targetEl = imageReturnTargetRef.current;
+    imageReturnTargetRef.current = null;
+    triggerReturnFlash(targetEl, 60);
+  }, [triggerReturnFlash]);
   const [localAppearance, setLocalAppearance] = useState<LocalAppearancePrefs>(readLocalAppearancePrefs);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
   const [wsCurtainFx, setWsCurtainFx] = useState<{
@@ -1628,7 +1671,7 @@ export default function App() {
                 onLoadNewerMessages={ui.loadNewerMessages}
                 onReturnToLatest={handleReturnToLatest}
                 onOpenFile={openFilePreview}
-                onPreviewImage={setPreviewImage}
+                onPreviewImage={openImagePreview}
                 isGitRepo={Boolean(ui.gitStatus?.isRepo)}
                 onOpenGitDiff={openGitDrawer}
                 forkingSession={ui.forkingSession}
@@ -1694,7 +1737,7 @@ export default function App() {
               onForkSession={(initialPrompt) => handleForkSession({ initialPrompt })}
               onOpenWorkspacePanel={openWorkspacePanel}
               onLocalSlashAction={handleLocalSlashAction}
-              onPreviewImage={setPreviewImage}
+              onPreviewImage={openImagePreview}
               onOpenFile={openFilePreview}
               onError={ui.showError}
               inputRef={composerInputRef}
@@ -1738,7 +1781,7 @@ export default function App() {
               if (activeCwd) void ui.refreshGitStatus(activeCwd);
             }}
             onOpenFile={openFilePreview}
-            onPreviewImage={setPreviewImage}
+            onPreviewImage={openImagePreview}
             onOpenGitDiff={openGitDrawer}
             onEnsureSideChatLoaded={ui.ensureSideChatLoaded}
             onSendSideChatPrompt={ui.sendSideChatPrompt}
@@ -1756,7 +1799,7 @@ export default function App() {
         <FileViewerDrawer
           request={filePreviewReq}
           onClose={closeFilePreview}
-          onPreviewImage={setPreviewImage}
+          onPreviewImage={openImagePreview}
         />
       )}
 

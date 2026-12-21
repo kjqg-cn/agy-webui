@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
-import type { SessionSearchScope, SystemStatus } from '../shared/protocol.js';
+import { isSafeInlineMediaMime, type SessionSearchScope, type SystemStatus } from '../shared/protocol.js';
 import type { AcpClient } from './acp-client.js';
 import {
   AttachmentError,
@@ -33,6 +34,209 @@ import {
   parsePreferredConfig,
   validateCookieWriteOrigin,
 } from './ws-guard.js';
+
+export type ParsedByteRange =
+  | { kind: 'none' }
+  | { kind: 'invalid' }
+  | { kind: 'range'; start: number; end: number };
+
+/**
+ * Parses a single HTTP `Range: bytes=...` header per RFC 9110.
+ * Ignores unknown range units and multi-range headers (falling back to 200 OK full content per RFC 9110 §14.2),
+ * while rejecting malformed or unsatisfiable single `bytes=` ranges so callers return HTTP 416.
+ */
+export function parseSingleByteRange(rangeHeader: string | undefined, totalSize: number): ParsedByteRange {
+  if (!rangeHeader || typeof rangeHeader !== 'string') return { kind: 'none' };
+  const trimmed = rangeHeader.trim();
+  if (!trimmed) return { kind: 'none' };
+  if (!/^bytes=/i.test(trimmed)) return { kind: 'none' };
+  const rangeSpec = trimmed.slice(6).trim();
+  if (rangeSpec.includes(',')) return { kind: 'none' };
+  const match = /^(\d*)-(\d*)$/.exec(rangeSpec);
+  if (!match) return { kind: 'invalid' };
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return { kind: 'invalid' };
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return { kind: 'invalid' };
+
+  if (!startStr) {
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'invalid' };
+    return { kind: 'range', start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
+  }
+
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return { kind: 'invalid' };
+  if (!endStr) {
+    return { kind: 'range', start, end: totalSize - 1 };
+  }
+
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return { kind: 'invalid' };
+  return { kind: 'range', start, end: Math.min(rawEnd, totalSize - 1) };
+}
+
+function buildWeakFileEtag(size: number, mtimeMs: number | undefined): string | undefined {
+  if (typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)) return undefined;
+  return `W/"${size.toString(16)}-${Math.trunc(mtimeMs).toString(16)}"`;
+}
+
+function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
+  if (!header || typeof header !== 'string') return false;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return trimmed.split(',').some((candidate) => normalize(candidate) === target);
+}
+
+function streamFileWithRange(
+  req: Request,
+  res: Response,
+  opts: {
+    diskPath: string;
+    size: number;
+    name: string;
+    mimeType: string;
+    allowInline: boolean;
+    rawBinary?: boolean;
+    cacheControl: string;
+    etag?: string;
+    onFinish?: () => void;
+  }
+): void {
+  let finished = false;
+  const finishOnce = () => {
+    if (finished) return;
+    finished = true;
+    opts.onFinish?.();
+  };
+
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+  const parsedRange = parseSingleByteRange(rangeHeader, opts.size);
+  const encodedName = encodeURIComponent(opts.name);
+
+  const writeSecurityHeaders = () => {
+    if (opts.rawBinary) {
+      // Raw binary fetch for in-app Canvas/PDF.js rendering: never frameable, never executable as a document
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    } else if (opts.allowInline) {
+      if (opts.mimeType === 'application/pdf') {
+        // Allow same-origin iframe & top-level native PDF viewer rendering while blocking third-party framing & scripts
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; object-src 'self'"
+        );
+      } else if (isSafeInlineMediaMime(opts.mimeType)) {
+        // Keep same-origin cookies working for standalone media tabs' follow-up Range requests while blocking scripts & framing
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        );
+      }
+    } else {
+      // Force sandbox + attachment disposition for non-whitelisted files or explicit downloads (prevents SVG/HTML stored XSS)
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
+  };
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (
+    opts.etag &&
+    !rangeHeader &&
+    (req.method === 'GET' || req.method === 'HEAD') &&
+    matchesIfNoneMatch(typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined, opts.etag)
+  ) {
+    // Must override global X-Frame-Options: DENY / frame-ancestors 'none' on 304 too, otherwise Chrome merges DENY onto cached PDF iframes
+    writeSecurityHeaders();
+    res.setHeader('Cache-Control', opts.cacheControl);
+    res.setHeader('ETag', opts.etag);
+    res.status(304).end();
+    finishOnce();
+    return;
+  }
+
+  if (parsedRange.kind === 'invalid') {
+    res.setHeader('Cache-Control', opts.cacheControl);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Range', `bytes */${opts.size}`);
+    res.status(416).end();
+    finishOnce();
+    return;
+  }
+
+  const start = parsedRange.kind === 'range' ? parsedRange.start : 0;
+  const end = parsedRange.kind === 'range' ? parsedRange.end : Math.max(0, opts.size - 1);
+  const contentLength = opts.size === 0 ? 0 : end - start + 1;
+  const statusCode = parsedRange.kind === 'range' ? 206 : 200;
+
+  const writeMediaHeaders = () => {
+    res.setHeader('Cache-Control', opts.cacheControl);
+    if (opts.etag) {
+      res.setHeader('ETag', opts.etag);
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', opts.rawBinary ? 'application/octet-stream' : opts.mimeType || 'application/octet-stream');
+    writeSecurityHeaders();
+    if (!opts.rawBinary) {
+      if (opts.allowInline) {
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+      } else {
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+      }
+    }
+    if (parsedRange.kind === 'range') {
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${opts.size}`);
+    }
+    res.setHeader('Content-Length', String(contentLength));
+    res.status(statusCode);
+  };
+
+  if (req.method === 'HEAD' || contentLength === 0) {
+    writeMediaHeaders();
+    res.end();
+    finishOnce();
+    return;
+  }
+
+  const stream = fs.createReadStream(opts.diskPath, { start, end });
+  stream.once('open', () => {
+    if (finished || res.destroyed || res.writableEnded) {
+      stream.destroy();
+      finishOnce();
+      return;
+    }
+    writeMediaHeaders();
+    stream.pipe(res);
+  });
+  stream.on('error', () => {
+    finishOnce();
+    if (!res.headersSent) {
+      res.removeHeader('Content-Range');
+      res.removeHeader('Content-Disposition');
+      res.removeHeader('Accept-Ranges');
+      res.removeHeader('Content-Length');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.status(500).json({ error: '媒体文件读取失败' });
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      stream.destroy();
+    }
+    finishOnce();
+  });
+  stream.on('end', finishOnce);
+}
 
 export interface RouteDeps {
   config: ServerConfig;
@@ -822,27 +1026,34 @@ export function createApiRouter(deps: RouteDeps): Router {
         return;
       }
 
-      const buf = await attachments.readBuffer(id);
-      if (!buf) {
+      const target = await attachments.openReadableTarget(id);
+      if (!target) {
         res.status(404).json({ error: '附件文件不存在或已过期清理' });
         return;
       }
 
       const forceDownload = req.query.download === '1' || req.query.download === 'true';
-      const allowInline = !forceDownload && isSafeInlineImageMime(meta.mimeType);
-      const encodedName = encodeURIComponent(meta.name);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', isWorkspaceScoped ? 'private, no-store' : 'private, max-age=3600');
-      res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
-      if (allowInline) {
-        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
-      } else {
-        // Force sandbox + attachment disposition for non-raster files (prevents SVG/HTML stored XSS)
-        res.setHeader('Content-Security-Policy', 'sandbox');
-        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
-      }
-      res.setHeader('Content-Length', String(buf.length));
-      res.end(buf);
+      const allowInline =
+        !forceDownload && (isSafeInlineImageMime(meta.mimeType) || isSafeInlineMediaMime(meta.mimeType));
+      const isInlinePdf = allowInline && meta.mimeType === 'application/pdf';
+      const rawBinary = isInlinePdf && (req.query.raw === '1' || req.query.raw === 'true');
+      const pdfEtag = isInlinePdf ? buildWeakFileEtag(target.size, target.mtimeMs) : undefined;
+      const pinned = attachments.pin(id);
+      streamFileWithRange(req, res, {
+        diskPath: target.diskPath,
+        size: target.size,
+        name: meta.name,
+        mimeType: meta.mimeType || 'application/octet-stream',
+        allowInline,
+        rawBinary,
+        cacheControl: isInlinePdf
+          ? 'private, no-cache'
+          : isWorkspaceScoped
+            ? 'private, no-store'
+            : 'private, max-age=3600',
+        ...(pdfEtag ? { etag: pdfEtag } : {}),
+        onFinish: pinned ? () => attachments.unpin(id) : undefined,
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -931,6 +1142,30 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       res.setHeader('Content-Length', String(image.data.length));
       res.end(image.data);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/workspaces/media', async (req: Request, res: Response) => {
+    try {
+      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+      const media = await workspaces.resolveWorkspaceMedia(filePath, cwd);
+      const isInlinePdf = !forceDownload && media.mimeType === 'application/pdf';
+      const rawBinary = isInlinePdf && (req.query.raw === '1' || req.query.raw === 'true');
+      const pdfEtag = isInlinePdf ? buildWeakFileEtag(media.size, media.mtimeMs) : undefined;
+      streamFileWithRange(req, res, {
+        diskPath: media.path,
+        size: media.size,
+        name: media.name,
+        mimeType: media.mimeType,
+        allowInline: !forceDownload,
+        rawBinary,
+        cacheControl: isInlinePdf ? 'private, no-cache' : 'private, no-store',
+        ...(pdfEtag ? { etag: pdfEtag } : {}),
+      });
     } catch (err) {
       handleRouteError(res, err);
     }

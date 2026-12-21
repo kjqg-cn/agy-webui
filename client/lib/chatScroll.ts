@@ -81,6 +81,49 @@ export function resolvePrependScrollAction(input: ResolvePrependScrollInput): Pr
   };
 }
 
+export interface DetectNewTailUserMessageInput {
+  messages: ReadonlyArray<{ id: string; role: string }>;
+  prevTailUserId: string | null;
+  isDetachedWindow: boolean;
+  wasDetachedWindow: boolean;
+  prependBoundaryMessageId: string | null;
+}
+
+export interface DetectNewTailUserMessageResult {
+  tailUserId: string | null;
+  hasNewUserMessage: boolean;
+}
+
+/**
+ * Determines whether the latest `role === 'user'` message in the active window is a newly
+ * appended user turn (which should auto-pin to bottom) vs. an older historical user turn
+ * prepended at the top when the previous slice contained no user messages (e.g. a mobile
+ * tail slice starting on a system compaction divider).
+ */
+export function detectNewTailUserMessage(
+  input: DetectNewTailUserMessageInput
+): DetectNewTailUserMessageResult {
+  const { messages, prevTailUserId, isDetachedWindow, wasDetachedWindow, prependBoundaryMessageId } = input;
+  let tailUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'user') {
+      tailUserIdx = i;
+      break;
+    }
+  }
+  const tailUserId = tailUserIdx >= 0 ? messages[tailUserIdx].id : null;
+  if (isDetachedWindow || wasDetachedWindow || !tailUserId || tailUserId === prevTailUserId) {
+    return { tailUserId, hasNewUserMessage: false };
+  }
+  if (prependBoundaryMessageId) {
+    const boundaryIdx = messages.findIndex((m) => m.id === prependBoundaryMessageId);
+    if (boundaryIdx > 0 && tailUserIdx < boundaryIdx) {
+      return { tailUserId, hasNewUserMessage: false };
+    }
+  }
+  return { tailUserId, hasNewUserMessage: true };
+}
+
 export interface ComputeJumpScrollTopInput {
   targetOffsetTop: number;
   containerClientHeight: number;

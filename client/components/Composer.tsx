@@ -2,8 +2,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   Brain,
   Cpu,
+  FileAudio,
   FileCode2,
   FileText,
+  FileVideo,
   Image as ImageIcon,
   Loader2,
   Maximize2,
@@ -19,12 +21,16 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type {
-  AcpConfigOption,
-  AcpModesState,
-  AcpSlashCommand,
-  FilePreviewRequest,
-  PromptSnippet,
+import {
+  classifyMediaKind,
+  getWorkspaceMediaMimeByExt,
+  isSafeInlineMediaMime,
+  type AcpConfigOption,
+  type AcpModesState,
+  type AcpSlashCommand,
+  type FilePreviewRequest,
+  type PromptSnippet,
+  type WorkspaceMediaKind,
 } from '@shared/protocol';
 import type { PromptSendStage } from '../hooks/useAgyWebUI';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
@@ -83,7 +89,7 @@ interface ComposerProps {
     opts?: { outlineMode?: 'outline' | 'search'; query?: string }
   ) => void;
   onLocalSlashAction?: (action: LocalExtraSlashAction) => void;
-  onPreviewImage: (img: ImagePreviewTarget) => void;
+  onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -93,6 +99,8 @@ interface PendingAttachment {
   id: string;
   file: File;
   kind: 'image' | 'file';
+  mediaKind?: WorkspaceMediaKind;
+  resolvedMime?: string;
   previewUrl?: string;
 }
 
@@ -1029,11 +1037,25 @@ export function Composer({
         SAFE_RASTER_IMAGE_MIMES.has(mimeLower) ||
         ((!mimeLower || mimeLower === 'application/octet-stream') &&
           SAFE_RASTER_IMAGE_EXT_RE.test(file.name || ''));
+      const mediaKind = isRasterImage ? undefined : (classifyMediaKind(mimeLower, file.name) ?? undefined);
+      const resolvedMime =
+        mediaKind && (!mimeLower || mimeLower === 'application/octet-stream' || !isSafeInlineMediaMime(mimeLower))
+          ? (getWorkspaceMediaMimeByExt(file.name || '') ?? (mimeLower || undefined))
+          : mimeLower || undefined;
+      const previewUrl = isRasterImage
+        ? URL.createObjectURL(file)
+        : mediaKind
+          ? URL.createObjectURL(
+              resolvedMime && resolvedMime !== file.type ? new Blob([file], { type: resolvedMime }) : file
+            )
+          : undefined;
       added.push({
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         file,
         kind: isRasterImage ? 'image' : 'file',
-        previewUrl: isRasterImage ? URL.createObjectURL(file) : undefined,
+        ...(mediaKind ? { mediaKind } : {}),
+        ...(resolvedMime ? { resolvedMime } : {}),
+        previewUrl,
       });
     }
 
@@ -1062,7 +1084,24 @@ export function Composer({
     ref.current?.click();
   };
 
-  const previewPendingFile = async (file: File, sourceEl?: HTMLElement) => {
+  const previewPendingFile = async (att: PendingAttachment, sourceEl?: HTMLElement) => {
+    const { file, mediaKind, resolvedMime, previewUrl } = att;
+    if (mediaKind && previewUrl) {
+      onPreviewImage(
+        {
+          kind: mediaKind,
+          src: previewUrl,
+          name: file.name,
+          copyPath: file.name,
+          size: file.size,
+          mimeType: resolvedMime || file.type || undefined,
+          downloadUrl: previewUrl,
+          openInNewTabUrl: previewUrl,
+        },
+        sourceEl
+      );
+      return;
+    }
     const maxPreviewBytes = 512 * 1024;
     try {
       const slice = file.slice(0, maxPreviewBytes);
@@ -1523,12 +1562,18 @@ export function Composer({
                 <div key={att.id} className="group relative">
                   <button
                     type="button"
-                    onClick={() =>
-                      onPreviewImage({
-                        src: att.previewUrl!,
-                        name: att.file.name,
-                        size: att.file.size,
-                      })
+                    onClick={(e) =>
+                      onPreviewImage(
+                        {
+                          kind: 'image',
+                          src: att.previewUrl!,
+                          name: att.file.name,
+                          copyPath: att.file.name,
+                          size: att.file.size,
+                          mimeType: att.file.type || undefined,
+                        },
+                        e.currentTarget
+                      )
                     }
                     className="block overflow-hidden rounded-lg border border-slate-300 transition hover:ring-2 hover:ring-indigo-500/50 dark:border-slate-700"
                     title="点击查看原图"
@@ -1557,11 +1602,27 @@ export function Composer({
                 >
                   <button
                     type="button"
-                    onClick={(e) => void previewPendingFile(att.file, e.currentTarget.parentElement ?? e.currentTarget)}
+                    onClick={(e) => void previewPendingFile(att, e.currentTarget.parentElement ?? e.currentTarget)}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-indigo-600 dark:hover:text-indigo-300"
-                    title="点击预览文本附件"
+                    title={
+                      att.mediaKind === 'audio'
+                        ? '点击播放音频附件'
+                        : att.mediaKind === 'video'
+                          ? '点击播放视频附件'
+                          : att.mediaKind === 'pdf'
+                            ? '点击预览 PDF 附件'
+                            : '点击预览文本附件'
+                    }
                   >
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    {att.mediaKind === 'audio' ? (
+                      <FileAudio className="h-3.5 w-3.5 shrink-0 text-violet-500 dark:text-violet-400" />
+                    ) : att.mediaKind === 'video' ? (
+                      <FileVideo className="h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400" />
+                    ) : att.mediaKind === 'pdf' ? (
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    )}
                     <div className="min-w-0">
                       <div className="truncate font-medium">{att.file.name}</div>
                       <div className="font-mono text-[10px] text-slate-400">{formatFileSize(att.file.size)}</div>

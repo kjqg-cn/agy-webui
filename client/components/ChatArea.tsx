@@ -11,8 +11,10 @@ import {
   Clock,
   Copy,
   Download,
+  FileAudio,
   FileDiff,
   FileText,
+  FileVideo,
   GitFork,
   Image as ImageIcon,
   ListChecks,
@@ -22,22 +24,25 @@ import {
   Terminal,
   XCircle,
 } from 'lucide-react';
-import type {
-  ChatMessage,
-  CompactionInfo,
-  FilePreviewRequest,
-  PlanEntry,
-  SessionSnapshot,
-  SessionSummary,
-  TimingSource,
-  ToolCallItem,
-  TurnFinishStatus,
+import {
+  classifyMediaKind,
+  type ChatBlock,
+  type ChatMessage,
+  type CompactionInfo,
+  type FilePreviewRequest,
+  type PlanEntry,
+  type SessionSnapshot,
+  type SessionSummary,
+  type TimingSource,
+  type ToolCallItem,
+  type TurnFinishStatus,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
 import {
   CHAT_REPIN_BOTTOM_PX,
   computeMessageJumpScrollTop,
+  detectNewTailUserMessage,
   resolveNextChatPinnedState,
   resolvePrependScrollAction,
 } from '../lib/chatScroll';
@@ -45,7 +50,11 @@ import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
 import { resolveActiveTurnStartIndex } from '../lib/sessionWindow';
 import { lockItemEnterPace } from '../lib/theme';
-import { extractTurnChangedFiles, type TurnChangedFile } from '../lib/turnChanges';
+import {
+  extractTurnChangedFiles,
+  resolveAssistantTurnChangeBuckets,
+  type TurnChangedFile,
+} from '../lib/turnChanges';
 import {
   formatCompactionMetaParts,
   formatDuration,
@@ -375,7 +384,7 @@ interface ChatAreaProps {
   onLoadNewerMessages?: () => Promise<boolean> | void;
   onReturnToLatest?: () => Promise<boolean> | void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onPreviewImage: (img: ImagePreviewTarget) => void;
+  onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   isGitRepo?: boolean;
   onOpenGitDiff?: (filePath: string) => void;
   forkingSession?: boolean;
@@ -868,23 +877,27 @@ export function ChatArea({
     wasDetachedWindowRef.current = isDetachedWindow;
     prevFirstMessageIdRef.current = currFirstId;
 
-    let tailUserId: string | null = null;
-    if (msgs) {
-      for (let i = msgs.length - 1; i >= 0; i -= 1) {
-        if (msgs[i].role === 'user') {
-          tailUserId = msgs[i].id;
-          break;
-        }
-      }
-    }
-    const hasNewUserMessage = Boolean(
-      !isDetachedWindow && !wasDetachedWindow && tailUserId && tailUserId !== lastUserMessageIdRef.current
+    const anchor = prependAnchorRef.current;
+    const isPrepend = Boolean(
+      anchor &&
+        msgs &&
+        msgs.length > 0 &&
+        msgs[0].id !== anchor.firstId &&
+        msgs.some((m) => m.id === anchor.firstId)
     );
+    const prependBoundaryMessageId = isPrepend && anchor ? anchor.firstId : prevFirstId;
+    const { tailUserId, hasNewUserMessage } = detectNewTailUserMessage({
+      messages: msgs ?? [],
+      prevTailUserId: lastUserMessageIdRef.current,
+      isDetachedWindow,
+      wasDetachedWindow,
+      prependBoundaryMessageId,
+    });
     if (hasNewUserMessage) {
       lastUserMessageIdRef.current = tailUserId;
       pendingJumpRef.current = null;
-    } else if ((isDetachedWindow || wasDetachedWindow) && tailUserId) {
-      // Keep tailUserId aligned while browsing or exiting a detached historical window so paging down never auto-pins
+    } else if (tailUserId && tailUserId !== lastUserMessageIdRef.current) {
+      // Keep tailUserId aligned across detached historical browsing and top-prepended history pages
       lastUserMessageIdRef.current = tailUserId;
     }
 
@@ -946,14 +959,6 @@ export function ChatArea({
       return;
     }
 
-    const anchor = prependAnchorRef.current;
-    const isPrepend = Boolean(
-      anchor &&
-        msgs &&
-        msgs.length > 0 &&
-        msgs[0].id !== anchor.firstId &&
-        msgs.some((m) => m.id === anchor.firstId)
-    );
     if (isPrepend && anchor) {
       const action = resolvePrependScrollAction({
         isCurrentlyPinned: pinnedToBottomRef.current,
@@ -1084,6 +1089,12 @@ export function ChatArea({
     setDraftRecentReveal({ key: draftRecentReadyKey, animateCards: nextAnimateCards });
   }
   const animateDraftRecentCards = !draftEnteredViaVt || nextAnimateCards;
+
+  const sessionMessages = session?.messages;
+  const turnChangeBuckets = useMemo(
+    () => (sessionMessages ? resolveAssistantTurnChangeBuckets(sessionMessages) : null),
+    [sessionMessages]
+  );
 
   const switchProgressBar = isNonBlockingSwitch ? (
     <div
@@ -1347,6 +1358,7 @@ export function ChatArea({
                   msgIdx === session.messages.length - 1
               );
               const isInActiveTurn = activeTurnStartIdx >= 0 && msgIdx >= activeTurnStartIdx;
+              const changeBucket = msg.role === 'assistant' ? turnChangeBuckets?.get(msg.id) : undefined;
               return (
                 <MessageBubble
                   key={msg.id}
@@ -1356,6 +1368,8 @@ export function ChatArea({
                   clockOffsetMs={clockOffsetMs}
                   isGitRepo={isGitRepo}
                   canRunLiveThoughts={isLiveTrailingTurn}
+                  suppressTurnChanges={Boolean(changeBucket?.suppress)}
+                  priorTurnBlocks={changeBucket?.priorBlocks}
                   onOpenFile={onOpenFile}
                   onOpenGitDiff={onOpenGitDiff}
                   onPreviewImage={onPreviewImage}
@@ -1490,6 +1504,8 @@ const MessageBubble = React.memo(function MessageBubble({
   clockOffsetMs,
   isGitRepo,
   canRunLiveThoughts,
+  suppressTurnChanges = false,
+  priorTurnBlocks,
   onOpenFile,
   onOpenGitDiff,
   onPreviewImage,
@@ -1502,16 +1518,21 @@ const MessageBubble = React.memo(function MessageBubble({
   clockOffsetMs: number;
   isGitRepo: boolean;
   canRunLiveThoughts: boolean;
+  suppressTurnChanges?: boolean;
+  priorTurnBlocks?: readonly ChatBlock[];
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onOpenGitDiff?: (filePath: string) => void;
-  onPreviewImage: (img: ImagePreviewTarget) => void;
+  onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   forkDisabled?: boolean;
   onForkFromMessage?: (acpMessageId: string) => void;
 }) {
-  const changedFiles = useMemo(
-    () => (message.role === 'assistant' ? extractTurnChangedFiles(message.blocks, cwd) : []),
-    [message.role, message.blocks, cwd]
-  );
+  const changedFiles = useMemo(() => {
+    if (message.role !== 'assistant' || suppressTurnChanges) return [];
+    if (!priorTurnBlocks || priorTurnBlocks.length === 0) {
+      return extractTurnChangedFiles(message.blocks, cwd);
+    }
+    return extractTurnChangedFiles([...priorTurnBlocks, ...message.blocks], cwd);
+  }, [message.role, message.blocks, cwd, suppressTurnChanges, priorTurnBlocks]);
 
   if (message.role === 'system') {
     const compactionBlocks = message.blocks.filter(
@@ -1568,14 +1589,20 @@ const MessageBubble = React.memo(function MessageBubble({
                   key={block.id}
                   type="button"
                   disabled={!imgSrc}
-                  onClick={() => {
+                  onClick={(e) => {
                     if (!imgSrc) return;
-                    onPreviewImage({
-                      src: imgSrc,
-                      name: block.name || '图片附件',
-                      size: block.size,
-                      downloadUrl,
-                    });
+                    onPreviewImage(
+                      {
+                        kind: 'image',
+                        src: imgSrc,
+                        name: block.name || '图片附件',
+                        copyPath: block.name || undefined,
+                        size: block.size,
+                        mimeType: block.mimeType,
+                        downloadUrl,
+                      },
+                      e.currentTarget
+                    );
                   }}
                   className="flex w-full max-w-xs items-center gap-2.5 rounded-xl border border-[#c7dffb] bg-white/80 px-3 py-2 text-left text-xs text-slate-800 transition hover:bg-white active:scale-[0.99] disabled:opacity-60 dark:border-[#2e456b] dark:bg-slate-900/65 dark:text-slate-100 dark:hover:bg-slate-900"
                   title="点击懒加载查看原图"
@@ -1596,6 +1623,79 @@ const MessageBubble = React.memo(function MessageBubble({
             }
             if (block.kind === 'file') {
               const sizeStr = formatAttachmentSize(block.size);
+              const mediaKind = classifyMediaKind(block.mimeType, block.name);
+              if (mediaKind && block.attachmentId) {
+                const mediaUrl = api.getAttachmentUrl(block.attachmentId);
+                const downloadUrl = api.getAttachmentUrl(block.attachmentId, true);
+                const mediaMeta =
+                  mediaKind === 'audio'
+                    ? {
+                        label: '音频',
+                        hint: '点击播放音频',
+                        icon: <FileAudio className="h-4 w-4 text-violet-600 dark:text-violet-400" />,
+                      }
+                    : mediaKind === 'video'
+                      ? {
+                          label: '视频',
+                          hint: '点击播放视频',
+                          icon: <FileVideo className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
+                        }
+                      : {
+                          label: 'PDF',
+                          hint: '点击预览 PDF',
+                          icon: <FileText className="h-4 w-4 text-orange-600 dark:text-orange-400" />,
+                        };
+                return (
+                  <div
+                    key={block.id}
+                    className="flex w-full max-w-xs items-center overflow-hidden rounded-xl border border-[#c7dffb] bg-white/80 text-xs text-slate-800 transition hover:bg-white dark:border-[#2e456b] dark:bg-slate-900/65 dark:text-slate-100 dark:hover:bg-slate-900"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) =>
+                        onPreviewImage(
+                          {
+                            kind: mediaKind,
+                            src: mediaUrl,
+                            name: block.name,
+                            copyPath: block.name,
+                            size: block.size,
+                            mimeType: block.mimeType,
+                            downloadUrl,
+                            openInNewTabUrl: mediaUrl,
+                          },
+                          e.currentTarget.parentElement ?? e.currentTarget
+                        )
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left active:scale-[0.99]"
+                      title={mediaMeta.hint}
+                    >
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#dcecfc] dark:bg-slate-800">
+                        {mediaMeta.icon}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{block.name}</div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          <span className="font-medium">{mediaMeta.label}</span>
+                          {sizeStr && <span className="opacity-50">·</span>}
+                          {sizeStr && <span className="font-mono">{sizeStr}</span>}
+                          <span className="opacity-50">·</span>
+                          <span>{mediaMeta.hint}</span>
+                        </div>
+                      </div>
+                    </button>
+                    <a
+                      href={downloadUrl}
+                      download={block.name}
+                      className="flex h-full shrink-0 items-center justify-center border-l border-[#c7dffb]/80 px-2.5 py-2 text-slate-500 transition hover:bg-[#dcecfc]/60 hover:text-indigo-600 dark:border-[#2e456b] dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-sky-300"
+                      title={`下载 ${block.name}`}
+                      aria-label={`下载 ${block.name}`}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                );
+              }
               if (block.isText && block.attachmentId) {
                 return (
                   <button

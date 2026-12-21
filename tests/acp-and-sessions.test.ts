@@ -37,6 +37,8 @@ import {
   applyAcpSessionUpdate,
   clampToolOutput,
   extractTranscriptRecords,
+  findReverseBlockSplitIndex,
+  INLINE_MEDIA_MAX_BYTES,
   mergeSlashCommands,
   readTranscriptTailCheckpoints,
   selectAdaptiveTailMessages,
@@ -7897,6 +7899,20 @@ test('/compact visualization: transcript CHECKPOINT hydration, stale CTX gating,
     assert.ok(tailSlice.some((m) => m.id === 'tail_u'), 'tail slice must include paired user message across system divider');
     assert.ok(tailSlice.some((m) => m.id === 'tail_sys'), 'tail slice must include system compaction divider');
 
+    // Auto-compaction after a normal (non-`/compact`) prompt must ALSO keep its paired user prompt in mobile tail slice
+    const autoCompactHistory: ChatMessage[] = [
+      ...longHistory.slice(0, 24),
+      { id: 'auto_u', role: 'user', blocks: [{ id: 'au', kind: 'text', text: 'review/REVIEW_20261221_02.md' }] },
+      { id: 'auto_sys', role: 'system', blocks: [{ id: 'as', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+      { id: 'auto_a', role: 'assistant', blocks: [{ id: 'aa', kind: 'text', text: 'z'.repeat(3000) }] },
+    ];
+    const autoTailSlice = selectAdaptiveTailMessages(autoCompactHistory, 'mobile');
+    assert.deepEqual(
+      autoTailSlice.map((m) => m.id),
+      ['auto_u', 'auto_sys', 'auto_a'],
+      'mobile tail slice starting on auto-compaction divider must include preceding non-/compact user prompt'
+    );
+
     // 7) mergeSlashCommands prefers localized WebUI metadata for intercepted commands like /usage
     const merged = mergeSlashCommands([
       { name: 'compact', description: 'Compact now', source: 'acp' },
@@ -7906,6 +7922,1432 @@ test('/compact visualization: transcript CHECKPOINT hydration, stale CTX gating,
     assert.equal(usageCmd?.source, 'webui');
     assert.ok(merged.some((c) => c.name === 'diff' && c.source === 'webui'));
     assert.ok(merged.some((c) => c.name === 'compact' && c.source === 'acp'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-3: SessionManager sends native ACP audio/video/PDF blocks when supported, degrades safely on older CLI or oversized media, and replays audio/blob resources', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p33-acp-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  await fs.mkdir(wsDir, { recursive: true });
+  const attachments = new AttachmentStore(uploadsDir);
+
+  try {
+    const emitter = new EventEmitter();
+    let promptCaps = { image: true, audio: true, embeddedContext: true };
+    const sentPrompts: Array<Array<Record<string, unknown>>> = [];
+    let rejectWithInvalidParams = false;
+
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'Antigravity ACP Server', version: '1.6.1', stderrTail: [] }),
+      getPromptCapabilities: () => ({ ...promptCaps }),
+      notify: async () => {},
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'session/new') {
+          return { sessionId: 'sess-p33-1', modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] }, configOptions: [] };
+        }
+        if (method === 'session/prompt') {
+          if (rejectWithInvalidParams) {
+            throw new Error('ACP session/prompt error (-32602): unsupported media codec');
+          }
+          sentPrompts.push((params?.prompt as Array<Record<string, unknown>>) || []);
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+
+    const cfg = {
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'test-token-p33-0001',
+      authTokenFile: path.join(tmpDir, '.token'),
+      allowedOrigins: [],
+      trustProxy: 'off' as const,
+      authGlobalMaxFailures: 60,
+      authGlobalWindowMs: 60_000,
+      agyBin: 'agy',
+      agySettingsPath: path.join(tmpDir, 'no-settings.json'),
+      applyCliPermissions: true,
+      extraWorkspaces: [wsDir],
+      extraLogDirs: [],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      updateCheckCacheTtlMs: 1_800_000,
+      sessionSizeWaitMs: 0,
+      sessionSizeRefreshWaitMs: 0,
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit' as const,
+      projectRoot: wsDir,
+      runtimeRoot: wsDir,
+      childEnv: process.env,
+    } as unknown as ServerConfig;
+
+    const workspaces = new WorkspaceService(cfg);
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+      initialMetaWaitMs: 0,
+      attachments,
+    });
+    await mgr.createSession(wsDir);
+
+    // 1) Native multimodal send when promptCapabilities.audio + embeddedContext are true
+    const audioBuf = Buffer.from('ID3-fake-mp3-data');
+    const videoBuf = Buffer.from('fake-mp4-data');
+    const pdfBuf = Buffer.from('%PDF-1.4\n%%EOF');
+    const audioAtt = await attachments.saveBuffer(audioBuf, 'note.mp3', 'audio/mp3');
+    const videoAtt = await attachments.saveBuffer(videoBuf, 'repro.mp4', 'video/mp4');
+    const pdfAtt = await attachments.saveBuffer(pdfBuf, 'design.pdf', 'application/pdf');
+    assert.equal(audioAtt.mimeType, 'audio/mpeg');
+
+    const t1 = await mgr.acceptAndStartPrompt(
+      'sess-p33-1',
+      'Inspect media',
+      [],
+      [audioAtt.attachmentId, videoAtt.attachmentId, pdfAtt.attachmentId],
+      wsDir
+    );
+    await t1.completion;
+
+    const blocks1 = sentPrompts[0];
+    assert.equal(blocks1[0]?.type, 'text');
+    assert.deepEqual(blocks1[1], {
+      type: 'audio',
+      data: audioBuf.toString('base64'),
+      mimeType: 'audio/mpeg',
+    });
+    assert.equal(blocks1[2]?.type, 'resource');
+    assert.equal((blocks1[2]?.resource as { mimeType?: string; blob?: string })?.mimeType, 'video/mp4');
+    assert.equal((blocks1[2]?.resource as { blob?: string })?.blob, videoBuf.toString('base64'));
+    assert.equal(blocks1[3]?.type, 'resource');
+    assert.equal((blocks1[3]?.resource as { mimeType?: string; blob?: string })?.mimeType, 'application/pdf');
+    assert.equal((blocks1[3]?.resource as { blob?: string })?.blob, pdfBuf.toString('base64'));
+
+    // 2) Graceful fallback to disk-path note when CLI does NOT advertise promptCapabilities.audio
+    promptCaps = { image: true, audio: false, embeddedContext: true };
+    const t2 = await mgr.acceptAndStartPrompt('sess-p33-1', 'Older CLI fallback', [], [audioAtt.attachmentId, pdfAtt.attachmentId], wsDir);
+    await t2.completion;
+    const blocks2 = sentPrompts[1];
+    assert.equal(blocks2.every((b) => b.type === 'text'), true);
+    assert.ok(String(blocks2[1]?.text || '').includes('已保存至临时路径'));
+    assert.ok(String(blocks2[2]?.text || '').includes('已保存至临时路径'));
+
+    // 3) Graceful fallback when attachment exceeds INLINE_MEDIA_MAX_BYTES (10 MB)
+    promptCaps = { image: true, audio: true, embeddedContext: true };
+    const bigPdf = await attachments.saveBuffer(Buffer.alloc(INLINE_MEDIA_MAX_BYTES + 128, 0x25), 'huge.pdf', 'application/pdf');
+    const t3 = await mgr.acceptAndStartPrompt('sess-p33-1', 'Large PDF', [], [bigPdf.attachmentId], wsDir);
+    await t3.completion;
+    const blocks3 = sentPrompts[2];
+    assert.equal(blocks3[1]?.type, 'text');
+    assert.ok(String(blocks3[1]?.text || '').includes('已保存至临时路径'));
+
+    // 4) Clear localized error message on JSON-RPC -32602 rejection for inline media
+    rejectWithInvalidParams = true;
+    const t4 = await mgr.acceptAndStartPrompt('sess-p33-1', 'Bad codec', [], [audioAtt.attachmentId], wsDir);
+    await t4.completion;
+    const snapErr = await mgr.loadOrGetSession('sess-p33-1', wsDir, false);
+    assert.ok((snapErr.lastError || '').includes('媒体附件被 CLI 拒绝'));
+
+    // 5) session/load replay restores audio chunks and blob PDF/video resources into AttachmentStore
+    const replayState = makeEmptyManagedState({ isReplaying: true });
+    applyAcpSessionUpdate(
+      replayState,
+      {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'audio', data: audioBuf.toString('base64'), mimeType: 'audio/mpeg' },
+      },
+      attachments
+    );
+    applyAcpSessionUpdate(
+      replayState,
+      {
+        sessionUpdate: 'user_message_chunk',
+        content: {
+          type: 'resource',
+          resource: { uri: 'file:///tmp/spec.pdf', mimeType: 'application/pdf', blob: pdfBuf.toString('base64') },
+        },
+      },
+      attachments
+    );
+    assert.equal(replayState.messages.length, 1);
+    const replayedBlocks = replayState.messages[0].blocks;
+    assert.equal(replayedBlocks.length, 2);
+    assert.equal(replayedBlocks[0].kind, 'file');
+    if (replayedBlocks[0].kind === 'file') {
+      assert.equal(replayedBlocks[0].mimeType, 'audio/mpeg');
+      assert.equal(replayedBlocks[0].isText, false);
+      assert.ok(replayedBlocks[0].attachmentId);
+    }
+    assert.equal(replayedBlocks[1].kind, 'file');
+    if (replayedBlocks[1].kind === 'file') {
+      assert.equal(replayedBlocks[1].name, 'spec.pdf');
+      assert.equal(replayedBlocks[1].mimeType, 'application/pdf');
+      assert.equal(replayedBlocks[1].isText, false);
+      assert.ok(replayedBlocks[1].attachmentId);
+    }
+
+    // Live echo suppression for audio chunk
+    const liveState = makeEmptyManagedState({ isReplaying: false });
+    const livePatches = applyAcpSessionUpdate(
+      liveState,
+      {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'audio', data: audioBuf.toString('base64'), mimeType: 'audio/mpeg' },
+      },
+      attachments
+    );
+    assert.equal(livePatches.length, 0);
+    assert.equal(liveState.messages.length, 0);
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Compact UX & replay fixes: split consecutive user chunks, fallback divider keeps prior Q&A intact, trailing /compact timestamp match, and mid-turn compaction emission', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-compact-fixes-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const brainDir = path.join(tmpDir, 'brain');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(brainDir, { recursive: true });
+
+  try {
+    // 1) Replay splitting: consecutive user_message_chunk without intervening assistant turn must NOT glue together,
+    //    except when ACP splits `/cmd <arg>` into `"/cmd"` + `" <arg>"`, and normal multi-block [text, image] stays together.
+    const replayState = makeEmptyManagedState({ isReplaying: true });
+    const pushUser = (content: Record<string, unknown>) =>
+      applyAcpSessionUpdate(replayState, { sessionUpdate: 'user_message_chunk', content });
+    const pushAgent = (text: string) =>
+      applyAcpSessionUpdate(replayState, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+
+    pushUser({ type: 'text', text: '/compact' });
+    pushUser({ type: 'text', text: '如果打断 /compact 会怎样？' });
+    pushAgent('可以安全打断。');
+    pushUser({ type: 'text', text: '/compact' });
+    pushUser({ type: 'text', text: ' 再试试这条' });
+    pushAgent('收到。');
+    pushUser({ type: 'text', text: 'cancelled prompt' });
+    pushUser({ type: 'text', text: 'ask again' });
+    pushAgent('ok');
+    pushUser({ type: 'text', text: '/compact' });
+    pushUser({ type: 'image', data: Buffer.from('png').toString('base64'), mimeType: 'image/png' });
+    pushUser({ type: 'text', text: '请看这张图' });
+
+    const userMsgs = replayState.messages.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 7);
+    assert.deepEqual(
+      userMsgs.map((m) => m.blocks.map((b) => (b.kind === 'text' ? b.text : b.kind))),
+      [
+        ['/compact'],
+        ['如果打断 /compact 会怎样？'],
+        ['/compact 再试试这条'],
+        ['cancelled prompt'],
+        ['ask again'],
+        ['/compact'],
+        ['image', '请看这张图'],
+      ]
+    );
+
+    // 2) End-to-end replay hydration: pure `/compact` + short prompt with trailing `/compact` tag in transcript + unmatched turn fallback
+    const sidReplay = '11111111-2222-4333-8444-555555555551';
+    const replayLogsDir = path.join(brainDir, sidReplay, '.system_generated', 'logs');
+    await fs.mkdir(replayLogsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(replayLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: '2026-12-10T02:56:10Z',
+          content: '<USER_REQUEST>\nhello?\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: '2026-12-10T02:56:11Z',
+          content: '在的，一切正常！',
+        }),
+        // An unmatched user turn in transcript (not present in ACP replay) followed by a CHECKPOINT -> must fall back AFTER `在的，一切正常！`
+        JSON.stringify({
+          step_index: 3,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: '2026-12-20T16:10:00Z',
+          content: '<USER_REQUEST>\nmissing-turn-only-in-transcript\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-20T16:10:02Z',
+          input_tokens: 1000,
+          cache_read_tokens: 49000,
+          output_tokens: 2000,
+          content: '# Resuming from a compaction',
+        }),
+        JSON.stringify({
+          step_index: 5,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: '2026-12-20T16:12:30Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 6,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-20T16:12:31Z',
+          input_tokens: 2000,
+          cache_read_tokens: 59400,
+          output_tokens: 2100,
+          content: '# Resuming from a compaction',
+        }),
+        JSON.stringify({
+          step_index: 7,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: '2026-12-20T16:13:20Z',
+          content: '<USER_REQUEST>\n如果打断 /compact 会怎样？/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 8,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: '2026-12-20T16:13:25Z',
+          input_tokens: 25000,
+          cache_read_tokens: 0,
+          output_tokens: 300,
+          content: '可以安全打断。',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const emitter = new EventEmitter();
+    let resolvePrompt2: (() => void) | null = null;
+    let resolvePrompt3: (() => void) | null = null;
+    let promptCallCount = 0;
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'mock', version: '1.6.1', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: true, embeddedContext: true }),
+      notify: async () => {},
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'session/load' && params?.sessionId === sidReplay) {
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sidReplay, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello?' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sidReplay, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '在的，一切正常！' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sidReplay, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '/compact' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sidReplay, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '如果打断 /compact 会怎样？' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sidReplay, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '可以安全打断。' } } },
+          });
+          return { modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] }, configOptions: [] };
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: '11111111-2222-4333-8444-555555555552',
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/prompt') {
+          promptCallCount += 1;
+          if (promptCallCount === 1) {
+            await new Promise<void>((r) => {
+              resolvePrompt2 = r;
+            });
+          } else if (promptCallCount === 2) {
+            await new Promise<void>((r) => {
+              resolvePrompt3 = r;
+            });
+          }
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+
+    const cfg = {
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'test-token-compact-fixes-01',
+      authTokenFile: path.join(tmpDir, '.token'),
+      allowedOrigins: [],
+      trustProxy: 'off' as const,
+      authGlobalMaxFailures: 60,
+      authGlobalWindowMs: 60_000,
+      agyBin: 'agy',
+      agySettingsPath: path.join(tmpDir, 'no-settings.json'),
+      applyCliPermissions: true,
+      extraWorkspaces: [wsDir],
+      extraLogDirs: [],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      updateCheckCacheTtlMs: 1_800_000,
+      sessionSizeWaitMs: 0,
+      sessionSizeRefreshWaitMs: 0,
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit' as const,
+      projectRoot: wsDir,
+      runtimeRoot: wsDir,
+      childEnv: process.env,
+    } as unknown as ServerConfig;
+
+    const workspaces = new WorkspaceService(cfg);
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+      initialMetaWaitMs: 0,
+      compactRetryDelaysMs: [10],
+      brainRoots: [brainDir],
+    });
+
+    const loaded = await mgr.loadOrGetSession(sidReplay, wsDir, true);
+    const summaryOrder = loaded.messages.map((m) =>
+      m.role === 'system' ? `sys:${m.id}` : `${m.role}:${m.blocks.map((b) => (b.kind === 'text' ? b.text : b.kind)).join('')}`
+    );
+    assert.deepEqual(summaryOrder, [
+      'user:hello?',
+      'assistant:在的，一切正常！',
+      'sys:msg_compact_4',
+      'user:/compact',
+      'sys:msg_compact_6',
+      'user:如果打断 /compact 会怎样？',
+      'assistant:可以安全打断。',
+    ]);
+    const shortQuestionMsg = loaded.messages.find(
+      (m) => m.role === 'user' && m.blocks[0]?.kind === 'text' && m.blocks[0].text === '如果打断 /compact 会怎样？'
+    );
+    assert.equal(shortQuestionMsg?.timestamp, '2026-12-20T16:13:20Z', 'short prompt with trailing /compact in transcript must still receive timestamp');
+
+    // 3) Mid-turn `/compact <msg>`: emits compaction divider with frozen duration BEFORE session/prompt finishes, no duplicate on turn end
+    const sidLive = '11111111-2222-4333-8444-555555555552';
+    const liveLogsDir = path.join(brainDir, sidLive, '.system_generated', 'logs');
+    await fs.mkdir(liveLogsDir, { recursive: true });
+    const liveTranscriptPath = path.join(liveLogsDir, 'transcript.jsonl');
+    await mgr.createSession(wsDir);
+
+    const turnCompactWithArg = await mgr.acceptAndStartPrompt(sidLive, '/compact 随便回复点什么', [], [], wsDir);
+    const compactUserMsgId = turnCompactWithArg.message.id;
+
+    // Wait a short beat to simulate compaction duration, write CHECKPOINT, then stream first assistant chunk mid-turn
+    await new Promise((r) => setTimeout(r, 35));
+    await fs.writeFile(
+      liveTranscriptPath,
+      [
+        JSON.stringify({
+          step_index: 10,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>\n/compact 随便回复点什么\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 11,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          input_tokens: 3000,
+          cache_read_tokens: 35000,
+          output_tokens: 2100,
+          content: '# Resuming from a compaction',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sidLive, update: { sessionUpdate: 'usage_update', used: 22_000, size: 1_000_000 } },
+    });
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sidLive, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到！' } } },
+    });
+
+    // Wait briefly for async mid-turn scan to complete BEFORE resolving session/prompt!
+    for (let i = 0; i < 30; i += 1) {
+      const midSnap = await mgr.loadOrGetSession(sidLive, wsDir, false);
+      if (midSnap.messages.some((m) => m.id === 'msg_compact_11')) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const midSnap = await mgr.loadOrGetSession(sidLive, wsDir, false);
+    assert.equal(midSnap.isRunning, true, 'turn must still be running when mid-turn compaction divider appears');
+    const midOrder = midSnap.messages.map((m) => `${m.role}:${m.id}`);
+    const uIdx = midSnap.messages.findIndex((m) => m.id === compactUserMsgId);
+    const cIdx = midSnap.messages.findIndex((m) => m.id === 'msg_compact_11');
+    const aIdx = midSnap.messages.findIndex((m) => m.role === 'assistant');
+    assert.ok(uIdx >= 0 && cIdx === uIdx + 1 && aIdx > cIdx, `expected user -> compaction -> assistant, got ${midOrder.join(', ')}`);
+    const midCompactionBlock = midSnap.messages[cIdx].blocks[0];
+    assert.equal(midCompactionBlock?.kind, 'compaction');
+    if (midCompactionBlock?.kind === 'compaction') {
+      assert.equal(midCompactionBlock.compaction.trigger, 'manual');
+      assert.equal(midCompactionBlock.compaction.afterTokens, 22_000);
+      assert.ok(
+        typeof midCompactionBlock.compaction.durationMs === 'number' && midCompactionBlock.compaction.durationMs >= 20,
+        'mid-turn /compact <msg> must record frozen compaction duration'
+      );
+    }
+    const frozenDur = midCompactionBlock?.kind === 'compaction' ? midCompactionBlock.compaction.durationMs : undefined;
+
+    // Now finish the turn after an extra delay: must NOT duplicate or inflate frozen compaction duration
+    await new Promise((r) => setTimeout(r, 40));
+    resolvePrompt2!();
+    await turnCompactWithArg.completion;
+
+    const afterTurnSnap = await mgr.loadOrGetSession(sidLive, wsDir, false);
+    const compactMsgs = afterTurnSnap.messages.filter((m) => m.id === 'msg_compact_11');
+    assert.equal(compactMsgs.length, 1, 'post-turn scan must not duplicate already-emitted mid-turn compaction divider');
+    if (compactMsgs[0].blocks[0]?.kind === 'compaction') {
+      assert.equal(compactMsgs[0].blocks[0].compaction.durationMs, frozenDur);
+    }
+
+    // 4) Mid-turn auto-compaction triggered by sharp usage_update drop (>100k -> <60%)
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sidLive, update: { sessionUpdate: 'usage_update', used: 240_000, size: 1_000_000 } },
+    });
+    const turnAuto = await mgr.acceptAndStartPrompt(sidLive, '继续长任务', [], [], wsDir);
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sidLive, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '处理中...' } } },
+    });
+    await fs.appendFile(
+      liveTranscriptPath,
+      [
+        JSON.stringify({
+          step_index: 50,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '<USER_REQUEST>\n继续长任务\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 51,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          content: '处理中...',
+        }),
+        JSON.stringify({
+          step_index: 60,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          input_tokens: 4000,
+          cache_read_tokens: 236000,
+          output_tokens: 3000,
+          content: '# Resuming from a compaction',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sidLive, update: { sessionUpdate: 'usage_update', used: 42_000, size: 1_000_000 } },
+    });
+
+    for (let i = 0; i < 30; i += 1) {
+      const snapAutoMid = await mgr.loadOrGetSession(sidLive, wsDir, false);
+      if (snapAutoMid.messages.some((m) => m.id === 'msg_compact_60')) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const snapAutoMid = await mgr.loadOrGetSession(sidLive, wsDir, false);
+    assert.equal(snapAutoMid.isRunning, true);
+    const autoMsg = snapAutoMid.messages.find((m) => m.id === 'msg_compact_60');
+    assert.ok(autoMsg, 'sharp usage drop must trigger immediate mid-turn auto-compaction divider');
+    assert.equal(autoMsg?.blocks[0]?.kind, 'compaction');
+    if (autoMsg?.blocks[0]?.kind === 'compaction') {
+      assert.equal(autoMsg.blocks[0].compaction.trigger, 'auto');
+      assert.equal(autoMsg.blocks[0].compaction.afterTokens, 42_000);
+    }
+
+    resolvePrompt3!();
+    await turnAuto.completion;
+    const snapAutoEnd = await mgr.loadOrGetSession(sidLive, wsDir, false);
+    assert.equal(snapAutoEnd.messages.filter((m) => m.id === 'msg_compact_60').length, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-3 historical media hydration: restores PDF/image/audio/video from USER_INPUT.media across restarts while blocking spoofed MIME and traversal', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-hist-media-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const brainDir = path.join(tmpDir, 'brain');
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  const sid = '33333333-4444-4555-8666-777777777777';
+  const sessionUploadDir = path.join(brainDir, sid, '.user_uploaded');
+  const logsDir = path.join(brainDir, sid, '.system_generated', 'logs');
+  const outsideFile = path.join(tmpDir, 'outside.pdf');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(sessionUploadDir, { recursive: true });
+  await fs.mkdir(logsDir, { recursive: true });
+
+  const pdfFile = path.join(sessionUploadDir, 'uploaded_media_0_1797793294826.pdf');
+  const jpgFile = path.join(sessionUploadDir, 'uploaded_media_1_1797793294826.jpg');
+  const mp3File = path.join(sessionUploadDir, 'uploaded_media_2_1797793294826.mp3');
+  const mp4File = path.join(sessionUploadDir, 'uploaded_media_3_1797793294826.mp4');
+  const spoofFile = path.join(sessionUploadDir, 'uploaded_media_4_1797793294826.pdf');
+  const htmlFile = path.join(sessionUploadDir, 'uploaded_media_5_1797793294826.html');
+  await fs.writeFile(pdfFile, Buffer.from('%PDF-1.4\n%%EOF'));
+  await fs.writeFile(jpgFile, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  await fs.writeFile(mp3File, Buffer.from('ID3-audio'));
+  await fs.writeFile(mp4File, Buffer.from('00000018667479706d703432', 'hex'));
+  await fs.writeFile(spoofFile, Buffer.from('<script>alert(1)</script>'));
+  await fs.writeFile(htmlFile, Buffer.from('<script>alert(1)</script>'));
+  await fs.writeFile(outsideFile, Buffer.from('%PDF-1.4\n%%EOF'));
+
+  const toPosix = (p: string) => p.replace(/\\/g, '/');
+  await fs.writeFile(
+    path.join(logsDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 134,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-20T19:01:49Z',
+        content: [
+          '<USER_REQUEST>',
+          '本条消息为测试消息，包含多模态附件。',
+          '</USER_REQUEST>',
+          '<ADDITIONAL_METADATA>',
+          'The user has uploaded 1 image(s):',
+          `- ${toPosix(jpgFile)}`,
+          'You can embed this image in an artifact if you need the USER to review it.',
+          '</ADDITIONAL_METADATA>',
+        ].join('\n'),
+        media: [
+          { mime_type: 'application/pdf', uri: toPosix(pdfFile) },
+          { mime_type: 'image/jpeg', uri: toPosix(jpgFile) },
+          { mime_type: 'audio/mpeg', uri: toPosix(mp3File) },
+          { mime_type: 'video/mp4', uri: toPosix(mp4File) },
+          { mime_type: 'text/html', uri: toPosix(spoofFile) },
+          { mime_type: 'text/html', uri: toPosix(htmlFile) },
+          { mime_type: 'application/pdf', uri: toPosix(outsideFile) },
+        ],
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const attachments = new AttachmentStore(uploadsDir);
+  try {
+    const emitter = new EventEmitter();
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'mock', version: '1.6.1', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: true, embeddedContext: true }),
+      notify: async () => {},
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'session/load' && params?.sessionId === sid) {
+          // Real agy acp omits all uploaded media blocks during session/load replay
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: '本条消息为测试消息，包含多模态附件。' },
+              },
+            },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到！' } },
+            },
+          });
+          return { modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] }, configOptions: [] };
+        }
+        return {};
+      },
+    });
+
+    const cfg = {
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'test-token-hist-media-01',
+      authTokenFile: path.join(tmpDir, '.token'),
+      allowedOrigins: [],
+      trustProxy: 'off' as const,
+      authGlobalMaxFailures: 60,
+      authGlobalWindowMs: 60_000,
+      agyBin: 'agy',
+      agySettingsPath: path.join(tmpDir, 'no-settings.json'),
+      applyCliPermissions: true,
+      extraWorkspaces: [wsDir],
+      extraLogDirs: [],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      updateCheckCacheTtlMs: 1_800_000,
+      sessionSizeWaitMs: 0,
+      sessionSizeRefreshWaitMs: 0,
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit' as const,
+      projectRoot: wsDir,
+      runtimeRoot: wsDir,
+      childEnv: process.env,
+    } as unknown as ServerConfig;
+
+    const workspaces = new WorkspaceService(cfg);
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+      initialMetaWaitMs: 0,
+      attachments,
+      brainRoots: [brainDir],
+    });
+
+    const snap = await mgr.loadOrGetSession(sid, wsDir, true);
+    const userMsg = snap.messages.find((m) => m.role === 'user');
+    assert.ok(userMsg);
+    // 1 text block + 4 valid media blocks (pdf, jpg, mp3, mp4) in exact order; jpg NOT duplicated; spoof/html/outside rejected
+    assert.equal(userMsg.blocks.length, 5);
+    assert.deepEqual(
+      userMsg.blocks.slice(1).map((b) =>
+        b.kind === 'image' || b.kind === 'file' ? { kind: b.kind, mimeType: b.mimeType, name: b.name } : b.kind
+      ),
+      [
+        { kind: 'file', mimeType: 'application/pdf', name: 'uploaded_media_0_1797793294826.pdf' },
+        { kind: 'image', mimeType: 'image/jpeg', name: 'uploaded_media_1_1797793294826.jpg' },
+        { kind: 'file', mimeType: 'audio/mpeg', name: 'uploaded_media_2_1797793294826.mp3' },
+        { kind: 'file', mimeType: 'video/mp4', name: 'uploaded_media_3_1797793294826.mp4' },
+      ]
+    );
+
+    // Every restored read-only attachment is readable via openReadableTarget without copying or deleting source files on dispose
+    for (const blk of userMsg.blocks.slice(1)) {
+      if (blk.kind === 'image' || blk.kind === 'file') {
+        assert.ok(blk.attachmentId);
+        const target = await attachments.openReadableTarget(blk.attachmentId!);
+        assert.ok(target && target.size > 0);
+        assert.equal(target.meta.owned, false);
+        assert.equal(target.meta.sessionId, sid);
+      }
+    }
+    // Revoking session clears all 4 read-only registrations without unlinking source files
+    assert.equal(attachments.revokeBySession(sid), 4);
+    assert.equal(await fs.access(pdfFile).then(() => true).catch(() => false), true);
+    assert.equal(await fs.access(mp3File).then(() => true).catch(() => false), true);
+    assert.equal(await fs.access(mp4File).then(() => true).catch(() => false), true);
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Auto-compaction mid-turn replay splitting, post-turn fallback placement, and adaptive tail pairing', async () => {
+  // 1) Pure findReverseBlockSplitIndex edge cases
+  const sampleBlocks: ChatMessage['blocks'] = [
+    { id: 'b0', kind: 'thought', text: 'before thought' },
+    { id: 'b1', kind: 'tool', tool: { toolCallId: 't1', name: 'read_file', title: 'read_file', status: 'completed' } },
+    { id: 'b2', kind: 'plan', entries: [{ content: 'step 1', status: 'completed' }] },
+    { id: 'b3', kind: 'thought', text: 'after thought' },
+    { id: 'b4', kind: 'text', text: 'final answer' },
+  ];
+  // Exact split: keeps plan(b2) on the BEFORE side when afterQuota={0,1,1}
+  assert.equal(findReverseBlockSplitIndex(sampleBlocks, sampleBlocks.length, { tools: 0, thoughts: 1, texts: 1 }), 3);
+  // Missing/dropped thought guard: stops at pre-checkpoint tool(b1) without pulling plan(b2) across
+  const droppedThoughtBlocks: ChatMessage['blocks'] = [sampleBlocks[0], sampleBlocks[1], sampleBlocks[2], sampleBlocks[4]];
+  assert.equal(
+    findReverseBlockSplitIndex(droppedThoughtBlocks, droppedThoughtBlocks.length, { tools: 0, thoughts: 1, texts: 1 }),
+    3
+  );
+  // Plan block emitted INSIDE the post-checkpoint segment stays on the AFTER side
+  const planInsideAfter: ChatMessage['blocks'] = [sampleBlocks[1], sampleBlocks[3], sampleBlocks[2], sampleBlocks[4]];
+  assert.equal(
+    findReverseBlockSplitIndex(planInsideAfter, planInsideAfter.length, { tools: 0, thoughts: 1, texts: 1 }),
+    1
+  );
+  // Fully truncated pre-checkpoint blocks: returns 0 (caller must not emit empty pre-assistant)
+  assert.equal(
+    findReverseBlockSplitIndex([sampleBlocks[3], sampleBlocks[4]], 2, { tools: 0, thoughts: 1, texts: 1 }),
+    0
+  );
+
+  // 2) Full SessionManager replay tests: mid-turn single split, head-truncated split, multi-compaction split,
+  //    fully-truncated fallback, end-of-turn auto-compaction, and pre-step-1 manual/auto preservation
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-autocompact-split-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const brainDir = path.join(tmpDir, 'brain');
+  await fs.mkdir(wsDir, { recursive: true });
+
+  const sidHist = '44444444-5555-4666-8777-888888888881';
+  const histLogsDir = path.join(brainDir, sidHist, '.system_generated', 'logs');
+  await fs.mkdir(histLogsDir, { recursive: true });
+  await fs.writeFile(
+    path.join(histLogsDir, 'transcript.jsonl'),
+    [
+      // Turn 0: mid-turn single auto-compaction (before: 1 thought + 1 tool + 1 intermediate text; after: 1 thought + 1 tool + 1 final text)
+      JSON.stringify({
+        step_index: 10,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:09:54Z',
+        content: '<USER_REQUEST>\n落地\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:10:00Z',
+        thinking: '先改文件',
+        content: '正在执行修改',
+        tool_calls: [{ name: 'write_file', args: {} }],
+      }),
+      JSON.stringify({
+        step_index: 20,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:11:58Z',
+        input_tokens: 5000,
+        cache_read_tokens: 245000,
+        output_tokens: 3200,
+        content: '# Resuming from a compaction',
+      }),
+      JSON.stringify({
+        step_index: 21,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:12:15Z',
+        input_tokens: 24000,
+        cache_read_tokens: 0,
+        thinking: '继续验证',
+        tool_calls: [{ name: 'manage_task', args: {} }],
+      }),
+      JSON.stringify({
+        step_index: 22,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:14:27Z',
+        content: '全部完成。',
+      }),
+
+      // Turn 1: head-truncated replay (transcript has 3 tools before CP 30, ACP replays only last 1 tool before + 1 thought + 1 text after)
+      JSON.stringify({
+        step_index: 25,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:20:00Z',
+        content: '<USER_REQUEST>\n超长回合\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 26,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:20:10Z',
+        tool_calls: [{ name: 'read_file' }, { name: 'run_command' }, { name: 'update_steps' }],
+      }),
+      JSON.stringify({
+        step_index: 30,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:21:00Z',
+        input_tokens: 4000,
+        cache_read_tokens: 220000,
+        output_tokens: 2800,
+        content: '# Resuming from a compaction',
+      }),
+      JSON.stringify({
+        step_index: 31,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:21:20Z',
+        input_tokens: 21000,
+        cache_read_tokens: 0,
+        thinking: '总结结果',
+        content: '超长回合完成。',
+      }),
+
+      // Turn 2: two mid-turn auto-compactions in a single turn (CP 42 and CP 45)
+      JSON.stringify({
+        step_index: 40,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:00Z',
+        content: '<USER_REQUEST>\n双压缩回合\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 41,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:05Z',
+        tool_calls: [{ name: 'read_file' }],
+      }),
+      JSON.stringify({
+        step_index: 42,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:20Z',
+        input_tokens: 3000,
+        cache_read_tokens: 200000,
+        output_tokens: 2000,
+        content: '# Resuming',
+      }),
+      JSON.stringify({
+        step_index: 43,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:30Z',
+        input_tokens: 20000,
+        cache_read_tokens: 0,
+        tool_calls: [{ name: 'edit_file' }],
+      }),
+      JSON.stringify({
+        step_index: 45,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:40Z',
+        input_tokens: 3000,
+        cache_read_tokens: 205000,
+        output_tokens: 2100,
+        content: '# Resuming',
+      }),
+      JSON.stringify({
+        step_index: 46,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:30:55Z',
+        input_tokens: 22000,
+        cache_read_tokens: 0,
+        content: '两次压缩后收尾。',
+      }),
+
+      // Turn 3: end-of-turn auto-compaction (before > 0, after === 0)
+      JSON.stringify({
+        step_index: 50,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:40:00Z',
+        content: '<USER_REQUEST>\n末尾压缩\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 51,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:40:08Z',
+        content: '已处理完毕。',
+      }),
+      JSON.stringify({
+        step_index: 52,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:40:12Z',
+        input_tokens: 3000,
+        cache_read_tokens: 210000,
+        output_tokens: 2000,
+        content: '# Resuming',
+      }),
+
+      // Turn 4: pre-step-1 manual /compact <question> (before === 0, after > 0) -> must stay directly below user
+      JSON.stringify({
+        step_index: 60,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:45:00Z',
+        content: '<USER_REQUEST>\n/compact 继续检查\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 61,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:45:05Z',
+        input_tokens: 2500,
+        cache_read_tokens: 180000,
+        output_tokens: 1800,
+        content: '# Resuming',
+      }),
+      JSON.stringify({
+        step_index: 62,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:45:10Z',
+        input_tokens: 19000,
+        cache_read_tokens: 0,
+        content: '压缩后继续检查完成。',
+      }),
+
+      // Turn 5: ACP truncated ALL pre-checkpoint blocks -> no empty assistant segment emitted
+      JSON.stringify({
+        step_index: 70,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: '2026-12-21T08:50:00Z',
+        content: '<USER_REQUEST>\n前段全裁\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 71,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:50:02Z',
+        tool_calls: [{ name: 'read_file' }],
+      }),
+      JSON.stringify({
+        step_index: 72,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-21T08:50:05Z',
+        input_tokens: 2000,
+        cache_read_tokens: 150000,
+        output_tokens: 1500,
+        content: '# Resuming',
+      }),
+      JSON.stringify({
+        step_index: 73,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-21T08:50:10Z',
+        input_tokens: 16000,
+        cache_read_tokens: 0,
+        content: '仅剩后段回复。',
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  // Also test incremental cursor + post-turn fallback scan (Cause 2)
+  const sidLive = '44444444-5555-4666-8777-888888888882';
+  const liveLogsDir = path.join(brainDir, sidLive, '.system_generated', 'logs');
+  await fs.mkdir(liveLogsDir, { recursive: true });
+  const liveTranscriptPath = path.join(liveLogsDir, 'transcript.jsonl');
+
+  const emitter = new EventEmitter();
+  const emitUpdate = (sessionId: string, update: Record<string, unknown>) => {
+    emitter.emit('notification', { method: 'session/update', params: { sessionId, update } });
+  };
+
+  let promptStep = 0;
+  const fakeAcp = Object.assign(emitter, {
+    getStatus: () => ({ connected: true, serverName: 'mock', version: '1.6.1', stderrTail: [] }),
+    recycle: async () => {},
+    async request(method: string, params: Record<string, unknown>) {
+      if (method === 'session/load' && params.sessionId === sidHist) {
+        // Turn 0 (full replay, single merged assistant)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '落地' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_thought_chunk', messageId: 'step-11', content: { type: 'text', text: '先改文件' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-11', content: { type: 'text', text: '正在执行修改' } });
+        emitUpdate(sidHist, { sessionUpdate: 'tool_call', toolCallId: 'tc_write', name: 'write_file', title: 'write_file', status: 'completed' });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_thought_chunk', messageId: 'step-21', content: { type: 'text', text: '继续验证' } });
+        emitUpdate(sidHist, { sessionUpdate: 'tool_call', toolCallId: 'tc_manage', name: 'manage_task', title: 'manage_task', status: 'completed' });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-22', content: { type: 'text', text: '全部完成。' } });
+
+        // Turn 1 (head-truncated replay: only last tool update_steps before CP + thought + text after CP)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '超长回合' } });
+        emitUpdate(sidHist, { sessionUpdate: 'tool_call', toolCallId: 'tc_steps', name: 'update_steps', title: 'update_steps', status: 'completed' });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_thought_chunk', messageId: 'step-31', content: { type: 'text', text: '总结结果' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-31', content: { type: 'text', text: '超长回合完成。' } });
+
+        // Turn 2 (two mid-turn compactions)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '双压缩回合' } });
+        emitUpdate(sidHist, { sessionUpdate: 'tool_call', toolCallId: 'tc_r1', name: 'read_file', title: 'read_file', status: 'completed' });
+        emitUpdate(sidHist, { sessionUpdate: 'tool_call', toolCallId: 'tc_e1', name: 'edit_file', title: 'edit_file', status: 'completed' });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-46', content: { type: 'text', text: '两次压缩后收尾。' } });
+
+        // Turn 3 (end-of-turn compaction)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '末尾压缩' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-51', content: { type: 'text', text: '已处理完毕。' } });
+
+        // Turn 4 (manual /compact <question>)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '/compact 继续检查' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-62', content: { type: 'text', text: '压缩后继续检查完成。' } });
+
+        // Turn 5 (ACP truncated all pre-CP blocks, only final text remains)
+        emitUpdate(sidHist, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '前段全裁' } });
+        emitUpdate(sidHist, { sessionUpdate: 'agent_message_chunk', messageId: 'step-73', content: { type: 'text', text: '仅剩后段回复。' } });
+
+        return { configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+      }
+      if (method === 'session/new') {
+        return { sessionId: sidLive, configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+      }
+      if (method === 'session/prompt' && params.sessionId === sidLive) {
+        promptStep += 1;
+        if (promptStep === 1) {
+          // Simulate a mid-turn auto-compaction NOT caught by usage_update drop (usage stays <= 100k)
+          emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 80_000, size: 1_000_000 });
+          emitUpdate(sidLive, { sessionUpdate: 'tool_call', toolCallId: 'tc_live_1', name: 'read_file', title: 'read_file', status: 'completed' });
+          await fs.writeFile(
+            liveTranscriptPath,
+            [
+              JSON.stringify({
+                step_index: 100,
+                type: 'USER_INPUT',
+                source: 'USER_EXPLICIT',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                content: '<USER_REQUEST>\n低水位自动压缩\n</USER_REQUEST>',
+              }),
+              JSON.stringify({
+                step_index: 101,
+                type: 'PLANNER_RESPONSE',
+                source: 'MODEL',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                tool_calls: [{ name: 'read_file' }],
+              }),
+            ].join('\n') + '\n',
+            'utf8'
+          );
+          // Advance transcriptCursor mid-turn BEFORE CHECKPOINT is written (exercises incremental cursor continuity!)
+          const partial = await readTranscriptTailCheckpoints(liveTranscriptPath, null);
+          assert.deepEqual(partial.cursor.turnBlocksSinceLastUser, { tools: 1, thoughts: 0, texts: 0 });
+
+          await fs.appendFile(
+            liveTranscriptPath,
+            [
+              JSON.stringify({
+                step_index: 105,
+                type: 'CHECKPOINT',
+                source: 'SYSTEM',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 4000,
+                cache_read_tokens: 76000,
+                output_tokens: 1800,
+                content: '# Resuming',
+              }),
+              JSON.stringify({
+                step_index: 106,
+                type: 'PLANNER_RESPONSE',
+                source: 'MODEL',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 18000,
+                cache_read_tokens: 0,
+                content: '低水位自动压缩后的回答。',
+              }),
+            ].join('\n') + '\n',
+            'utf8'
+          );
+          emitUpdate(sidLive, {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'step-106',
+            content: { type: 'text', text: '低水位自动压缩后的回答。' },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        if (promptStep === 2) {
+          // P2-02: /compact <long task> triggers opening manual compact AND later triggers mid-turn auto-compaction in the SAME turn
+          await new Promise((r) => setTimeout(r, 25));
+          await fs.appendFile(
+            liveTranscriptPath,
+            [
+              JSON.stringify({
+                step_index: 120,
+                type: 'USER_INPUT',
+                source: 'USER_EXPLICIT',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                content: '<USER_REQUEST>\n/compact 执行长任务\n</USER_REQUEST>',
+              }),
+              JSON.stringify({
+                step_index: 121,
+                type: 'CHECKPOINT',
+                source: 'SYSTEM',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 4000,
+                cache_read_tokens: 180000,
+                output_tokens: 2000,
+                content: '# Resuming manual compact',
+              }),
+            ].join('\n') + '\n',
+            'utf8'
+          );
+          emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 22_000, size: 1_000_000 });
+          emitUpdate(sidLive, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc_live_2a',
+            name: 'read_file',
+            title: 'read_file',
+            status: 'completed',
+          });
+          // Allow opening mid-turn manual compact scan to finish before triggering subsequent auto-compaction
+          await new Promise((r) => setTimeout(r, 60));
+
+          // Grow context > 100k, emit planner + auto CHECKPOINT, then drop usage < 60%
+          emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 220_000, size: 1_000_000 });
+          await fs.appendFile(
+            liveTranscriptPath,
+            [
+              JSON.stringify({
+                step_index: 122,
+                type: 'PLANNER_RESPONSE',
+                source: 'MODEL',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 22000,
+                cache_read_tokens: 0,
+                tool_calls: [{ name: 'read_file' }],
+              }),
+              JSON.stringify({
+                step_index: 130,
+                type: 'CHECKPOINT',
+                source: 'SYSTEM',
+                status: 'DONE',
+                created_at: new Date().toISOString(),
+                input_tokens: 5000,
+                cache_read_tokens: 215000,
+                output_tokens: 2500,
+                content: '# Resuming mid-turn auto compact',
+              }),
+            ].join('\n') + '\n',
+            'utf8'
+          );
+          emitUpdate(sidLive, { sessionUpdate: 'usage_update', used: 35_000, size: 1_000_000 });
+          // Wait for live mid-turn auto scan to run BEFORE emitting post-compaction reply
+          await new Promise((r) => setTimeout(r, 60));
+
+          await fs.appendFile(
+            liveTranscriptPath,
+            JSON.stringify({
+              step_index: 131,
+              type: 'PLANNER_RESPONSE',
+              source: 'MODEL',
+              status: 'DONE',
+              created_at: new Date().toISOString(),
+              input_tokens: 35000,
+              cache_read_tokens: 0,
+              content: '长任务执行完毕。',
+            }) + '\n',
+            'utf8'
+          );
+          emitUpdate(sidLive, {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'step-131',
+            content: { type: 'text', text: '长任务执行完毕。' },
+          });
+          return { stopReason: 'end_turn' };
+        }
+      }
+      return {};
+    },
+  });
+
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-token',
+    authTokenFile: path.join(tmpDir, '.token'),
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: path.join(tmpDir, 'no-settings.json'),
+    applyCliPermissions: true,
+    extraWorkspaces: [wsDir],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit' as const,
+    projectRoot: wsDir,
+    runtimeRoot: wsDir,
+  } as unknown as ServerConfig;
+
+  const workspaces = new WorkspaceService(cfg);
+  const mgr = new SessionManager(fakeAcp as unknown as AcpClient, workspaces, {
+    initialMetaWaitMs: 0,
+    compactRetryDelaysMs: [10],
+    brainRoots: [brainDir],
+  });
+
+  try {
+    const snap = await mgr.loadOrGetSession(sidHist, wsDir, true, undefined, 0);
+    const describe = (msgs: ChatMessage[]) =>
+      msgs.map((m) => {
+        if (m.role === 'system') return `sys:${m.id}`;
+        const blkDesc = m.blocks
+          .map((b) => (b.kind === 'tool' ? `tool:${b.tool.name}` : `${b.kind}:${b.kind === 'text' || b.kind === 'thought' ? b.text : ''}`))
+          .join(',');
+        return `${m.role}[${blkDesc}]`;
+      });
+
+    assert.deepEqual(describe(snap.messages), [
+      // Turn 0: split between write_file and continuing thought/manage_task/final answer
+      'user[text:落地]',
+      'assistant[thought:先改文件,text:正在执行修改,tool:write_file]',
+      'sys:msg_compact_20',
+      'assistant[thought:继续验证,tool:manage_task,text:全部完成。]',
+      // Turn 1: head-truncated split between update_steps and final thought/text
+      'user[text:超长回合]',
+      'assistant[tool:update_steps]',
+      'sys:msg_compact_30',
+      'assistant[thought:总结结果,text:超长回合完成。]',
+      // Turn 2: two mid-turn compactions split into 3 assistant segments
+      'user[text:双压缩回合]',
+      'assistant[tool:read_file]',
+      'sys:msg_compact_42',
+      'assistant[tool:edit_file]',
+      'sys:msg_compact_45',
+      'assistant[text:两次压缩后收尾。]',
+      // Turn 3: end-of-turn auto-compaction placed AFTER assistant
+      'user[text:末尾压缩]',
+      'assistant[text:已处理完毕。]',
+      'sys:msg_compact_52',
+      // Turn 4: manual /compact <question> (before===0) stays directly below user
+      'user[text:/compact 继续检查]',
+      'sys:msg_compact_61',
+      'assistant[text:压缩后继续检查完成。]',
+      // Turn 5: fully truncated pre-CP blocks -> no empty assistant segment, divider placed before assistant
+      'user[text:前段全裁]',
+      'sys:msg_compact_72',
+      'assistant[text:仅剩后段回复。]',
+    ]);
+
+    // Verify turn-level metadata & acpMessageId remain ONLY on final split segment while per-block timestamp stays on pre-segment
+    const turn0Pre = snap.messages[1];
+    const turn0Final = snap.messages[3];
+    assert.notEqual(turn0Pre.id, turn0Final.id);
+    assert.equal(turn0Pre.completedAt, undefined);
+    assert.equal(turn0Pre.durationMs, undefined);
+    assert.equal(turn0Pre.waitMs, undefined);
+    assert.equal(turn0Pre.turnStatus, undefined);
+    assert.equal(turn0Pre.timingSource, undefined);
+    assert.equal(turn0Pre.acpMessageId, undefined);
+    const turn0PreText = turn0Pre.blocks.find((b) => b.kind === 'text');
+    assert.ok(turn0PreText && turn0PreText.kind === 'text');
+    assert.equal(turn0PreText.timestamp, '2026-12-21T08:10:00Z');
+    assert.equal(turn0PreText.isTurnFinal, false);
+
+    assert.equal(turn0Final.acpMessageId, 'step-22');
+    assert.equal(turn0Final.completedAt, '2026-12-21T08:14:27Z');
+    assert.equal(turn0Final.turnStatus, 'completed');
+    assert.equal(turn0Final.timingSource, 'transcript');
+    assert.ok(typeof turn0Final.durationMs === 'number' && turn0Final.durationMs > 0);
+
+    // Reloading is idempotent (no duplicate dividers, stable IDs)
+    const snapReload = await mgr.loadOrGetSession(sidHist, wsDir, true, undefined, 0);
+    assert.deepEqual(
+      snapReload.messages.map((m) => m.id),
+      snap.messages.map((m) => m.id)
+    );
+
+    // 3) Cause 2: post-turn fallback scan catches mid-turn auto-compaction (before > 0) -> appends AFTER assistant, not under user
+    await mgr.createSession(wsDir);
+    const liveTurn = await mgr.acceptAndStartPrompt(sidLive, '低水位自动压缩', [], [], wsDir);
+    await liveTurn.completion;
+    const liveSnap = await mgr.loadOrGetSession(sidLive, wsDir, false, undefined, 0);
+    const liveRoles = liveSnap.messages.map((m) => (m.role === 'system' ? `sys:${m.id}` : m.role));
+    assert.deepEqual(liveRoles, ['user', 'assistant', 'sys:msg_compact_105']);
+
+    // 3b) REVIEW_20261221_03 P2-02: /compact <long task> with a subsequent mid-turn auto-compaction in the SAME turn
+    const compactLongTurn = await mgr.acceptAndStartPrompt(sidLive, '/compact 执行长任务', [], [], wsDir);
+    await compactLongTurn.completion;
+    const liveSnap2 = await mgr.loadOrGetSession(sidLive, wsDir, false, undefined, 0);
+    const turn2Slice = liveSnap2.messages.slice(3);
+    assert.deepEqual(
+      turn2Slice.map((m) => (m.role === 'system' ? `sys:${m.id}` : m.role)),
+      ['user', 'sys:msg_compact_121', 'assistant', 'sys:msg_compact_130', 'assistant']
+    );
+    const manualBlock = turn2Slice[1].blocks[0];
+    const autoBlock = turn2Slice[3].blocks[0];
+    assert.equal(manualBlock?.kind, 'compaction');
+    assert.equal(autoBlock?.kind, 'compaction');
+    if (manualBlock?.kind === 'compaction' && autoBlock?.kind === 'compaction') {
+      assert.equal(manualBlock.compaction.trigger, 'manual');
+      assert.ok(typeof manualBlock.compaction.durationMs === 'number' && manualBlock.compaction.durationMs >= 15);
+      assert.equal(autoBlock.compaction.trigger, 'auto');
+      assert.equal(autoBlock.compaction.durationMs, undefined, 'mid-turn auto compact must not inherit opening manual durationMs');
+      assert.equal(autoBlock.compaction.afterTokens, 35_000);
+    }
+
+    // 4) selectAdaptiveTailMessages walks back across split [assistantPre, system, assistantFinal] to include opening user prompt
+    const oldHistory: ChatMessage[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      oldHistory.push({ id: `u_${i}`, role: 'user', blocks: [{ id: `ub_${i}`, kind: 'text', text: 'x'.repeat(240) }] });
+      oldHistory.push({ id: `a_${i}`, role: 'assistant', blocks: [{ id: `ab_${i}`, kind: 'text', text: 'y'.repeat(240) }] });
+    }
+    const splitTailHistory: ChatMessage[] = [
+      ...oldHistory,
+      { id: 'split_u', role: 'user', blocks: [{ id: 'su', kind: 'text', text: '落地' }] },
+      { id: 'split_a1', role: 'assistant', blocks: [{ id: 'sa1', kind: 'text', text: 'a'.repeat(1600) }] },
+      { id: 'split_sys', role: 'system', blocks: [{ id: 'ss', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+      { id: 'split_a2', role: 'assistant', blocks: [{ id: 'sa2', kind: 'text', text: 'b'.repeat(2400) }] },
+    ];
+    const mobileTail = selectAdaptiveTailMessages(splitTailHistory, 'mobile');
+    assert.deepEqual(
+      mobileTail.map((m) => m.id),
+      ['split_u', 'split_a1', 'split_sys', 'split_a2']
+    );
+
+    // Still respects maxCount cap when a single split turn exceeds mobile maxCount (10)
+    const oversizedSplitTurn: ChatMessage[] = [
+      ...oldHistory,
+      { id: 'huge_u', role: 'user', blocks: [{ id: 'hu', kind: 'text', text: 'huge' }] },
+    ];
+    for (let i = 0; i < 6; i += 1) {
+      oversizedSplitTurn.push(
+        { id: `ha_${i}`, role: 'assistant', blocks: [{ id: `hab_${i}`, kind: 'text', text: 'm'.repeat(1500) }] },
+        { id: `hs_${i}`, role: 'system', blocks: [{ id: `hsb_${i}`, kind: 'compaction', compaction: { trigger: 'auto' } }] }
+      );
+    }
+    oversizedSplitTurn.push({
+      id: 'ha_final',
+      role: 'assistant',
+      blocks: [{ id: 'haf', kind: 'text', text: 'z'.repeat(2500) }],
+    });
+    const boundedTail = selectAdaptiveTailMessages(oversizedSplitTurn, 'mobile');
+    assert.ok(boundedTail.length <= 10, `expected bounded tail <= 10, got ${boundedTail.length}`);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

@@ -563,34 +563,43 @@ export function TopBar({
               className={`agy-chrome-in hidden items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition md:flex ${
                 ctxPopoverVisible
                   ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/15 dark:text-sky-200'
-                  : 'border-slate-200 bg-slate-50 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
-              } ${contextUsage.staleAfterCompact ? 'opacity-75' : ''}`}
+                  : contextUsage.staleAfterCompact
+                    ? 'border-indigo-300/75 bg-indigo-50/75 text-indigo-700 hover:border-indigo-400/75 hover:bg-indigo-50 dark:border-sky-500/35 dark:bg-sky-500/10 dark:text-sky-200 dark:hover:border-sky-400/50 dark:hover:bg-sky-500/15'
+                    : 'border-slate-200 bg-slate-50 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:hover:border-slate-700 dark:hover:bg-slate-900'
+              }`}
               title={
                 contextUsage.staleAfterCompact
-                  ? `会话已完成压缩，当前显示压缩前上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)，下次发送后刷新`
+                  ? `会话已完成压缩，压缩前为 ${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)，发送下一条消息后刷新`
                   : `当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`
               }
               aria-expanded={ctxPopoverVisible}
               data-ctx-stale={contextUsage.staleAfterCompact ? 'true' : undefined}
             >
-              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
-                {contextUsage.staleAfterCompact && (
+              {contextUsage.staleAfterCompact ? (
+                <>
                   <span
                     className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500 dark:bg-sky-400"
                     aria-hidden="true"
                   />
-                )}
-                CTX
-              </span>
-              <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                <div
-                  className={`h-full rounded-full transition-all ${contextBarClass(contextUsage.percentage)}`}
-                  style={{ width: `${Math.min(100, Math.max(2, contextUsage.percentage))}%` }}
-                />
-              </div>
-              <span className="font-mono text-slate-700 dark:text-slate-200">
-                {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)}
-              </span>
+                  <span className="font-mono text-indigo-600/80 dark:text-sky-300/80">CTX</span>
+                  <span className="font-medium">已压缩</span>
+                </>
+              ) : (
+                <>
+                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                    CTX
+                  </span>
+                  <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all ${contextBarClass(contextUsage.percentage)}`}
+                      style={{ width: `${Math.min(100, Math.max(2, contextUsage.percentage))}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-slate-700 dark:text-slate-200">
+                    {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)}
+                  </span>
+                </>
+              )}
             </button>
           )}
 
@@ -784,18 +793,24 @@ export function TopBar({
               className={`agy-chrome-in inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition active:scale-[0.98] ${
                 ctxPopoverVisible
                   ? 'bg-indigo-500/15 text-indigo-600 dark:bg-sky-500/20 dark:text-sky-300'
-                  : 'text-sky-500 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800'
-              } ${contextUsage.staleAfterCompact ? 'opacity-75' : ''}`}
+                  : contextUsage.staleAfterCompact
+                    ? 'bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/15 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/20'
+                    : 'text-sky-500 hover:bg-slate-100 dark:text-sky-400 dark:hover:bg-slate-800'
+              }`}
               aria-label="查看上下文精确用量"
               aria-expanded={ctxPopoverVisible}
               data-ctx-stale={contextUsage.staleAfterCompact ? 'true' : undefined}
             >
-              {contextUsage.staleAfterCompact && (
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500 dark:bg-sky-400" aria-hidden="true" />
+              {contextUsage.staleAfterCompact ? (
+                <>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500 dark:bg-sky-400" aria-hidden="true" />
+                  <span className="font-sans font-medium">CTX 已压缩 · 待刷新</span>
+                </>
+              ) : (
+                <span>
+                  CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
+                </span>
               )}
-              <span>
-                CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
-              </span>
             </button>
           )}
           <button
@@ -972,9 +987,18 @@ export function TopBar({
                 </button>
               </div>
 
-              <div className="space-y-1.5">
+              {contextUsage.staleAfterCompact && (
+                <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-2 text-[11px] leading-relaxed text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200">
+                  <span className="font-medium">会话已完成压缩：</span>
+                  下方为压缩前的上下文用量参考，发送下一条消息后将自动刷新为压缩后的实际值。
+                </div>
+              )}
+
+              <div className={`space-y-1.5 ${contextUsage.staleAfterCompact ? 'opacity-75' : ''}`}>
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-500 dark:text-slate-400">已使用比例</span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {contextUsage.staleAfterCompact ? '压缩前比例' : '已使用比例'}
+                  </span>
                   <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                     {contextUsage.percentage}%
                   </span>
@@ -989,7 +1013,9 @@ export function TopBar({
 
               <div className="space-y-1 rounded-xl bg-slate-100/90 px-3 py-2 font-mono text-[11px] tabular-nums dark:bg-slate-900/80">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-sans text-slate-500 dark:text-slate-400">已使用</span>
+                  <span className="font-sans text-slate-500 dark:text-slate-400">
+                    {contextUsage.staleAfterCompact ? '压缩前已使用' : '已使用'}
+                  </span>
                   <span className="font-medium text-slate-900 dark:text-slate-100">
                     {contextUsage.used.toLocaleString()} tokens
                   </span>
@@ -1001,19 +1027,14 @@ export function TopBar({
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-sans text-slate-500 dark:text-slate-400">剩余可用</span>
+                  <span className="font-sans text-slate-500 dark:text-slate-400">
+                    {contextUsage.staleAfterCompact ? '压缩前剩余' : '剩余可用'}
+                  </span>
                   <span className="text-emerald-600 dark:text-emerald-400">
                     {Math.max(0, contextUsage.size - contextUsage.used).toLocaleString()} tokens
                   </span>
                 </div>
               </div>
-
-              {contextUsage.staleAfterCompact && (
-                <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-2 text-[11px] leading-relaxed text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200">
-                  <span className="font-medium">会话已完成压缩：</span>
-                  当前显示的为压缩前上下文用量，发送下一条消息后将自动刷新为压缩后的实际值。
-                </div>
-              )}
 
               <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
                 注：此处为模型标称上下文上限；实际自动压缩由 CLI 按各模型策略提前触发（通常低于上限）。

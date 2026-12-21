@@ -25,6 +25,12 @@ export interface AcpClientOptions {
   clientVersion?: string;
 }
 
+export interface AcpPromptCapabilities {
+  image: boolean;
+  audio: boolean;
+  embeddedContext: boolean;
+}
+
 export class AcpClient extends EventEmitter {
   private readonly options: AcpClientOptions;
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -38,6 +44,11 @@ export class AcpClient extends EventEmitter {
   private connected = false;
   private serverName = 'Antigravity ACP Server';
   private serverVersion = 'unknown';
+  private promptCapabilities: AcpPromptCapabilities = {
+    image: true,
+    audio: false,
+    embeddedContext: true,
+  };
   private restartAttempt = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private startPromise: Promise<void> | null = null;
@@ -55,6 +66,10 @@ export class AcpClient extends EventEmitter {
       version: this.serverVersion,
       stderrTail: this.stderrTail.slice(-10),
     };
+  }
+
+  getPromptCapabilities(): AcpPromptCapabilities {
+    return { ...this.promptCapabilities };
   }
 
   async ensureStarted(): Promise<void> {
@@ -342,6 +357,13 @@ export class AcpClient extends EventEmitter {
         30_000
       )) as {
         agentInfo?: { name?: string; version?: string };
+        agentCapabilities?: {
+          promptCapabilities?: {
+            image?: boolean;
+            audio?: boolean;
+            embeddedContext?: boolean;
+          };
+        };
       };
 
       if (this.proc !== child) {
@@ -350,6 +372,12 @@ export class AcpClient extends EventEmitter {
 
       this.serverName = initResp?.agentInfo?.name || 'Antigravity ACP Server';
       this.serverVersion = initResp?.agentInfo?.version || 'unknown';
+      const rawPromptCaps = initResp?.agentCapabilities?.promptCapabilities;
+      this.promptCapabilities = {
+        image: typeof rawPromptCaps?.image === 'boolean' ? rawPromptCaps.image : true,
+        audio: rawPromptCaps?.audio === true,
+        embeddedContext: typeof rawPromptCaps?.embeddedContext === 'boolean' ? rawPromptCaps.embeddedContext : true,
+      };
       this.connected = true;
       this.restartAttempt = 0;
       this.emitStatus();

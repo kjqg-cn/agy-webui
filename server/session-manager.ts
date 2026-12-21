@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { WebSocket } from 'ws';
 import {
+  classifyMediaKind,
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
@@ -81,6 +82,8 @@ export const AROUND_WINDOW_SIZE = AROUND_WINDOW_BEFORE + 1 + AROUND_WINDOW_AFTER
 export const MAX_SESSION_SEARCH_QUERY_CHARS = 120;
 export const DEFAULT_SESSION_SEARCH_LIMIT = 50;
 export const MAX_SESSION_SEARCH_LIMIT = 100;
+/** Max byte size for sending audio/video/PDF attachments inline via ACP multimodal blocks (larger files fall back to disk-path notes). */
+export const INLINE_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 const UNTIL_CONTEXT_BEFORE = 2;
 const MAX_OUTLINE_SUMMARY_CHARS = 140;
 const MAX_SEARCH_SNIPPET_CHARS = 140;
@@ -188,6 +191,14 @@ export interface ActiveTurnTiming {
   hadUsageUpdate?: boolean;
   compactUserMessageId?: string | null;
   isPureManualCompact?: boolean;
+  compactDurationMs?: number;
+  midTurnCompactScanTriggered?: boolean;
+}
+
+export interface TranscriptBlockCounts {
+  tools: number;
+  thoughts: number;
+  texts: number;
 }
 
 export interface TranscriptTailCursor {
@@ -199,6 +210,7 @@ export interface TranscriptTailCursor {
   hadPlannerSinceLastUser: boolean;
   seenUserTurns: number;
   lastUserTurnIndex: number;
+  turnBlocksSinceLastUser?: TranscriptBlockCounts;
 }
 
 export interface ManagedSessionState {
@@ -219,6 +231,7 @@ export interface ManagedSessionState {
   seenCheckpointStepIndices?: Set<number>;
   pendingFallbackCompacts?: Array<{ messageId: string; userMessageId: string }>;
   transcriptCursor?: TranscriptTailCursor | null;
+  compactScanChain?: Promise<void> | null;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   acpCommands: AcpSlashCommand[];
@@ -338,23 +351,16 @@ export function selectAdaptiveTailMessages(
     units += estimateMessageVisualUnits(messages[start], profile);
   }
 
-  // Keep Q&A pairs intact when the oldest included message is an assistant reply (even across inline system dividers)
-  if (start > 0 && messages[start].role === 'assistant') {
+  // Keep Q&A pairs intact when the oldest included message is an assistant reply or inline system divider
+  // (also spans split assistant segments created by mid-turn compaction dividers, bounded by maxCount)
+  if (start > 0 && (messages[start].role === 'assistant' || messages[start].role === 'system')) {
     let probe = start - 1;
-    while (probe > 0 && messages[probe].role === 'system') {
+    while (probe > 0 && (messages[probe].role === 'system' || messages[probe].role === 'assistant')) {
       probe -= 1;
     }
     if (messages[probe].role === 'user' && messages.length - probe <= p.maxCount) {
       start = probe;
     }
-  } else if (
-    start > 0 &&
-    messages[start].role === 'system' &&
-    messages[start - 1].role === 'user' &&
-    isCompactCommandText(getUserMessageText(messages[start - 1])) &&
-    messages.length - start < p.maxCount
-  ) {
-    start -= 1;
   }
 
   return messages.slice(start);
@@ -508,9 +514,9 @@ export function applyAcpSessionUpdate(
   const patches: SessionDeltaPatch[] = [];
   const updateType = String(update.sessionUpdate || '');
 
-  const ensureMessage = (role: 'user' | 'assistant', acpMessageId?: string): ChatMessage => {
+  const ensureMessage = (role: 'user' | 'assistant', acpMessageId?: string, forceNew = false): ChatMessage => {
     const last = state.messages[state.messages.length - 1];
-    if (last && last.role === role) {
+    if (!forceNew && last && last.role === role) {
       if (role === 'assistant' && !state.isReplaying && state.activeTurn) {
         if (!state.activeTurn.assistantMessageIds.includes(last.id)) {
           state.activeTurn.assistantMessageIds.push(last.id);
@@ -549,7 +555,8 @@ export function applyAcpSessionUpdate(
     role: 'user' | 'assistant',
     blockKind: 'text' | 'thought',
     text: string,
-    acpMessageId?: string
+    acpMessageId?: string,
+    forceNew = false
   ) => {
     if (!text) return;
     const nowMs = Date.now();
@@ -561,7 +568,7 @@ export function applyAcpSessionUpdate(
         finalizeOpenThoughtBlock(state, patches, nowMs);
       }
     }
-    const msg = ensureMessage(role, acpMessageId);
+    const msg = ensureMessage(role, acpMessageId, forceNew);
     const lastBlock = msg.blocks[msg.blocks.length - 1];
     // Never append new thought chunks onto an already-finalized thought block (e.g. after an in-place `plan` update, R24-01)
     const canAppendToLast =
@@ -658,12 +665,26 @@ export function applyAcpSessionUpdate(
           return patches;
         }
       }
-      appendTextBlock('user', 'text', content.text);
+      // During session/load replay, consecutive user_message_chunk events without an intervening assistant message
+      // represent distinct turns (e.g., pure `/compact` or a cancelled turn followed by the next prompt),
+      // EXCEPT when ACP splits a slash command with arguments into `"/cmd"` + `" <arg>"`.
+      let forceNewReplayUserMsg = false;
+      if (state.isReplaying) {
+        const last = state.messages[state.messages.length - 1];
+        if (last && last.role === 'user') {
+          const existingText = getUserMessageText(last);
+          if (existingText.length > 0) {
+            const isSlashArgContinuation = /^\/[^\s]+$/.test(existingText) && /^\s/.test(content.text);
+            forceNewReplayUserMsg = !isSlashArgContinuation;
+          }
+        }
+      }
+      appendTextBlock('user', 'text', content.text, undefined, forceNewReplayUserMsg);
     } else if (content?.type === 'image' && typeof content.data === 'string' && !state.isReplaying) {
       // Live images were already appended locally
       return patches;
     } else if (content?.type === 'image' && typeof content.data === 'string') {
-      const msg = ensureMessage('user');
+      const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
       const mimeType = content.mimeType || 'image/png';
       const stored = attachments?.saveBase64Sync(content.data, undefined, mimeType);
       if (stored) {
@@ -683,21 +704,56 @@ export function applyAcpSessionUpdate(
           data: content.data,
         });
       }
+    } else if (content?.type === 'audio' && typeof content.data === 'string' && !state.isReplaying) {
+      // Live audio attachments were already appended locally
+      return patches;
+    } else if (content?.type === 'audio' && typeof content.data === 'string') {
+      const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
+      const mimeType = content.mimeType || 'audio/mpeg';
+      const stored = attachments?.saveBase64Sync(content.data, undefined, mimeType);
+      if (stored) {
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'file',
+          attachmentId: stored.attachmentId,
+          name: stored.name,
+          mimeType: stored.mimeType,
+          size: stored.size,
+          isText: false,
+        });
+      } else {
+        const approxSize = Math.floor((content.data.replace(/=+$/, '').length * 3) / 4);
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'file',
+          name: 'audio',
+          mimeType,
+          size: approxSize,
+          isText: false,
+        });
+      }
     } else if (content?.type === 'resource' && content.resource && typeof content.resource === 'object') {
       if (!state.isReplaying) return patches;
       const resObj = content.resource;
+      const isBlobResource = typeof resObj.blob === 'string' && typeof resObj.text !== 'string';
+      const defaultName = isBlobResource ? 'attachment' : 'attachment.txt';
       const uriName =
         typeof resObj.uri === 'string'
-          ? decodeURIComponentSafe(resObj.uri.replace(/\\/g, '/').split('/').pop() || 'attachment.txt')
-          : 'attachment.txt';
-      const resMime = typeof resObj.mimeType === 'string' ? resObj.mimeType : 'text/plain';
+          ? decodeURIComponentSafe(resObj.uri.replace(/\\/g, '/').split('/').pop() || defaultName)
+          : defaultName;
+      const resMime =
+        typeof resObj.mimeType === 'string' && resObj.mimeType.trim()
+          ? resObj.mimeType
+          : isBlobResource
+            ? 'application/octet-stream'
+            : 'text/plain';
       const stored =
         typeof resObj.text === 'string'
           ? attachments?.saveTextSync(resObj.text, uriName, resMime)
           : typeof resObj.blob === 'string'
             ? attachments?.saveBase64Sync(resObj.blob, uriName, resMime)
             : null;
-      const msg = ensureMessage('user');
+      const msg = ensureMessage('user', undefined, shouldStartNewReplayUserForMedia(state));
       if (stored) {
         msg.blocks.push({
           id: `blk_${crypto.randomBytes(5).toString('hex')}`,
@@ -709,7 +765,12 @@ export function applyAcpSessionUpdate(
           isText: stored.isText,
         });
       } else {
-        const fallbackSize = typeof resObj.text === 'string' ? Buffer.byteLength(resObj.text, 'utf8') : 0;
+        const fallbackSize =
+          typeof resObj.text === 'string'
+            ? Buffer.byteLength(resObj.text, 'utf8')
+            : typeof resObj.blob === 'string'
+              ? Math.floor((resObj.blob.replace(/=+$/, '').length * 3) / 4)
+              : 0;
         msg.blocks.push({
           id: `blk_${crypto.randomBytes(5).toString('hex')}`,
           kind: 'file',
@@ -3160,6 +3221,12 @@ export class SessionManager {
         }
       }
 
+      const promptCaps =
+        typeof this.acp.getPromptCapabilities === 'function'
+          ? this.acp.getPromptCapabilities()
+          : { image: true, audio: false, embeddedContext: true };
+      let hasInlineMediaBlock = false;
+
       for (const { meta: att, buf } of loadedAttachments) {
         if (att.kind === 'image') {
           promptBlocks.push({
@@ -3176,9 +3243,32 @@ export class SessionManager {
             size: att.size,
           });
         } else {
-          if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
+          const mediaKind = classifyMediaKind(att.mimeType, att.name);
+          const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+          if (mediaKind === 'audio' && promptCaps.audio && att.size <= INLINE_MEDIA_MAX_BYTES) {
+            promptBlocks.push({
+              type: 'audio',
+              data: buf.toString('base64'),
+              mimeType: att.mimeType,
+            });
+            hasInlineMediaBlock = true;
+          } else if (
+            (mediaKind === 'video' || mediaKind === 'pdf') &&
+            promptCaps.audio &&
+            promptCaps.embeddedContext &&
+            att.size <= INLINE_MEDIA_MAX_BYTES
+          ) {
+            promptBlocks.push({
+              type: 'resource',
+              resource: {
+                uri: fileUri,
+                mimeType: att.mimeType,
+                blob: buf.toString('base64'),
+              },
+            });
+            hasInlineMediaBlock = true;
+          } else if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
             const fileText = buf.toString('utf8');
-            const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
             promptBlocks.push({
               type: 'resource',
               resource: {
@@ -3338,7 +3428,11 @@ export class SessionManager {
             });
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const msg =
+            hasInlineMediaBlock && rawMsg.includes('(-32602)')
+              ? `媒体附件被 CLI 拒绝（格式不受支持或体积超限）：${rawMsg}`
+              : rawMsg;
           state.lastError = msg;
           if (state.activeTurn) {
             state.activeTurn.hadError = true;
@@ -3698,6 +3792,7 @@ export class SessionManager {
       }
     }
 
+    const prevUsageUsed = state.usage?.used ?? 0;
     const patches = applyAcpSessionUpdate(state, updateObj, this.attachments);
     if (state.isReplaying || state.silentRehydrate) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
@@ -3712,6 +3807,46 @@ export class SessionManager {
         patch,
       });
     }
+
+    const turn = state.activeTurn;
+    if (turn) {
+      const updateType = String(updateObj.sessionUpdate || '');
+      const isAssistantProgressEvent =
+        updateType === 'agent_thought_chunk' ||
+        updateType === 'agent_message_chunk' ||
+        updateType === 'tool_call' ||
+        updateType === 'usage_update';
+
+      if (
+        turn.compactUserMessageId &&
+        !turn.isPureManualCompact &&
+        !turn.midTurnCompactScanTriggered &&
+        isAssistantProgressEvent
+      ) {
+        turn.midTurnCompactScanTriggered = true;
+        turn.compactDurationMs = Math.max(0, Date.now() - turn.startedAtMs);
+        void this.enqueueCompactionScan(state, {
+          fallbackUserMsgId: turn.compactUserMessageId,
+          compactDurationMs: turn.compactDurationMs,
+          cancelledOrErrored: false,
+          midTurn: true,
+        }).catch(() => {});
+      } else if (
+        updateType === 'usage_update' &&
+        (!turn.compactUserMessageId || turn.midTurnCompactScanTriggered) &&
+        prevUsageUsed > 100_000 &&
+        state.usage &&
+        state.usage.used > 0 &&
+        state.usage.used < prevUsageUsed * 0.6
+      ) {
+        void this.enqueueCompactionScan(state, {
+          fallbackUserMsgId: turn.userMessageIds[turn.userMessageIds.length - 1] ?? null,
+          cancelledOrErrored: false,
+          midTurn: true,
+        }).catch(() => {});
+      }
+    }
+
     if (state.activeTurn?.lastOpenTextBlock && !state.activeTurn.lastOpenTextBlock.provisionalFinalized) {
       this.scheduleTextIdleFinalize(state);
     } else {
@@ -3891,11 +4026,11 @@ export class SessionManager {
   }
 
   /**
-   * Restores historical uploaded image cards for sessions reloaded via `session/load`.
-   * Official `agy acp` omits image blocks when replaying `user_message_chunk`, while persisting
-   * the user's images under `~/.gemini/antigravity(-cli)/brain/<uuid>/.user_uploaded/` and recording
-   * turn-to-image links in `transcript_full.jsonl` / `transcript.jsonl`.
-   * Images are registered lazily by read-only path reference (zero image bytes read until clicked).
+   * Restores historical uploaded media cards (images, audio, video, PDF) for sessions reloaded via `session/load`.
+   * Official `agy acp` omits uploaded media blocks when replaying `user_message_chunk`, while persisting
+   * user uploads under `~/.gemini/antigravity(-cli)/brain/<uuid>/.user_uploaded/` and recording
+   * turn-to-media links in `transcript_full.jsonl` / `transcript.jsonl` (`USER_INPUT.media` + legacy image metadata).
+   * Media files are registered lazily by read-only path reference (zero bytes read until clicked).
    */
   private async hydrateHistoricalUploadedImages(state: ManagedSessionState): Promise<void> {
     if (!this.attachments || !SESSION_UUID_RE.test(state.sessionId)) return;
@@ -3946,6 +4081,23 @@ export class SessionManager {
             }
           }
 
+          // Pass 1.5: match after stripping trailing `/cmd` tags that ACP replay omits
+          if (matchIdx === -1) {
+            const reqStripped = stripTrailingSlashTags(reqNorm);
+            if (reqStripped && reqStripped !== reqNorm) {
+              let bestStrippedDist = Number.POSITIVE_INFINITY;
+              for (let i = cursor; i < userMessages.length; i++) {
+                if (getUserMessageText(userMessages[i]) === reqStripped) {
+                  const dist = Math.abs(i - rec.userTurnIndex);
+                  if (dist < bestStrippedDist) {
+                    bestStrippedDist = dist;
+                    matchIdx = i;
+                  }
+                }
+              }
+            }
+          }
+
           // Pass 2: prefix match fallback for long prompts
           if (matchIdx === -1 && reqNorm.length >= 24) {
             const reqPrefix = reqNorm.slice(0, 80);
@@ -3962,46 +4114,59 @@ export class SessionManager {
           cursor = matchIdx + 1;
           const targetMsg = userMessages[matchIdx];
 
-          for (const rawPath of rec.imagePaths) {
+          for (const item of rec.mediaItems) {
             try {
-              const nativePath = toNativePath(rawPath);
+              const nativePath = normalizeTranscriptMediaUri(item.uri);
               if (!nativePath) continue;
-              const realImg = await fsp.realpath(nativePath);
-              const rel = path.relative(realUploadDir, realImg);
+              const realFile = await fsp.realpath(nativePath);
+              const rel = path.relative(realUploadDir, realFile);
               if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
                 continue;
               }
-              const st = await fsp.stat(realImg);
+              const st = await fsp.stat(realFile);
               if (!st.isFile()) continue;
 
-              const stored = this.attachments.registerReadOnlyImage(realImg, st.size, path.basename(realImg), {
+              const stored = this.attachments.registerReadOnlyMedia(realFile, st.size, path.basename(realFile), {
                 workspacePath: state.cwd,
                 sessionId: state.sessionId,
+                declaredMimeType: item.mimeType,
               });
               if (!stored) continue;
 
               const alreadyAttached = targetMsg.blocks.some(
-                (b) => b.kind === 'image' && b.attachmentId === stored.attachmentId
+                (b) => (b.kind === 'image' || b.kind === 'file') && b.attachmentId === stored.attachmentId
               );
               if (!alreadyAttached) {
-                targetMsg.blocks.push({
-                  id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-                  kind: 'image',
-                  mimeType: stored.mimeType,
-                  attachmentId: stored.attachmentId,
-                  name: stored.name,
-                  size: stored.size,
-                });
+                if (stored.kind === 'image') {
+                  targetMsg.blocks.push({
+                    id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+                    kind: 'image',
+                    mimeType: stored.mimeType,
+                    attachmentId: stored.attachmentId,
+                    name: stored.name,
+                    size: stored.size,
+                  });
+                } else {
+                  targetMsg.blocks.push({
+                    id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+                    kind: 'file',
+                    attachmentId: stored.attachmentId,
+                    name: stored.name,
+                    mimeType: stored.mimeType,
+                    size: stored.size,
+                    isText: false,
+                  });
+                }
               }
             } catch {
-              // Skip missing or inaccessible image files gracefully
+              // Skip missing or inaccessible uploaded media files gracefully
             }
           }
         }
         return;
       }
     } catch {
-      // Never fail session load due to optional historical image hydration
+      // Never fail session load due to optional historical media hydration
     }
   }
 
@@ -4435,6 +4600,22 @@ export class SessionManager {
         }
       }
 
+      if (matchIdx === -1) {
+        const reqStripped = stripTrailingSlashTags(reqNorm);
+        if (reqStripped && reqStripped !== reqNorm) {
+          let bestStrippedDist = Number.POSITIVE_INFINITY;
+          for (let i = cursor; i < userPositions.length; i++) {
+            if (userTexts[i] === reqStripped) {
+              const dist = Math.abs(i - rec.userTurnIndex);
+              if (dist < bestStrippedDist) {
+                bestStrippedDist = dist;
+                matchIdx = i;
+              }
+            }
+          }
+        }
+      }
+
       if (matchIdx === -1 && reqNorm.length >= 24) {
         const reqPrefix = reqNorm.slice(0, 80);
         for (let i = cursor; i < userPositions.length; i++) {
@@ -4528,31 +4709,184 @@ export class SessionManager {
     turnIndexToUserMsgId: ReadonlyMap<number, string>
   ): void {
     const existingIds = new Set(state.messages.map((m) => m.id));
+    const exactTurnGroups = new Map<string, TranscriptCheckpointRecord[]>();
+    const standaloneOps: Array<
+      | { kind: 'fallback'; anchorUserMsgId: string; cp: TranscriptCheckpointRecord }
+      | { kind: 'unmatched'; cp: TranscriptCheckpointRecord }
+    > = [];
+
     for (const cp of checkpoints) {
-      const msg = buildCompactionMessage(cp);
-      if (existingIds.has(msg.id)) continue;
-      existingIds.add(msg.id);
+      const msgId = `msg_compact_${cp.stepIndex}`;
+      if (existingIds.has(msgId)) continue;
+      existingIds.add(msgId);
 
       let anchorUserMsgId: string | undefined;
+      let matchedTurnIdx = -1;
       for (let t = cp.afterUserTurnIndex; t >= 0; t -= 1) {
         const hit = turnIndexToUserMsgId.get(t);
         if (hit) {
           anchorUserMsgId = hit;
+          matchedTurnIdx = t;
           break;
         }
       }
-      if (anchorUserMsgId) {
-        const anchorIdx = state.messages.findIndex((m) => m.id === anchorUserMsgId);
+
+      if (anchorUserMsgId && matchedTurnIdx === cp.afterUserTurnIndex) {
+        let group = exactTurnGroups.get(anchorUserMsgId);
+        if (!group) {
+          group = [];
+          exactTurnGroups.set(anchorUserMsgId, group);
+        }
+        group.push(cp);
+      } else if (anchorUserMsgId) {
+        standaloneOps.push({ kind: 'fallback', anchorUserMsgId, cp });
+      } else {
+        standaloneOps.push({ kind: 'unmatched', cp });
+      }
+    }
+
+    // 1) Place exact-turn checkpoints first so mid-turn auto-compactions split the turn's replayed assistant reply
+    for (const [anchorUserMsgId, turnCps] of exactTurnGroups.entries()) {
+      const anchorIdx = state.messages.findIndex((m) => m.id === anchorUserMsgId);
+      if (anchorIdx < 0) {
+        for (const cp of turnCps) {
+          state.messages.push(buildCompactionMessage(cp));
+        }
+        continue;
+      }
+
+      let turnEndIdx = anchorIdx + 1;
+      while (turnEndIdx < state.messages.length && state.messages[turnEndIdx].role !== 'user') {
+        turnEndIdx += 1;
+      }
+
+      let assistantIdx = -1;
+      for (let i = turnEndIdx - 1; i > anchorIdx; i -= 1) {
+        if (state.messages[i].role === 'assistant') {
+          assistantIdx = i;
+          break;
+        }
+      }
+
+      if (assistantIdx < 0) {
+        // Pure /compact or turn with no assistant message: place right after user & existing system dividers
+        let insertIdx = anchorIdx + 1;
+        while (insertIdx < turnEndIdx && state.messages[insertIdx].role === 'system') {
+          insertIdx += 1;
+        }
+        state.messages.splice(insertIdx, 0, ...turnCps.map((cp) => buildCompactionMessage(cp)));
+        continue;
+      }
+
+      const preAssistantCps: TranscriptCheckpointRecord[] = [];
+      const midAssistantCps: TranscriptCheckpointRecord[] = [];
+      const postAssistantCps: TranscriptCheckpointRecord[] = [];
+      for (const cp of turnCps) {
+        const beforeTotal = totalBlockCounts(cp.turnBlocksBefore);
+        const afterTotal = totalBlockCounts(cp.turnBlocksAfter);
+        if (beforeTotal <= 0) {
+          preAssistantCps.push(cp);
+        } else if (afterTotal <= 0) {
+          postAssistantCps.push(cp);
+        } else {
+          midAssistantCps.push(cp);
+        }
+      }
+
+      const assistantMsg = state.messages[assistantIdx];
+      const blocks = assistantMsg.blocks;
+      const splitPoints = new Array<number>(midAssistantCps.length);
+      let endIdx = blocks.length;
+      for (let i = midAssistantCps.length - 1; i >= 0; i -= 1) {
+        const curAfter = midAssistantCps[i].turnBlocksAfter ?? emptyBlockCounts();
+        const nextAfter =
+          i + 1 < midAssistantCps.length
+            ? (midAssistantCps[i + 1].turnBlocksAfter ?? emptyBlockCounts())
+            : emptyBlockCounts();
+        const segmentQuota: TranscriptBlockCounts = {
+          tools: Math.max(0, curAfter.tools - nextAfter.tools),
+          thoughts: Math.max(0, curAfter.thoughts - nextAfter.thoughts),
+          texts: Math.max(0, curAfter.texts - nextAfter.texts),
+        };
+        const splitIdx = findReverseBlockSplitIndex(blocks, endIdx, segmentQuota);
+        splitPoints[i] = splitIdx;
+        endIdx = splitIdx;
+      }
+
+      const items: Array<
+        { kind: 'blocks'; blocks: ChatBlock[]; suffixKey: string } | { kind: 'system'; msg: ChatMessage }
+      > = [];
+      let cursorIdx = 0;
+      for (let i = 0; i < midAssistantCps.length; i += 1) {
+        const splitIdx = splitPoints[i];
+        if (splitIdx > cursorIdx) {
+          items.push({
+            kind: 'blocks',
+            blocks: blocks.slice(cursorIdx, splitIdx),
+            suffixKey: `pre${midAssistantCps[i].stepIndex}`,
+          });
+        }
+        items.push({ kind: 'system', msg: buildCompactionMessage(midAssistantCps[i]) });
+        cursorIdx = splitIdx;
+      }
+      if (cursorIdx < blocks.length) {
+        items.push({ kind: 'blocks', blocks: blocks.slice(cursorIdx), suffixKey: 'final' });
+      }
+
+      let blockItemCount = 0;
+      let lastBlockItemIdx = -1;
+      for (let i = 0; i < items.length; i += 1) {
+        if (items[i].kind === 'blocks') {
+          blockItemCount += 1;
+          lastBlockItemIdx = i;
+        }
+      }
+
+      const replacement: ChatMessage[] = preAssistantCps.map((cp) => buildCompactionMessage(cp));
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.kind === 'system') {
+          replacement.push(item.msg);
+        } else if (blockItemCount <= 1 || i === lastBlockItemIdx) {
+          // Keep turn-level metadata (completedAt, durationMs, waitMs, turnStatus, timingSource, acpMessageId) on the final segment
+          replacement.push({
+            ...assistantMsg,
+            blocks: item.blocks,
+          });
+        } else {
+          // Earlier split segments retain per-block hydrated timestamps but omit turn-final footer metadata
+          const nonFinalBlocks = item.blocks.map((blk) =>
+            blk.kind === 'text' && blk.isTurnFinal ? { ...blk, isTurnFinal: false } : blk
+          );
+          replacement.push({
+            id: `${assistantMsg.id}_${item.suffixKey}`,
+            role: 'assistant',
+            blocks: nonFinalBlocks,
+          });
+        }
+      }
+      for (const cp of postAssistantCps) {
+        replacement.push(buildCompactionMessage(cp));
+      }
+
+      state.messages.splice(assistantIdx, 1, ...replacement);
+    }
+
+    // 2) Place fallback (earlier-turn) and unmatched checkpoints without ever splitting an older turn's Q&A pair
+    for (const op of standaloneOps) {
+      const msg = buildCompactionMessage(op.cp);
+      if (op.kind === 'fallback') {
+        const anchorIdx = state.messages.findIndex((m) => m.id === op.anchorUserMsgId);
         if (anchorIdx >= 0) {
           let insertIdx = anchorIdx + 1;
-          while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
+          while (insertIdx < state.messages.length && state.messages[insertIdx].role !== 'user') {
             insertIdx += 1;
           }
           state.messages.splice(insertIdx, 0, msg);
           continue;
         }
       }
-      if (cp.afterUserTurnIndex < 0) {
+      if (op.cp.afterUserTurnIndex < 0) {
         let insertIdx = 0;
         while (insertIdx < state.messages.length && state.messages[insertIdx].role === 'system') {
           insertIdx += 1;
@@ -4606,7 +4940,25 @@ export class SessionManager {
     return true;
   }
 
-  private async detectAndEmitPostTurnCompaction(
+  private enqueueCompactionScan(
+    state: ManagedSessionState,
+    opts: {
+      fallbackUserMsgId: string | null;
+      turnDurationMs?: number;
+      compactDurationMs?: number;
+      cancelledOrErrored: boolean;
+      midTurn?: boolean;
+    }
+  ): Promise<void> {
+    const prev = state.compactScanChain ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.performCompactionScan(state, opts));
+    state.compactScanChain = next;
+    return next;
+  }
+
+  private detectAndEmitPostTurnCompaction(
     state: ManagedSessionState,
     opts: {
       fallbackUserMsgId: string;
@@ -4614,10 +4966,32 @@ export class SessionManager {
       cancelledOrErrored: boolean;
     }
   ): Promise<void> {
+    return this.enqueueCompactionScan(state, {
+      ...opts,
+      compactDurationMs: state.activeTurn?.compactDurationMs,
+      midTurn: false,
+    });
+  }
+
+  private async performCompactionScan(
+    state: ManagedSessionState,
+    opts: {
+      fallbackUserMsgId: string | null;
+      turnDurationMs?: number;
+      compactDurationMs?: number;
+      cancelledOrErrored: boolean;
+      midTurn?: boolean;
+    }
+  ): Promise<void> {
+    if (this.sessions.get(state.sessionId) !== state) return;
     const turn = state.activeTurn;
     const isManualCompact = Boolean(turn?.compactUserMessageId);
     const isPureManualCompact = Boolean(turn?.isPureManualCompact);
-    const anchorUserMsgId = turn?.compactUserMessageId || turn?.userMessageIds[0] || opts.fallbackUserMsgId;
+    const isMidTurn = Boolean(opts.midTurn);
+    const anchorUserMsgId =
+      isMidTurn && !isManualCompact
+        ? null
+        : turn?.compactUserMessageId || turn?.userMessageIds[0] || opts.fallbackUserMsgId;
     const hasAssistantReply = Boolean(
       turn?.assistantMessageIds.some((id) => {
         const m = state.messages.find((x) => x.id === id);
@@ -4700,26 +5074,38 @@ export class SessionManager {
             continue;
           }
         }
-        const includeDuration = isPureManualCompact && !hasAssistantReply && typeof opts.turnDurationMs === 'number';
+        const cpHasPriorAssistantBlocks = totalBlockCounts(cp.turnBlocksBefore) > 0;
+        const isOpeningManualCp = isManualCompact && !cpHasPriorAssistantBlocks;
+        const effectiveDurationMs = isOpeningManualCp
+          ? typeof opts.compactDurationMs === 'number'
+            ? opts.compactDurationMs
+            : isPureManualCompact && !hasAssistantReply && typeof opts.turnDurationMs === 'number'
+              ? opts.turnDurationMs
+              : undefined
+          : undefined;
+        const effectiveAfterTokens =
+          cp.afterTokens ??
+          (turn?.hadUsageUpdate && state.usage && state.usage.used > 0 ? state.usage.used : undefined);
         const info: CompactionInfo = {
           stepIndex: cp.stepIndex,
-          trigger: isManualCompact ? 'manual' : cp.trigger,
+          trigger: isOpeningManualCp ? 'manual' : cp.trigger,
           ...(cp.stepsSummarized !== undefined ? { stepsSummarized: cp.stepsSummarized } : {}),
           ...(cp.beforeTokens !== undefined ? { beforeTokens: cp.beforeTokens } : {}),
           ...(cp.summaryTokens !== undefined ? { summaryTokens: cp.summaryTokens } : {}),
-          ...(cp.afterTokens !== undefined ? { afterTokens: cp.afterTokens } : {}),
-          ...(includeDuration ? { durationMs: opts.turnDurationMs } : {}),
+          ...(effectiveAfterTokens !== undefined ? { afterTokens: effectiveAfterTokens } : {}),
+          ...(effectiveDurationMs !== undefined ? { durationMs: effectiveDurationMs } : {}),
           ...(cp.timestamp ? { timestamp: cp.timestamp } : {}),
         };
+        const effectiveAnchorId = cpHasPriorAssistantBlocks ? null : anchorUserMsgId;
         const msg = buildCompactionMessageFromInfo(info, `msg_compact_${cp.stepIndex}`, `blk_compact_${cp.stepIndex}`);
-        if (this.insertCompactionMessageInState(state, msg, anchorUserMsgId)) {
+        if (this.insertCompactionMessageInState(state, msg, effectiveAnchorId)) {
           emittedAny = true;
         }
       }
       if (emittedAny && (!hasAssistantReply || (!turn?.hadUsageUpdate && detected.trailingCompactPending))) {
         shouldMarkUsageStale = true;
       }
-    } else if (isPureManualCompact && !hasAssistantReply && !opts.cancelledOrErrored) {
+    } else if (!isMidTurn && isPureManualCompact && !hasAssistantReply && !opts.cancelledOrErrored && anchorUserMsgId) {
       // Fail-safe fallback when transcript.jsonl is unavailable or delayed beyond retry budget
       const nowIso = new Date().toISOString();
       const suffix = crypto.randomBytes(4).toString('hex');
@@ -5220,10 +5606,33 @@ function getUserMessageText(msg: ChatMessage): string {
   return normalizePromptText(parts.join('\n'));
 }
 
+function normalizeTranscriptMediaUri(rawUri: string): string {
+  const trimmed = rawUri.trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      let decoded = decodeURIComponent(parsed.pathname);
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:\//.test(decoded)) {
+        decoded = decoded.slice(1);
+      }
+      return toNativePath(decoded);
+    } catch {
+      return '';
+    }
+  }
+  return toNativePath(trimmed);
+}
+
+interface TranscriptMediaItem {
+  uri: string;
+  mimeType?: string;
+}
+
 async function extractTranscriptImageRecords(
   transcriptPath: string
-): Promise<Array<{ requestText: string; imagePaths: string[]; userTurnIndex: number }>> {
-  const out: Array<{ requestText: string; imagePaths: string[]; userTurnIndex: number }> = [];
+): Promise<Array<{ requestText: string; mediaItems: TranscriptMediaItem[]; userTurnIndex: number }>> {
+  const out: Array<{ requestText: string; mediaItems: TranscriptMediaItem[]; userTurnIndex: number }> = [];
   const stream = fs.createReadStream(transcriptPath, { encoding: 'utf8' });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   let seenUserTurns = 0;
@@ -5231,36 +5640,75 @@ async function extractTranscriptImageRecords(
     for await (const line of rl) {
       // Fast substring pre-filter skips 99%+ of non-user lines without JSON.parse
       if (!line.includes('"USER_INPUT"')) continue;
-      let parsed: { type?: string; content?: string };
+      let parsed: {
+        type?: string;
+        source?: string;
+        content?: string;
+        media?: Array<{ uri?: unknown; mime_type?: unknown; mimeType?: unknown }>;
+      };
       try {
-        parsed = JSON.parse(line) as { type?: string; content?: string };
+        parsed = JSON.parse(line) as typeof parsed;
       } catch {
         continue;
       }
       if (parsed.type !== 'USER_INPUT' || typeof parsed.content !== 'string') continue;
 
       const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
+      const isExplicit = parsed.source === 'USER_EXPLICIT' || hasRequestTag;
       const turnIdx = seenUserTurns;
-      if (hasRequestTag) {
+      if (isExplicit) {
         seenUserTurns += 1;
       }
-      if (!parsed.content.includes('.user_uploaded')) continue;
 
-      const metaMatch = parsed.content.match(
-        /The user has uploaded \d+ image\(s\):\r?\n([\s\S]*?)(?:\r?\nYou can embed|\r?\n<\/ADDITIONAL_METADATA>|$)/
-      );
-      if (!metaMatch) continue;
+      const mediaItems: TranscriptMediaItem[] = [];
+      const seenKeys = new Set<string>();
+      const pushMedia = (uri: string, mimeType?: string) => {
+        const nativePath = normalizeTranscriptMediaUri(uri);
+        if (!nativePath || !nativePath.replace(/\\/g, '/').includes('.user_uploaded/')) return;
+        const key = process.platform === 'win32' ? nativePath.toLowerCase() : nativePath;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        mediaItems.push({ uri, ...(mimeType ? { mimeType } : {}) });
+      };
 
-      const imagePaths = metaMatch[1]
-        .split(/\r?\n/)
-        .map((s) => s.replace(/^-\s*/, '').trim())
-        .filter((s) => s.length > 0 && s.includes('.user_uploaded'));
-      if (imagePaths.length === 0) continue;
+      // Primary source: structured `USER_INPUT.media` array (covers image, audio, video, and PDF)
+      if (Array.isArray(parsed.media)) {
+        for (const entry of parsed.media) {
+          if (!entry || typeof entry !== 'object') continue;
+          const rawUri = typeof entry.uri === 'string' ? entry.uri.trim() : '';
+          if (!rawUri) continue;
+          const rawMime =
+            typeof entry.mime_type === 'string'
+              ? entry.mime_type.trim()
+              : typeof entry.mimeType === 'string'
+                ? entry.mimeType.trim()
+                : undefined;
+          pushMedia(rawUri, rawMime || undefined);
+        }
+      }
+
+      // Backward-compatible fallback: legacy `<ADDITIONAL_METADATA>` uploaded image path list
+      if (parsed.content.includes('.user_uploaded')) {
+        const metaMatch = parsed.content.match(
+          /The user has uploaded \d+ image\(s\):\r?\n([\s\S]*?)(?:\r?\nYou can embed|\r?\n<\/ADDITIONAL_METADATA>|$)/
+        );
+        if (metaMatch) {
+          const legacyPaths = metaMatch[1]
+            .split(/\r?\n/)
+            .map((s) => s.replace(/^-\s*/, '').trim())
+            .filter((s) => s.length > 0 && s.includes('.user_uploaded'));
+          for (const p of legacyPaths) {
+            pushMedia(p);
+          }
+        }
+      }
+
+      if (mediaItems.length === 0) continue;
 
       const reqMatch = parsed.content.match(/<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/);
       out.push({
         requestText: reqMatch ? reqMatch[1] : '',
-        imagePaths,
+        mediaItems,
         userTurnIndex: turnIdx,
       });
     }
@@ -5288,6 +5736,10 @@ export interface TranscriptCheckpointRecord {
   summaryTokens?: number;
   afterTokens?: number;
   timestamp?: string;
+  /** Assistant block counts emitted in the same user turn BEFORE this checkpoint. */
+  turnBlocksBefore?: TranscriptBlockCounts;
+  /** Assistant block counts emitted in the same user turn AFTER this checkpoint (up to turn end). */
+  turnBlocksAfter?: TranscriptBlockCounts;
 }
 
 export interface TranscriptExtractionResult {
@@ -5303,6 +5755,18 @@ export function isCompactCommandText(text: string): boolean {
 
 export function isPureCompactCommandText(text: string): boolean {
   return /^\s*\/compact\s*$/i.test(text);
+}
+
+function stripTrailingSlashTags(text: string): string {
+  return text.replace(/(?:\s*\/[a-z0-9_-]+)+$/i, '').trim();
+}
+
+function shouldStartNewReplayUserForMedia(state: ManagedSessionState): boolean {
+  if (!state.isReplaying) return false;
+  const last = state.messages[state.messages.length - 1];
+  if (!last || last.role !== 'user' || last.blocks.length === 0) return false;
+  if (!last.blocks.every((b) => b.kind === 'text')) return false;
+  return isPureCompactCommandText(getUserMessageText(last));
 }
 
 function buildCompactionMessageFromInfo(
@@ -5407,6 +5871,71 @@ function parseNonNegInt(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
 }
 
+function emptyBlockCounts(): TranscriptBlockCounts {
+  return { tools: 0, thoughts: 0, texts: 0 };
+}
+
+function cloneBlockCounts(counts?: Partial<TranscriptBlockCounts> | null): TranscriptBlockCounts {
+  return {
+    tools: parseNonNegInt(counts?.tools),
+    thoughts: parseNonNegInt(counts?.thoughts),
+    texts: parseNonNegInt(counts?.texts),
+  };
+}
+
+function totalBlockCounts(counts?: TranscriptBlockCounts | null): number {
+  if (!counts) return 0;
+  return counts.tools + counts.thoughts + counts.texts;
+}
+
+function addBlockCounts(target: TranscriptBlockCounts, delta: TranscriptBlockCounts): void {
+  target.tools += delta.tools;
+  target.thoughts += delta.thoughts;
+  target.texts += delta.texts;
+}
+
+/**
+ * Walks backward from `endIdx` across an assistant message's blocks using per-kind tail quotas
+ * (`tools`, `thoughts`, `texts`). Stops immediately upon encountering a block whose kind already
+ * has zero remaining quota so dropped/merged blocks never bleed across the checkpoint boundary.
+ */
+export function findReverseBlockSplitIndex(
+  blocks: readonly ChatBlock[],
+  endIdx: number,
+  afterQuota: TranscriptBlockCounts
+): number {
+  let remTools = parseNonNegInt(afterQuota.tools);
+  let remThoughts = parseNonNegInt(afterQuota.thoughts);
+  let remTexts = parseNonNegInt(afterQuota.texts);
+  let splitIdx = Math.max(0, Math.min(blocks.length, endIdx));
+  let probe = splitIdx;
+
+  while (probe > 0 && (remTools > 0 || remThoughts > 0 || remTexts > 0)) {
+    const blk = blocks[probe - 1];
+    if (blk.kind === 'tool') {
+      if (remTools <= 0) break;
+      remTools -= 1;
+      probe -= 1;
+      splitIdx = probe;
+    } else if (blk.kind === 'thought') {
+      if (remThoughts <= 0) break;
+      remThoughts -= 1;
+      probe -= 1;
+      splitIdx = probe;
+    } else if (blk.kind === 'text') {
+      if (remTexts <= 0) break;
+      remTexts -= 1;
+      probe -= 1;
+      splitIdx = probe;
+    } else {
+      // Non-counted block (e.g. in-place `plan`): only pull across split if an earlier counted block also belongs to `after`
+      probe -= 1;
+    }
+  }
+
+  return splitIdx;
+}
+
 function parseTranscriptLines(
   lines: readonly string[],
   initialCursor?: Partial<TranscriptTailCursor> | null
@@ -5423,6 +5952,8 @@ function parseTranscriptLines(
   let lastUserWasCompact = initialCursor?.lastUserWasCompact ?? false;
   let hadPlannerSinceLastUser = initialCursor?.hadPlannerSinceLastUser ?? false;
   let lastCheckpointStepIndex = initialCursor?.lastCheckpointStepIndex ?? null;
+  let turnBlocksSinceLastUser = cloneBlockCounts(initialCursor?.turnBlocksSinceLastUser);
+  let currentTurnCheckpoints: TranscriptCheckpointRecord[] = [];
   let pendingCheckpoint: TranscriptCheckpointRecord | null = null;
   let trailingCompactPending = false;
   let current: TranscriptTimingRecord | null = null;
@@ -5442,6 +5973,8 @@ function parseTranscriptLines(
       step_index?: unknown;
       created_at?: string;
       content?: string;
+      thinking?: string;
+      tool_calls?: unknown[];
       input_tokens?: unknown;
       cache_read_tokens?: unknown;
       output_tokens?: unknown;
@@ -5463,6 +5996,8 @@ function parseTranscriptLines(
       const requestText = normalizePromptText(reqMatch ? reqMatch[1] : parsed.content);
       lastUserWasCompact = isCompactCommandText(requestText);
       hadPlannerSinceLastUser = false;
+      turnBlocksSinceLastUser = emptyBlockCounts();
+      currentTurnCheckpoints = [];
       if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
         current = null;
         continue;
@@ -5495,13 +6030,28 @@ function parseTranscriptLines(
         ...(beforeSum > 0 ? { beforeTokens: beforeSum } : {}),
         ...(summaryTokens > 0 ? { summaryTokens } : {}),
         ...(timestamp ? { timestamp } : {}),
+        turnBlocksBefore: cloneBlockCounts(turnBlocksSinceLastUser),
+        turnBlocksAfter: emptyBlockCounts(),
       };
       checkpoints.push(cp);
+      currentTurnCheckpoints.push(cp);
       pendingCheckpoint = cp;
       trailingCompactPending = true;
       lastCheckpointStepIndex = stepIndex;
     } else if (parsed.type === 'PLANNER_RESPONSE') {
       hadPlannerSinceLastUser = true;
+      const plannerDelta: TranscriptBlockCounts = {
+        tools: Array.isArray(parsed.tool_calls) ? parsed.tool_calls.length : 0,
+        thoughts: typeof parsed.thinking === 'string' && parsed.thinking.trim().length > 0 ? 1 : 0,
+        texts: typeof parsed.content === 'string' && parsed.content.trim().length > 0 ? 1 : 0,
+      };
+      addBlockCounts(turnBlocksSinceLastUser, plannerDelta);
+      for (const cp of currentTurnCheckpoints) {
+        if (!cp.turnBlocksAfter) {
+          cp.turnBlocksAfter = emptyBlockCounts();
+        }
+        addBlockCounts(cp.turnBlocksAfter, plannerDelta);
+      }
       if (pendingCheckpoint) {
         const afterSum = parseNonNegInt(parsed.input_tokens) + parseNonNegInt(parsed.cache_read_tokens);
         if (afterSum > 0) {
@@ -5529,6 +6079,7 @@ function parseTranscriptLines(
       hadPlannerSinceLastUser,
       seenUserTurns,
       lastUserTurnIndex,
+      turnBlocksSinceLastUser: cloneBlockCounts(turnBlocksSinceLastUser),
     },
   };
 }

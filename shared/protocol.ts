@@ -40,6 +40,82 @@ export interface FilePreviewRequest {
   };
 }
 
+export type WorkspaceMediaKind = 'audio' | 'video' | 'pdf';
+
+export const WORKSPACE_MEDIA_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/opus',
+  '.weba': 'audio/webm',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
+  '.pdf': 'application/pdf',
+};
+
+export const SAFE_INLINE_MEDIA_MIMES: ReadonlySet<string> = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/flac',
+  'audio/x-flac',
+  'audio/opus',
+  'audio/webm',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/ogg',
+  'application/pdf',
+]);
+
+export function getWorkspaceMediaMimeByExt(rawPath: string | undefined): string | null {
+  if (!rawPath) return null;
+  const cleaned = rawPath.trim().replace(/\\/g, '/');
+  const lastSegment = cleaned.split('/').pop() || '';
+  const dotIdx = lastSegment.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const ext = lastSegment.slice(dotIdx).toLowerCase();
+  return WORKSPACE_MEDIA_MIME_BY_EXT[ext] ?? null;
+}
+
+export function isSafeInlineMediaMime(rawMime: string | undefined): boolean {
+  if (!rawMime || typeof rawMime !== 'string') return false;
+  const base = rawMime.split(';')[0]?.trim().toLowerCase() || '';
+  return SAFE_INLINE_MEDIA_MIMES.has(base);
+}
+
+export function classifyMediaKind(
+  rawMime?: string | null,
+  fileName?: string | null
+): WorkspaceMediaKind | null {
+  const base = typeof rawMime === 'string' ? rawMime.split(';')[0]?.trim().toLowerCase() || '' : '';
+  if (base && base !== 'application/octet-stream') {
+    if (!SAFE_INLINE_MEDIA_MIMES.has(base)) return null;
+    if (base === 'application/pdf') return 'pdf';
+    if (base.startsWith('audio/')) return 'audio';
+    if (base.startsWith('video/')) return 'video';
+    return null;
+  }
+  const byExt = getWorkspaceMediaMimeByExt(fileName || undefined);
+  if (!byExt) return null;
+  if (byExt === 'application/pdf') return 'pdf';
+  if (byExt.startsWith('audio/')) return 'audio';
+  if (byExt.startsWith('video/')) return 'video';
+  return null;
+}
+
 export interface WorkspaceTreeEntry {
   name: string;
   /** Workspace-relative POSIX path, e.g. "src/components/App.tsx" */
@@ -51,6 +127,8 @@ export interface WorkspaceTreeEntry {
   ignored?: boolean;
   /** True when the file is a previewable workspace image */
   isImage?: boolean;
+  /** Set when the file is a previewable workspace audio, video, or PDF file */
+  mediaKind?: WorkspaceMediaKind;
 }
 
 export interface WorkspaceTreeResponse {

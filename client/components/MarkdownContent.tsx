@@ -109,7 +109,7 @@ function MarkdownImage({
   height?: string | number;
   baseFilePath?: string;
   workspaceCwd?: string;
-  onPreviewImage?: (target: ImagePreviewTarget) => void;
+  onPreviewImage?: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }) {
   const [loadFailed, setLoadFailed] = useState(false);
 
@@ -187,7 +187,15 @@ function MarkdownImage({
       onClick={(e) => {
         if (!canLightbox || !onPreviewImage) return;
         if (e.currentTarget.closest('a')) return;
-        onPreviewImage({ src: localImage.url, name: alt || localImage.displayName });
+        onPreviewImage(
+          {
+            kind: 'image',
+            src: localImage.url,
+            name: alt || localImage.displayName,
+            copyPath: localImage.displayName,
+          },
+          e.currentTarget
+        );
       }}
       style={{
         ...(cssWidth ? { width: cssWidth } : {}),
@@ -211,7 +219,7 @@ function MarkdownPicture({
   node?: HastElementNode;
   baseFilePath?: string;
   workspaceCwd?: string;
-  onPreviewImage?: (target: ImagePreviewTarget) => void;
+  onPreviewImage?: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }) {
   const isDark = useDocumentDark();
   const childElements = ((node?.children || []) as HastNode[]).filter(
@@ -265,7 +273,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({
   baseFilePath?: string;
   workspaceCwd?: string;
   allowSafeHtml?: boolean;
-  onPreviewImage?: (target: ImagePreviewTarget) => void;
+  onPreviewImage?: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
 }) {
   return (
     <ReactMarkdown

@@ -17,6 +17,7 @@ import {
   type UsageSummary,
 } from '@shared/protocol';
 import { ApiError, ReconnectingWsClient, api } from '../lib/api';
+import { clearPdfBytesCache } from '../lib/pdfCache';
 import {
   DESKTOP_NOTIFICATION_STORAGE_KEY,
   parseDesktopNotificationEnabled,
@@ -1169,6 +1170,7 @@ export function useAgyWebUI() {
   // Bootstrap + WebSocket lifecycle when authenticated
   useEffect(() => {
     if (!authenticated) {
+      clearPdfBytesCache();
       openRequestIdRef.current += 1;
       sessionsReqIdRef.current += 1;
       setSessionLoadingSync(false);

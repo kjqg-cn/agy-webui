@@ -37,6 +37,7 @@ import {
   computeCenteredScrollLeft,
   computeComposerPopoverMaxHeight,
   computeMessageJumpScrollTop,
+  detectNewTailUserMessage,
   resolveNextChatPinnedState,
   resolvePrependScrollAction,
 } from '../client/lib/chatScroll.js';
@@ -53,6 +54,20 @@ import {
   stepComposerHistory,
 } from '../client/lib/composerKeys.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
+import {
+  canRenderInlinePdfIframe,
+  clampImagePanOffset,
+  computeAnchoredZoom,
+  computeImageFitDimensions,
+  stepImageZoom,
+} from '../client/lib/mediaPreview.js';
+import {
+  clearPdfBytesCache,
+  fetchPdfBytesWithCache,
+  pdfByteCache,
+  PdfByteCache,
+  toRawPdfFetchUrl,
+} from '../client/lib/pdfCache.js';
 import {
   parseShieldsBadge,
   rehypeSafeHtml,
@@ -197,11 +212,19 @@ import {
   writeCachedAppearanceConfig,
   type AppearanceSyncHost,
 } from '../client/lib/theme.js';
-import { extractTurnChangedFiles, isCompletedMutatingTool } from '../client/lib/turnChanges.js';
+import {
+  collectTurnChangedFilesByMessageId,
+  extractTurnChangedFiles,
+  isCompletedMutatingTool,
+  resolveAssistantTurnChangeBuckets,
+} from '../client/lib/turnChanges.js';
 import {
   cloneAppearanceConfig,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_PROMPT_SNIPPETS,
+  classifyMediaKind,
+  getWorkspaceMediaMimeByExt,
+  isSafeInlineMediaMime,
   MAX_CUSTOM_CSS_BYTES,
   MAX_PROMPT_SNIPPETS,
   MAX_PROMPT_SNIPPETS_IMPORT_BYTES,
@@ -222,6 +245,7 @@ import {
   AppearanceStore,
   AppearanceStoreError,
 } from '../server/appearance-store.js';
+import { AttachmentStore } from '../server/attachment-store.js';
 import {
   AuthService,
   formatClientLogMeta,
@@ -261,7 +285,7 @@ import {
   parseSkillsResult,
   splitInlineCodeSegments,
 } from '../client/lib/infoParsers.js';
-import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js';
+import { createApiRouter, parseSingleByteRange, sanitizeSettingsForDisplay } from '../server/routes.js';
 import { applyAcpSessionUpdate, SessionManager } from '../server/session-manager.js';
 import {
   SNIPPETS_FILE_NAME,
@@ -2811,6 +2835,58 @@ test('R28-02: resolvePrependScrollAction honors live pin intent after sending a 
     }),
     { kind: 'preserve_position', nextScrollTop: 1520 }
   );
+
+  // 5. detectNewTailUserMessage must NEVER mistake a top-prepended historical user message
+  //    for a newly sent prompt when the previous slice contained zero user messages (e.g. [system, assistant])
+  assert.deepEqual(
+    detectNewTailUserMessage({
+      messages: [
+        { id: 'old_u_1', role: 'user' },
+        { id: 'old_a_1', role: 'assistant' },
+        { id: 'old_u_7675', role: 'user' },
+        { id: 'msg_compact_7678', role: 'system' },
+        { id: 'tail_a_7758', role: 'assistant' },
+      ],
+      prevTailUserId: null,
+      isDetachedWindow: false,
+      wasDetachedWindow: false,
+      prependBoundaryMessageId: 'msg_compact_7678',
+    }),
+    { tailUserId: 'old_u_7675', hasNewUserMessage: false }
+  );
+
+  // 6. Still detects a genuine newly sent user message appended AFTER the prepend anchor in the same render
+  assert.deepEqual(
+    detectNewTailUserMessage({
+      messages: [
+        { id: 'old_u_7675', role: 'user' },
+        { id: 'msg_compact_7678', role: 'system' },
+        { id: 'tail_a_7758', role: 'assistant' },
+        { id: 'live_u_new', role: 'user' },
+      ],
+      prevTailUserId: null,
+      isDetachedWindow: false,
+      wasDetachedWindow: false,
+      prependBoundaryMessageId: 'msg_compact_7678',
+    }),
+    { tailUserId: 'live_u_new', hasNewUserMessage: true }
+  );
+
+  // 7. Normal live user send (first message unchanged at index 0) triggers hasNewUserMessage
+  assert.deepEqual(
+    detectNewTailUserMessage({
+      messages: [
+        { id: 'u1', role: 'user' },
+        { id: 'a1', role: 'assistant' },
+        { id: 'u2', role: 'user' },
+      ],
+      prevTailUserId: 'u1',
+      isDetachedWindow: false,
+      wasDetachedWindow: false,
+      prependBoundaryMessageId: 'u1',
+    }),
+    { tailUserId: 'u2', hasNewUserMessage: true }
+  );
 });
 
 test('R29-01: Default Vite dev proxy preserves Host header so same-origin Cookie writes succeed while cross-origin writes stay blocked', async () => {
@@ -3572,6 +3648,62 @@ test('P1-3: extractTurnChangedFiles aggregates completed file mutations across t
       { displayPath: 'shared/protocol.ts', changeKind: 'modified', startLine: undefined },
       { displayPath: 'client/components/GitDrawer.tsx', changeKind: 'modified', startLine: undefined },
       { displayPath: 'README.old.md', changeKind: 'deleted', startLine: undefined },
+    ]
+  );
+
+  // Split assistant segments bridged by mid-turn compaction dividers consolidate once onto the turn's final assistant
+  const preBlocks = [
+    toolBlock('sp-1', { name: 'write_file', kind: 'write', rawInput: { Path: `${cwd}\\src\\a.ts` } }),
+    toolBlock('sp-2', { name: 'edit_file', kind: 'edit', rawInput: { Path: `${cwd}\\src\\shared.ts` } }),
+  ];
+  const midBlocks = [
+    toolBlock('sp-3', { name: 'edit_file', kind: 'edit', rawInput: { Path: `${cwd}\\src\\shared.ts` } }),
+  ];
+  const postBlocks = [
+    toolBlock('sp-4', { name: 'delete_file', kind: 'delete', rawInput: { Path: `${cwd}\\src\\b.ts` } }),
+    { id: 'txt-final', kind: 'text' as const, text: 'Done' },
+  ];
+  const turnMessages: ChatMessage[] = [
+    // Turn 1: 2-segment split where edits only happened BEFORE compaction
+    { id: 'u1', role: 'user', blocks: [{ id: 'u1b', kind: 'text', text: 'turn 1' }] },
+    { id: 'a1_pre', role: 'assistant', blocks: preBlocks },
+    { id: 'sys1', role: 'system', blocks: [{ id: 'c1', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+    { id: 'a1_final', role: 'assistant', blocks: [{ id: 't1', kind: 'text', text: 'summary only' }] },
+    // Turn 2: 3-segment split with overlapping edits before/mid/after compaction
+    { id: 'u2', role: 'user', blocks: [{ id: 'u2b', kind: 'text', text: 'turn 2' }] },
+    { id: 'a2_pre', role: 'assistant', blocks: preBlocks },
+    { id: 'sys2a', role: 'system', blocks: [{ id: 'c2a', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+    { id: 'a2_mid', role: 'assistant', blocks: midBlocks },
+    { id: 'sys2b', role: 'system', blocks: [{ id: 'c2b', kind: 'compaction', compaction: { trigger: 'auto' } }] },
+    { id: 'a2_final', role: 'assistant', blocks: postBlocks },
+  ];
+
+  // 2-segment split reuses exact preBlocks reference to preserve React.memo stability
+  const buckets = resolveAssistantTurnChangeBuckets(turnMessages);
+  assert.equal(buckets.get('a1_pre')?.suppress, true);
+  assert.equal(buckets.get('a1_final')?.suppress, false);
+  assert.equal(buckets.get('a1_final')?.priorBlocks, preBlocks);
+  assert.equal(buckets.get('a2_pre')?.suppress, true);
+  assert.equal(buckets.get('a2_mid')?.suppress, true);
+  assert.equal(buckets.get('a2_final')?.suppress, false);
+
+  const byMsgId = collectTurnChangedFilesByMessageId(turnMessages, cwd);
+  assert.equal(byMsgId.has('a1_pre'), false);
+  assert.deepEqual(
+    byMsgId.get('a1_final')?.map((f) => ({ displayPath: f.displayPath, changeKind: f.changeKind, editCount: f.editCount })),
+    [
+      { displayPath: 'src/a.ts', changeKind: 'created', editCount: 1 },
+      { displayPath: 'src/shared.ts', changeKind: 'modified', editCount: 1 },
+    ]
+  );
+  assert.equal(byMsgId.has('a2_pre'), false);
+  assert.equal(byMsgId.has('a2_mid'), false);
+  assert.deepEqual(
+    byMsgId.get('a2_final')?.map((f) => ({ displayPath: f.displayPath, changeKind: f.changeKind, editCount: f.editCount })),
+    [
+      { displayPath: 'src/a.ts', changeKind: 'created', editCount: 1 },
+      { displayPath: 'src/shared.ts', changeKind: 'modified', editCount: 2 },
+      { displayPath: 'src/b.ts', changeKind: 'deleted', editCount: 1 },
     ]
   );
 });
@@ -9578,4 +9710,606 @@ test('Compaction UI formatting, afterMessageId delta insertion, and CLI local sl
     { kind: 'unsupported' }
   );
   assert.deepEqual(resolvePlanToggleTarget(null), { kind: 'unsupported' });
+});
+
+test('P3-3: media classification, HTTP Range streaming (/api/workspaces/media & /api/attachments/:id), CSP/XSS guards, and file-tree mediaKind', async () => {
+  // 1) Media classification & MIME spoofing protection
+  assert.equal(classifyMediaKind('audio/mpeg', 'voice.mp3'), 'audio');
+  assert.equal(classifyMediaKind('video/mp4', 'demo.mp4'), 'video');
+  assert.equal(classifyMediaKind('application/pdf', 'spec.pdf'), 'pdf');
+  assert.equal(classifyMediaKind('application/octet-stream', 'clip.webm'), 'video');
+  assert.equal(classifyMediaKind(undefined, 'notes/spec.PDF'), 'pdf');
+  assert.equal(classifyMediaKind('text/html', 'evil.pdf'), null);
+  assert.equal(classifyMediaKind('image/svg+xml', 'evil.mp4'), null);
+  assert.equal(getWorkspaceMediaMimeByExt('index.html'), null);
+  assert.equal(getWorkspaceMediaMimeByExt('diagram.svg'), null);
+  assert.equal(isSafeInlineMediaMime('text/html'), false);
+  assert.equal(isSafeInlineMediaMime('image/svg+xml'), false);
+  assert.equal(isSafeInlineMediaMime('application/pdf; charset=binary'), true);
+
+  // 1b) Mobile / non-PDF-viewer browsers must not mount `<iframe src="...pdf">` (prevents Android block page & OEM download popups)
+  assert.equal(
+    canRenderInlinePdfIframe({
+      pdfViewerEnabled: true,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+      maxTouchPoints: 0,
+      coarsePointer: false,
+    }),
+    true
+  );
+  assert.equal(
+    canRenderInlinePdfIframe({
+      pdfViewerEnabled: false,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/135.0.0.0',
+      maxTouchPoints: 0,
+      coarsePointer: false,
+    }),
+    false
+  );
+  assert.equal(
+    canRenderInlinePdfIframe({
+      pdfViewerEnabled: true,
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/135.0.0.0 Mobile Safari/537.36',
+      maxTouchPoints: 5,
+      coarsePointer: true,
+    }),
+    false
+  );
+  assert.equal(
+    canRenderInlinePdfIframe({
+      pdfViewerEnabled: true,
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      maxTouchPoints: 5,
+      coarsePointer: true,
+    }),
+    false
+  );
+  assert.equal(
+    canRenderInlinePdfIframe({
+      pdfViewerEnabled: true,
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+      maxTouchPoints: 5,
+      coarsePointer: true,
+    }),
+    false
+  );
+
+  // 2) RFC 9110 single byte range parsing (multi-range & unknown unit ignore Range -> 200 OK)
+  assert.deepEqual(parseSingleByteRange(undefined, 100), { kind: 'none' });
+  assert.deepEqual(parseSingleByteRange('bytes=0-9', 100), { kind: 'range', start: 0, end: 9 });
+  assert.deepEqual(parseSingleByteRange('bytes=90-', 100), { kind: 'range', start: 90, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=-10', 100), { kind: 'range', start: 90, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=50-999', 100), { kind: 'range', start: 50, end: 99 });
+  assert.deepEqual(parseSingleByteRange('bytes=0-1,2-3', 100), { kind: 'none' });
+  assert.deepEqual(parseSingleByteRange('items=0-5', 100), { kind: 'none' });
+  assert.deepEqual(parseSingleByteRange('bytes=10-5', 100), { kind: 'invalid' });
+  assert.deepEqual(parseSingleByteRange('bytes=100-', 100), { kind: 'invalid' });
+  assert.deepEqual(parseSingleByteRange('bytes=0-0', 0), { kind: 'invalid' });
+  assert.deepEqual(parseSingleByteRange('bytes=abc-def', 100), { kind: 'invalid' });
+
+  // 3) End-to-end HTTP route verification for /api/workspaces/media & /api/attachments/:id
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p33-'));
+  const wsDir = path.join(tmpRoot, 'ws');
+  const outsideDir = path.join(tmpRoot, 'outside');
+  const logDir = path.join(tmpRoot, 'logs');
+  const uploadsDir = path.join(tmpRoot, 'uploads');
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.mkdir(logDir, { recursive: true });
+
+  const mediaPayload = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  const pdfPayload = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
+  await fs.writeFile(path.join(wsDir, 'demo.mp4'), mediaPayload);
+  await fs.writeFile(path.join(wsDir, 'voice.mp3'), Buffer.from('ID3-audio-bytes'));
+  await fs.writeFile(path.join(wsDir, 'spec.pdf'), pdfPayload);
+  await fs.writeFile(path.join(wsDir, 'page.html'), '<script>alert(1)</script>');
+  await fs.writeFile(path.join(wsDir, 'vector.svg'), '<svg onload="alert(1)"/>');
+  await fs.writeFile(path.join(outsideDir, 'secret.mp4'), mediaPayload);
+  await fs.writeFile(path.join(logDir, 'extra.pdf'), pdfPayload);
+
+  const authToken = 'p33-media-test-token-0001';
+  const auth = new AuthService(authToken, 'off');
+  const cfg = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken,
+    authTokenFile: path.join(tmpRoot, '.token'),
+    allowedOrigins: [],
+    trustProxy: 'off' as const,
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+    agyBin: 'agy',
+    agySettingsPath: path.join(tmpRoot, 'no-settings.json'),
+    applyCliPermissions: true,
+    extraWorkspaces: [wsDir],
+    extraLogDirs: [logDir],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    sessionSizeWaitMs: 0,
+    sessionSizeRefreshWaitMs: 0,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit' as const,
+    projectRoot: wsDir,
+    runtimeRoot: wsDir,
+    childEnv: process.env,
+  } as unknown as ServerConfig;
+
+  const workspaces = new WorkspaceService(cfg);
+  const attachments = new AttachmentStore(uploadsDir);
+  const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'");
+    next();
+  });
+  app.use(createJsonGzipMiddleware());
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: cfg,
+      auth,
+      acp: { getStatus: () => ({ connected: true, serverName: 'mock', version: '1.6.1', stderrTail: [] }) } as unknown as AcpClient,
+      cli: {} as unknown as CliBridge,
+      workspaces,
+      sessions: {} as unknown as SessionManager,
+      attachments,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = { Authorization: `Bearer ${authToken}` };
+
+  try {
+    // Workspace tree tags mediaKind accurately
+    const tree = await workspaces.listWorkspaceTree(wsDir, '');
+    const byName = new Map(tree.entries.map((e) => [e.name, e]));
+    assert.equal(byName.get('demo.mp4')?.mediaKind, 'video');
+    assert.equal(byName.get('voice.mp3')?.mediaKind, 'audio');
+    assert.equal(byName.get('spec.pdf')?.mediaKind, 'pdf');
+    assert.equal(byName.get('page.html')?.mediaKind, undefined);
+    assert.equal(byName.get('vector.svg')?.isImage, true);
+    assert.equal(byName.get('vector.svg')?.mediaKind, undefined);
+
+    // Full 200 stream + Range 206 + Range 416 + multi-range/unknown-unit 200 fallback on /api/workspaces/media
+    const fullRes = await fetch(`${baseUrl}/api/workspaces/media?path=demo.mp4&cwd=${encodeURIComponent(wsDir)}`, {
+      headers,
+    });
+    assert.equal(fullRes.status, 200);
+    assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(fullRes.headers.get('content-type'), 'video/mp4');
+    assert.equal(fullRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(fullRes.headers.get('cache-control'), 'private, no-store');
+    assert.equal(fullRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(
+      fullRes.headers.get('content-security-policy'),
+      "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    );
+    assert.ok((fullRes.headers.get('content-disposition') || '').startsWith('inline;'));
+    assert.deepEqual(Buffer.from(await fullRes.arrayBuffer()), mediaPayload);
+
+    const videoDlRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=demo.mp4&cwd=${encodeURIComponent(wsDir)}&download=1`,
+      { headers }
+    );
+    assert.equal(videoDlRes.status, 200);
+    assert.equal(videoDlRes.headers.get('content-security-policy'), 'sandbox');
+    assert.ok((videoDlRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    const partialRes = await fetch(`${baseUrl}/api/workspaces/media?path=demo.mp4&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, Range: 'bytes=10-15' },
+    });
+    assert.equal(partialRes.status, 206);
+    assert.equal(partialRes.headers.get('content-range'), `bytes 10-15/${mediaPayload.length}`);
+    assert.equal(partialRes.headers.get('content-length'), '6');
+    assert.equal(await partialRes.text(), 'ABCDEF');
+
+    const multiRangeRes = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, Range: 'bytes=0-3, 10-15' },
+    });
+    assert.equal(multiRangeRes.status, 200);
+    assert.equal(multiRangeRes.headers.get('content-range'), null);
+    assert.deepEqual(Buffer.from(await multiRangeRes.arrayBuffer()), pdfPayload);
+
+    const unknownUnitRes = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, Range: 'items=0-5' },
+    });
+    assert.equal(unknownUnitRes.status, 200);
+    assert.deepEqual(Buffer.from(await unknownUnitRes.arrayBuffer()), pdfPayload);
+
+    const badRangeRes = await fetch(`${baseUrl}/api/workspaces/media?path=demo.mp4&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, Range: 'bytes=999-1005' },
+    });
+    assert.equal(badRangeRes.status, 416);
+    assert.equal(badRangeRes.headers.get('content-range'), `bytes */${mediaPayload.length}`);
+
+    // PDF inline allows same-origin iframe; ?download=1 forces sandbox + attachment
+    const pdfRes = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers,
+    });
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+    assert.equal(pdfRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.equal(pdfRes.headers.get('cache-control'), 'private, no-cache');
+    const pdfEtag = pdfRes.headers.get('etag');
+    assert.ok(pdfEtag && pdfEtag.startsWith('W/"'), 'inline PDF must emit weak ETag for 304 caching');
+    assert.equal(
+      pdfRes.headers.get('content-security-policy'),
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; object-src 'self'"
+    );
+    assert.ok((pdfRes.headers.get('content-disposition') || '').startsWith('inline;'));
+
+    // Matching If-None-Match returns 304 Not Modified (0 bytes body) WITH same-origin iframe headers intact
+    const pdf304Res = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, 'If-None-Match': pdfEtag! },
+    });
+    assert.equal(pdf304Res.status, 304);
+    assert.equal(pdf304Res.headers.get('etag'), pdfEtag);
+    assert.equal(pdf304Res.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.equal(
+      pdf304Res.headers.get('content-security-policy'),
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; object-src 'self'"
+    );
+    assert.equal((await pdf304Res.arrayBuffer()).byteLength, 0);
+
+    const pdfUnauth304Res = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { 'If-None-Match': pdfEtag! },
+    });
+    assert.equal(pdfUnauth304Res.status, 401);
+
+    // Modifying PDF on disk invalidates ETag and returns 200 OK with fresh bytes
+    const updatedPdfPayload = Buffer.concat([pdfPayload, Buffer.from('\n% updated\n')]);
+    await fs.writeFile(path.join(wsDir, 'spec.pdf'), updatedPdfPayload);
+    const pdfRefreshedRes = await fetch(`${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}`, {
+      headers: { ...headers, 'If-None-Match': pdfEtag! },
+    });
+    assert.equal(pdfRefreshedRes.status, 200);
+    assert.notEqual(pdfRefreshedRes.headers.get('etag'), pdfEtag);
+    assert.deepEqual(Buffer.from(await pdfRefreshedRes.arrayBuffer()), updatedPdfPayload);
+
+    // PdfByteCache LRU eviction, ETag storage, oversized replacement eviction, defensive copy isolation, and clear()
+    const cache = new PdfByteCache({ maxEntries: 2, maxTotalBytes: 2048 });
+    const srcA = new Uint8Array([1, 2, 3, 4]);
+    const srcB = new Uint8Array([5, 6, 7, 8]);
+    const srcC = new Uint8Array([9, 10, 11, 12]);
+    assert.equal(cache.set('/api/attachments/a', srcA, 'W/"4-100"'), true);
+    assert.equal(cache.set('/api/attachments/b', srcB, 'W/"4-200"'), true);
+    const entryA = cache.getEntry('/api/attachments/a');
+    assert.deepEqual(entryA?.data, srcA);
+    assert.equal(entryA?.etag, 'W/"4-100"');
+    // Mutating returned copy must not corrupt cached entry (protects against worker buffer transfer)
+    entryA!.data[0] = 99;
+    assert.deepEqual(cache.get('/api/attachments/a'), new Uint8Array([1, 2, 3, 4]));
+    // Adding third entry evicts LRU ('/api/attachments/b', since 'a' was just refreshed)
+    assert.equal(cache.set('/api/attachments/c', srcC, 'W/"4-300"'), true);
+    assert.equal(cache.get('/api/attachments/b'), null);
+    assert.deepEqual(cache.get('/api/attachments/a'), srcA);
+    assert.deepEqual(cache.get('/api/attachments/c'), srcC);
+    // Replacing an existing key with an oversized payload must evict the stale entry instead of keeping it
+    assert.equal(cache.set('/api/attachments/a', new Uint8Array(4096), 'W/"4096-400"'), false);
+    assert.equal(cache.get('/api/attachments/a'), null);
+    cache.clear();
+    assert.equal(cache.stats().count, 0);
+    assert.equal(cache.stats().totalBytes, 0);
+
+    // P2-02: ?raw=1 raw binary PDF fetch mode avoids Content-Disposition/application/pdf hijacking while keeping CSP sandbox + ETag/304
+    assert.equal(toRawPdfFetchUrl('/api/attachments/abc'), '/api/attachments/abc?raw=1');
+    assert.equal(
+      toRawPdfFetchUrl('/api/workspaces/media?path=spec.pdf&cwd=D%3A%5Cws'),
+      '/api/workspaces/media?path=spec.pdf&cwd=D%3A%5Cws&raw=1'
+    );
+    assert.equal(toRawPdfFetchUrl('blob:http://127.0.0.1:3080/pdf-1'), 'blob:http://127.0.0.1:3080/pdf-1');
+    assert.equal(
+      toRawPdfFetchUrl('/api/workspaces/media?path=spec.pdf&download=1'),
+      '/api/workspaces/media?path=spec.pdf&download=1'
+    );
+
+    const rawPdfRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}&raw=1`,
+      { headers }
+    );
+    assert.equal(rawPdfRes.status, 200);
+    assert.equal(rawPdfRes.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(rawPdfRes.headers.get('content-disposition'), null);
+    assert.equal(rawPdfRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(rawPdfRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(rawPdfRes.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(rawPdfRes.headers.get('cache-control'), 'private, no-cache');
+    const rawPdfEtag = rawPdfRes.headers.get('etag');
+    assert.ok(rawPdfEtag && rawPdfEtag.startsWith('W/"'));
+    assert.deepEqual(Buffer.from(await rawPdfRes.arrayBuffer()), updatedPdfPayload);
+
+    const rawPdf304Res = await fetch(
+      `${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}&raw=1`,
+      { headers: { ...headers, 'If-None-Match': rawPdfEtag! } }
+    );
+    assert.equal(rawPdf304Res.status, 304);
+    assert.equal(rawPdf304Res.headers.get('x-frame-options'), 'DENY');
+    assert.equal(rawPdf304Res.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(rawPdf304Res.headers.get('etag'), rawPdfEtag);
+    assert.equal((await rawPdf304Res.arrayBuffer()).byteLength, 0);
+
+    // Explicit download=1 takes precedence over raw=1
+    const rawWithDlRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}&raw=1&download=1`,
+      { headers }
+    );
+    assert.equal(rawWithDlRes.status, 200);
+    assert.equal(rawWithDlRes.headers.get('content-type'), 'application/pdf');
+    assert.ok((rawWithDlRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    // /api/attachments/:id?raw=1 also serves sandboxed application/octet-stream without Content-Disposition
+    const pdfAtt = await attachments.saveBuffer(pdfPayload, 'report.pdf', 'application/pdf');
+    const rawAttRes = await fetch(`${baseUrl}/api/attachments/${pdfAtt.attachmentId}?raw=1`, { headers });
+    assert.equal(rawAttRes.status, 200);
+    assert.equal(rawAttRes.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(rawAttRes.headers.get('content-disposition'), null);
+    assert.equal(rawAttRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(rawAttRes.headers.get('content-security-policy'), 'sandbox');
+    const rawAttEtag = rawAttRes.headers.get('etag');
+    assert.ok(rawAttEtag && rawAttEtag.startsWith('W/"'));
+    assert.deepEqual(Buffer.from(await rawAttRes.arrayBuffer()), pdfPayload);
+
+    // P1-01 & P2-02: fetchPdfBytesWithCache conditional ETag/304 revalidation, disk update pickup, and fail-closed cache eviction
+    const origFetch = globalThis.fetch;
+    const livePdfPath = path.join(wsDir, 'live-reval.pdf');
+    const liveV1 = Buffer.from('%PDF-1.4\n% version-1\n%%EOF\n');
+    const liveV2 = Buffer.from('%PDF-1.4\n% version-2-updated-on-disk\n%%EOF\n');
+    await fs.writeFile(livePdfPath, liveV1);
+    const livePdfUrl = `${baseUrl}/api/workspaces/media?path=live-reval.pdf&cwd=${encodeURIComponent(wsDir)}`;
+    const seenRequests: Array<{ url: string; ifNoneMatch: string | null; status: number }> = [];
+    let authHeaderMode: 'valid' | 'unauth' = 'valid';
+    let syntheticResponse: (() => Response) | null = null;
+    clearPdfBytesCache();
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (syntheticResponse) {
+        return syntheticResponse();
+      }
+      const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqHeaders = new Headers(init?.headers);
+      if (authHeaderMode === 'valid') {
+        reqHeaders.set('Authorization', `Bearer ${authToken}`);
+      }
+      const res = await origFetch(input, { ...init, headers: reqHeaders });
+      seenRequests.push({
+        url: reqUrl,
+        ifNoneMatch: reqHeaders.get('if-none-match'),
+        status: res.status,
+      });
+      return res;
+    }) as typeof globalThis.fetch;
+    try {
+      // 1) Initial fetch -> 200 on ?raw=1, populates pdfByteCache with ETag
+      const first = await fetchPdfBytesWithCache(livePdfUrl);
+      assert.equal(first.fromMemoryCache, false);
+      assert.deepEqual(Buffer.from(first.data), liveV1);
+      assert.equal(seenRequests.length, 1);
+      assert.ok(seenRequests[0].url.includes('raw=1'));
+      assert.equal(seenRequests[0].ifNoneMatch, null);
+      assert.equal(seenRequests[0].status, 200);
+      assert.ok(pdfByteCache.getEntry(livePdfUrl)?.etag);
+
+      // 2) Reopen unchanged -> sends If-None-Match -> server returns 304 -> reuses cached bytes (fromMemoryCache: true)
+      const second = await fetchPdfBytesWithCache(livePdfUrl);
+      assert.equal(second.fromMemoryCache, true);
+      assert.deepEqual(Buffer.from(second.data), liveV1);
+      assert.equal(seenRequests.length, 2);
+      assert.ok(seenRequests[1].ifNoneMatch?.startsWith('W/"'));
+      assert.equal(seenRequests[1].status, 304);
+
+      // 3) Overwrite PDF on disk -> reopen sends stale If-None-Match -> server returns 200 with fresh bytes
+      await fs.writeFile(livePdfPath, liveV2);
+      const third = await fetchPdfBytesWithCache(livePdfUrl);
+      assert.equal(third.fromMemoryCache, false);
+      assert.deepEqual(Buffer.from(third.data), liveV2);
+      assert.equal(seenRequests.length, 3);
+      assert.equal(seenRequests[2].status, 200);
+
+      // 4) Auth revoked (401) -> clears ENTIRE pdfByteCache before throwing
+      pdfByteCache.set('/api/attachments/other-doc', new Uint8Array([1, 2, 3]), 'W/"3-1"');
+      authHeaderMode = 'unauth';
+      await assert.rejects(fetchPdfBytesWithCache(livePdfUrl), /登录状态已失效/);
+      assert.equal(pdfByteCache.stats().count, 0);
+      authHeaderMode = 'valid';
+
+      // 5) Re-populate then delete PDF on disk (404) -> evicts cached entry before throwing
+      const repop = await fetchPdfBytesWithCache(livePdfUrl);
+      assert.equal(repop.fromMemoryCache, false);
+      assert.ok(pdfByteCache.getEntry(livePdfUrl));
+      await fs.unlink(livePdfPath);
+      await assert.rejects(fetchPdfBytesWithCache(livePdfUrl), /不存在或已过期/);
+      assert.equal(pdfByteCache.getEntry(livePdfUrl), null);
+
+      // 6) Workspace trust revoked (403) -> evicts cached entry before throwing
+      pdfByteCache.set(livePdfUrl, new Uint8Array(liveV2), 'W/"99-1"');
+      syntheticResponse = () => new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 });
+      await assert.rejects(fetchPdfBytesWithCache(livePdfUrl), /无权限读取此 PDF/);
+      assert.equal(pdfByteCache.getEntry(livePdfUrl), null);
+
+      // 7) Download-manager HTTP 204 hijack -> explicit diagnostic error & evicts cache (never misreports empty file)
+      pdfByteCache.set(livePdfUrl, new Uint8Array(liveV2), 'W/"99-1"');
+      syntheticResponse = () => new Response(null, { status: 204 });
+      await assert.rejects(fetchPdfBytesWithCache(livePdfUrl), /HTTP 204.*下载管理器拦截/);
+      assert.equal(pdfByteCache.getEntry(livePdfUrl), null);
+
+      // 8) Response without ETag must never populate pdfByteCache
+      syntheticResponse = () => new Response(liveV1, { status: 200 });
+      const noEtagRes = await fetchPdfBytesWithCache(livePdfUrl);
+      assert.equal(noEtagRes.fromMemoryCache, false);
+      assert.deepEqual(Buffer.from(noEtagRes.data), liveV1);
+      assert.equal(pdfByteCache.getEntry(livePdfUrl), null);
+    } finally {
+      syntheticResponse = null;
+      globalThis.fetch = origFetch;
+      clearPdfBytesCache();
+    }
+
+    // Image Lightbox continuous zoom & pan helpers (small image can zoom in/out; 4K image fits cleanly & clamps pan)
+    const smallFit = computeImageFitDimensions(200, 150, 1000, 700);
+    assert.deepEqual(smallFit, { baseWidth: 200, baseHeight: 150, fitRatio: 1 });
+    const bigFit = computeImageFitDimensions(4000, 2000, 1000, 700);
+    assert.equal(bigFit.fitRatio, 0.25);
+    assert.equal(bigFit.baseWidth, 1000);
+    assert.equal(bigFit.baseHeight, 500);
+    assert.equal(stepImageZoom(1, 'in'), 1.25);
+    assert.equal(stepImageZoom(1, 'out'), 0.75);
+    assert.equal(stepImageZoom(0.25, 'out'), 0.25);
+    assert.equal(stepImageZoom(5, 'in'), 5);
+    // Pan offset clamps to 0 when scaled image fits inside viewport, and clamps to half-overflow when enlarged
+    assert.deepEqual(clampImagePanOffset({ x: 300, y: -200 }, 1, 200, 150, 1000, 700), { x: 0, y: 0 });
+    assert.deepEqual(clampImagePanOffset({ x: 999, y: -999 }, 2, 1000, 500, 1000, 700), { x: 500, y: -150 });
+    // Cursor-anchored zoom shifts offset toward focal point cleanly
+    const anchored = computeAnchoredZoom({
+      currentScale: 1,
+      nextScale: 2,
+      currentOffset: { x: 0, y: 0 },
+      focalX: 100,
+      focalY: 50,
+      baseWidth: 1000,
+      baseHeight: 500,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+    });
+    assert.equal(anchored.scale, 2);
+    assert.deepEqual(anchored.offset, { x: -100, y: -50 });
+
+    const pdfDlRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=spec.pdf&cwd=${encodeURIComponent(wsDir)}&download=1`,
+      { headers }
+    );
+    assert.equal(pdfDlRes.status, 200);
+    assert.equal(pdfDlRes.headers.get('content-security-policy'), 'sandbox');
+    assert.ok((pdfDlRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    // Reject HTML/SVG (415), outside trustedWorkspaces (403), and EXTRA_LOG_DIRS (403)
+    const htmlRes = await fetch(`${baseUrl}/api/workspaces/media?path=page.html&cwd=${encodeURIComponent(wsDir)}`, {
+      headers,
+    });
+    assert.equal(htmlRes.status, 415);
+    const svgRes = await fetch(`${baseUrl}/api/workspaces/media?path=vector.svg&cwd=${encodeURIComponent(wsDir)}`, {
+      headers,
+    });
+    assert.equal(svgRes.status, 415);
+    const outsideRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=${encodeURIComponent(path.join(outsideDir, 'secret.mp4'))}`,
+      { headers }
+    );
+    assert.equal(outsideRes.status, 403);
+    const logDirRes = await fetch(
+      `${baseUrl}/api/workspaces/media?path=${encodeURIComponent(path.join(logDir, 'extra.pdf'))}`,
+      { headers }
+    );
+    assert.equal(logDirRes.status, 403);
+
+    // /api/attachments/:id supports Range 206 on audio/PDF while keeping HTML sandboxed as attachment
+    const audioAtt = await attachments.saveBuffer(mediaPayload, 'clip.mp3', 'application/octet-stream');
+    assert.equal(audioAtt.mimeType, 'audio/mpeg');
+    assert.equal(audioAtt.isText, false);
+    const attRangeRes = await fetch(`${baseUrl}/api/attachments/${audioAtt.attachmentId}`, {
+      headers: { ...headers, Range: 'bytes=0-9' },
+    });
+    assert.equal(attRangeRes.status, 206);
+    assert.equal(attRangeRes.headers.get('content-type'), 'audio/mpeg');
+    assert.equal(attRangeRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(
+      attRangeRes.headers.get('content-security-policy'),
+      "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    );
+    assert.equal(await attRangeRes.text(), '0123456789');
+
+    const htmlAtt = await attachments.saveBuffer(Buffer.from('<h1>hi</h1>'), 'evil.html', 'text/html');
+    const htmlAttRes = await fetch(`${baseUrl}/api/attachments/${htmlAtt.attachmentId}`, { headers });
+    assert.equal(htmlAttRes.status, 200);
+    assert.equal(htmlAttRes.headers.get('content-security-policy'), 'sandbox');
+    assert.ok((htmlAttRes.headers.get('content-disposition') || '').startsWith('attachment;'));
+
+    // P2-03: stream open error returns clean 500 JSON with application/json & no-store, never leaking media/Range headers
+    const origResolve = workspaces.resolveWorkspaceMedia.bind(workspaces);
+    (workspaces as unknown as { resolveWorkspaceMedia: typeof origResolve }).resolveWorkspaceMedia = async () => ({
+      path: path.join(wsDir, 'vanished-before-open.mp4'),
+      name: 'vanished-before-open.mp4',
+      size: 1024,
+      mtimeMs: Date.now(),
+      mimeType: 'video/mp4',
+      mediaKind: 'video',
+    });
+    try {
+      const errRes = await fetch(`${baseUrl}/api/workspaces/media?path=vanished-before-open.mp4&cwd=${encodeURIComponent(wsDir)}`, {
+        headers: { ...headers, Range: 'bytes=0-99' },
+      });
+      assert.equal(errRes.status, 500);
+      assert.match(errRes.headers.get('content-type') || '', /^application\/json\b/i);
+      assert.equal(errRes.headers.get('cache-control'), 'no-store');
+      assert.equal(errRes.headers.get('content-range'), null);
+      assert.equal(errRes.headers.get('content-disposition'), null);
+      assert.equal(errRes.headers.get('accept-ranges'), null);
+      const errJson = (await errRes.json()) as { error?: string };
+      assert.equal(errJson.error, '媒体文件读取失败');
+    } finally {
+      (workspaces as unknown as { resolveWorkspaceMedia: typeof origResolve }).resolveWorkspaceMedia = origResolve;
+    }
+  } finally {
+    attachments.dispose();
+    server.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261221_03 P3-01: Vite dev PDF.js asset middleware enforces post-resolution cmaps/standard_fonts allowlist', async () => {
+  const projectRoot = resolveProjectRoot();
+  const loaded = await loadConfigFromFile(
+    { command: 'serve', mode: 'development' },
+    path.join(projectRoot, 'vite.config.ts')
+  );
+  assert.ok(loaded?.config);
+  const rawBase = loaded.config.define?.__PDFJS_ASSET_BASE__;
+  assert.equal(typeof rawBase, 'string');
+  const assetBase = JSON.parse(rawBase as string) as string;
+  assert.match(assetBase, /^\/assets\/pdfjs-/);
+
+  const viteServer = await createViteServer({
+    configFile: false,
+    root: path.join(projectRoot, 'client'),
+    plugins: loaded.config.plugins,
+    logLevel: 'silent',
+    server: { host: '127.0.0.1', port: 0, hmr: false },
+  });
+  const rawHttpGet = (port: number, reqPath: string): Promise<{ status: number; contentType: string }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: reqPath, method: 'GET' }, (res) => {
+        res.resume();
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            contentType: String(res.headers['content-type'] || ''),
+          })
+        );
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    await viteServer.listen();
+    const addr = viteServer.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+
+    // Traversal out of cmaps/ into pdfjs-dist root (raw .. and percent-encoded %2e%2e) must return 403
+    assert.equal((await rawHttpGet(addr.port, `${assetBase}/cmaps/../package.json`)).status, 403);
+    assert.equal((await rawHttpGet(addr.port, `${assetBase}/cmaps/%2e%2e/package.json`)).status, 403);
+    assert.equal((await rawHttpGet(addr.port, `${assetBase}/standard_fonts/../package.json`)).status, 403);
+    assert.equal((await rawHttpGet(addr.port, `${assetBase}/package.json`)).status, 403);
+
+    // Valid cmap file inside cmaps/ still serves 200 application/octet-stream
+    const okRes = await rawHttpGet(addr.port, `${assetBase}/cmaps/Adobe-GB1-UCS2.bcmap`);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.contentType, 'application/octet-stream');
+  } finally {
+    await viteServer.close();
+  }
 });

@@ -1,5 +1,6 @@
 import type {
   ChatBlock,
+  ChatMessage,
   ToolCallItem,
   ToolChangedFileHint,
   ToolFileChangeKind,
@@ -573,4 +574,75 @@ export function extractTurnChangedFiles(blocks: readonly ChatBlock[], cwd?: stri
   }
 
   return Array.from(entriesByKey.values());
+}
+
+export interface AssistantTurnChangeBucket {
+  /** True for non-final split assistant segments in a turn; they suppress per-segment bars. */
+  suppress: boolean;
+  /** Earlier assistant segment blocks in the same turn (reuses original array ref for 2-segment turns). */
+  priorBlocks?: readonly ChatBlock[];
+}
+
+/**
+ * Groups consecutive assistant messages belonging to the same user turn (bridging inline system
+ * compaction dividers) so file change summaries render once at the bottom of the turn's final
+ * assistant message instead of repeating before and after mid-turn compactions.
+ */
+export function resolveAssistantTurnChangeBuckets(
+  messages: readonly ChatMessage[]
+): Map<string, AssistantTurnChangeBucket> {
+  const buckets = new Map<string, AssistantTurnChangeBucket>();
+  let turnAssistants: ChatMessage[] = [];
+
+  const flush = () => {
+    if (turnAssistants.length <= 1) {
+      turnAssistants = [];
+      return;
+    }
+    for (let i = 0; i < turnAssistants.length - 1; i += 1) {
+      buckets.set(turnAssistants[i].id, { suppress: true });
+    }
+    const finalMsg = turnAssistants[turnAssistants.length - 1];
+    const priorBlocks =
+      turnAssistants.length === 2
+        ? turnAssistants[0].blocks
+        : turnAssistants.slice(0, -1).flatMap((m) => m.blocks);
+    buckets.set(finalMsg.id, { suppress: false, priorBlocks });
+    turnAssistants = [];
+  };
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      flush();
+    } else if (msg.role === 'assistant') {
+      turnAssistants.push(msg);
+    }
+  }
+  flush();
+  return buckets;
+}
+
+/**
+ * Computes deduplicated per-turn file change summaries keyed by each turn's final assistant message ID.
+ */
+export function collectTurnChangedFilesByMessageId(
+  messages: readonly ChatMessage[],
+  cwd?: string
+): Map<string, TurnChangedFile[]> {
+  const buckets = resolveAssistantTurnChangeBuckets(messages);
+  const result = new Map<string, TurnChangedFile[]>();
+  for (const msg of messages) {
+    if (msg.role !== 'assistant') continue;
+    const bucket = buckets.get(msg.id);
+    if (bucket?.suppress) continue;
+    const blocks =
+      bucket?.priorBlocks && bucket.priorBlocks.length > 0
+        ? [...bucket.priorBlocks, ...msg.blocks]
+        : msg.blocks;
+    const files = extractTurnChangedFiles(blocks, cwd);
+    if (files.length > 0) {
+      result.set(msg.id, files);
+    }
+  }
+  return result;
 }

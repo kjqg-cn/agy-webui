@@ -3,12 +3,18 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AttachmentMeta, FilePreviewResponse } from '../shared/protocol.js';
+import {
+  getWorkspaceMediaMimeByExt,
+  isSafeInlineMediaMime,
+  type AttachmentMeta,
+  type FilePreviewResponse,
+} from '../shared/protocol.js';
 
 export const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MB per file
 export const INLINE_TEXT_MAX_BYTES = 256 * 1024; // 256 KB threshold for inline embeddedContext
 const MAX_STORE_ITEMS = 500;
 const MAX_STORE_BYTES = 200 * 1024 * 1024; // 200 MB total owned temp storage cap
+const MAX_READONLY_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB cap for read-only historical media references
 const STALE_FILE_AGE_MS = 24 * 60 * 60 * 1000; // 24h orphaned temp file sweep
 
 // Only raster image MIME types are ever served with Content-Disposition: inline (never SVG/HTML)
@@ -118,6 +124,18 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/webp': '.webp',
   'image/gif': '.gif',
   'image/avif': '.avif',
+  'audio/mpeg': '.mp3',
+  'audio/wav': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/mp4': '.m4a',
+  'audio/aac': '.aac',
+  'audio/flac': '.flac',
+  'audio/opus': '.opus',
+  'audio/webm': '.weba',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/ogg': '.ogv',
   'application/pdf': '.pdf',
   'application/json': '.json',
   'text/plain': '.txt',
@@ -154,6 +172,10 @@ export function normalizeMimeType(raw: string | undefined): string {
   if (!raw || typeof raw !== 'string') return 'application/octet-stream';
   const base = raw.split(';')[0]?.trim().toLowerCase() || '';
   if (base === 'image/jpg') return 'image/jpeg';
+  if (base === 'audio/mp3') return 'audio/mpeg';
+  if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
+  if (base === 'audio/x-m4a') return 'audio/mp4';
+  if (base === 'audio/x-flac') return 'audio/flac';
   if (!/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(base)) {
     return 'application/octet-stream';
   }
@@ -161,14 +183,14 @@ export function normalizeMimeType(raw: string | undefined): string {
 }
 
 /**
- * Resolves attachment MIME type with safe raster image extension fallback when browsers/mobile
+ * Resolves attachment MIME type with safe raster image & media/PDF extension fallback when browsers/mobile
  * file pickers omit `file.type` (resulting in `application/octet-stream`). Never falls back to SVG/HTML.
  */
 export function resolveAttachmentMime(rawMimeType: string | undefined, rawName: string | undefined): string {
   const normalized = normalizeMimeType(rawMimeType);
   if (normalized !== 'application/octet-stream') return normalized;
   const ext = path.extname(rawName || '').toLowerCase();
-  return EXT_TO_SAFE_IMAGE_MIME[ext] || normalized;
+  return EXT_TO_SAFE_IMAGE_MIME[ext] || getWorkspaceMediaMimeByExt(rawName) || normalized;
 }
 
 function getDefaultUploadsDir(): string {
@@ -207,7 +229,7 @@ function toSafeDiskName(displayName: string): string {
 
 export function isLikelyTextBuffer(buf: Buffer, mimeType: string, fileName: string): boolean {
   if (SAFE_INLINE_IMAGE_MIMES.has(mimeType)) return false;
-  if (mimeType === 'application/pdf') return false;
+  if (isSafeInlineMediaMime(mimeType)) return false;
 
   const sample = buf.subarray(0, Math.min(buf.length, 8192));
   if (sample.includes(0)) return false;
@@ -449,6 +471,67 @@ export class AttachmentStore {
     return record;
   }
 
+  /**
+   * Registers an existing read-only historical uploaded media file (safe raster image, audio, video, or PDF)
+   * without copying bytes. Always derives the served MIME type strictly from the disk extension allowlist and
+   * rejects spoofed declared MIME types (e.g. HTML/SVG).
+   */
+  registerReadOnlyMedia(
+    realDiskPath: string,
+    size: number,
+    rawName?: string,
+    owner?: { workspacePath?: string; sessionId?: string; declaredMimeType?: string }
+  ): StoredAttachment | null {
+    if (!realDiskPath || size <= 0) return null;
+    const ext = path.extname(realDiskPath).toLowerCase();
+    const declaredNorm = owner?.declaredMimeType ? normalizeMimeType(owner.declaredMimeType) : null;
+
+    if (EXT_TO_SAFE_IMAGE_MIME[ext]) {
+      if (declaredNorm && declaredNorm !== 'application/octet-stream' && !SAFE_INLINE_IMAGE_MIMES.has(declaredNorm)) {
+        return null;
+      }
+      return this.registerReadOnlyImage(realDiskPath, size, rawName, owner);
+    }
+
+    const mediaMime = getWorkspaceMediaMimeByExt(realDiskPath);
+    if (!mediaMime || size > MAX_READONLY_MEDIA_BYTES) return null;
+    if (declaredNorm && declaredNorm !== 'application/octet-stream' && !isSafeInlineMediaMime(declaredNorm)) {
+      return null;
+    }
+
+    const id = crypto.createHash('sha256').update(`ro-media:${realDiskPath}`).digest('hex').slice(0, 24);
+    const existing = this.items.get(id);
+    if (existing) {
+      if (owner?.workspacePath) existing.workspacePath = owner.workspacePath;
+      if (owner?.sessionId) existing.sessionId = owner.sessionId;
+      this.items.delete(id);
+      this.items.set(id, existing);
+      return existing;
+    }
+
+    const { pinnedItems } = this.getPinnedUsage();
+    if (pinnedItems + 1 > this.maxItems) {
+      return null;
+    }
+
+    const name = sanitizeAttachmentName(rawName || path.basename(realDiskPath), mediaMime);
+    const record: StoredAttachment = {
+      attachmentId: id,
+      kind: 'file',
+      name,
+      mimeType: mediaMime,
+      size,
+      isText: false,
+      diskPath: realDiskPath,
+      owned: false,
+      createdAt: Date.now(),
+      workspacePath: owner?.workspacePath,
+      sessionId: owner?.sessionId,
+    };
+    this.registerRecord(record);
+    return record;
+  }
+
   saveBase64Sync(base64: string, rawName?: string, rawMimeType?: string): StoredAttachment | null {
     if (!base64 || typeof base64 !== 'string') return null;
     try {
@@ -611,6 +694,20 @@ export class AttachmentStore {
     if (!item) return null;
     try {
       return await fsp.readFile(item.diskPath);
+    } catch {
+      return null;
+    }
+  }
+
+  async openReadableTarget(
+    id: string
+  ): Promise<{ diskPath: string; size: number; mtimeMs: number; meta: StoredAttachment } | null> {
+    const item = this.get(id);
+    if (!item) return null;
+    try {
+      const stat = await fsp.stat(item.diskPath);
+      if (!stat.isFile()) return null;
+      return { diskPath: item.diskPath, size: stat.size, mtimeMs: stat.mtimeMs, meta: item };
     } catch {
       return null;
     }
