@@ -10796,10 +10796,12 @@ test('REVIEW_20261222_02: readonly media cross-workspace isolation & streamFileW
     try {
       // Case 1: handle.stat() throws
       let statCloseCount = 0;
+      let pinnedDuringStat = false;
       (fs as unknown as { open: typeof fs.open }).open = (async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
         if (String(p) === ownedAtt.diskPath) {
           return {
             stat: async () => {
+              pinnedDuringStat = attachments.isPinned(ownedAtt.attachmentId);
               throw new Error('simulated stat EIO');
             },
             close: async () => {
@@ -10812,15 +10814,23 @@ test('REVIEW_20261222_02: readonly media cross-workspace isolation & streamFileW
 
       const r1 = await fetch(`${baseUrl}/api/attachments/${ownedAtt.attachmentId}`, { headers: authHeaders });
       assert.equal(r1.status, 500);
+      assert.equal(pinnedDuringStat, true, 'attachment must be pinned while streaming route runs');
       assert.equal(statCloseCount, 1, 'handle.close() must be called when handle.stat() throws');
+      assert.equal(
+        attachments.isPinned(ownedAtt.attachmentId),
+        false,
+        'attachments.pin must be released when handle.stat() throws'
+      );
 
       // Case 2: handle.createReadStream() throws synchronously
       let streamCloseCount = 0;
+      let pinnedDuringCreateStream = false;
       (fs as unknown as { open: typeof fs.open }).open = (async (p: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
         if (String(p) === ownedAtt.diskPath) {
           return {
             stat: async () => ({ isFile: () => true, size: pngBytes.length, mtimeMs: Date.now() }),
             createReadStream: () => {
+              pinnedDuringCreateStream = attachments.isPinned(ownedAtt.attachmentId);
               throw new Error('simulated createReadStream failure');
             },
             close: async () => {
@@ -10833,15 +10843,35 @@ test('REVIEW_20261222_02: readonly media cross-workspace isolation & streamFileW
 
       const r2 = await fetch(`${baseUrl}/api/attachments/${ownedAtt.attachmentId}`, { headers: authHeaders });
       assert.equal(r2.status, 500);
+      assert.equal(pinnedDuringCreateStream, true, 'attachment must be pinned before createReadStream throws');
       assert.equal(streamCloseCount, 1, 'handle.close() must be called when createReadStream() throws');
+      assert.equal(
+        attachments.isPinned(ownedAtt.attachmentId),
+        false,
+        'attachments.pin must be released when createReadStream() throws'
+      );
     } finally {
       (fs as unknown as { open: typeof fs.open }).open = origOpen;
     }
 
-    // Verify attachments.pin did NOT leak (eviction / revoke must succeed and remove disk file immediately)
+    // Revoke removes the registry entry synchronously and unlinks the disk file asynchronously
     assert.equal(attachments.revoke(ownedAtt.attachmentId), true);
     assert.equal(attachments.get(ownedAtt.attachmentId), undefined);
-    await assert.rejects(() => fs.stat(ownedAtt.diskPath), /ENOENT/);
+    const unlinkDeadline = Date.now() + 2000;
+    let unlinked = false;
+    while (Date.now() < unlinkDeadline) {
+      try {
+        await fs.stat(ownedAtt.diskPath);
+        await new Promise((r) => setTimeout(r, 15));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          unlinked = true;
+          break;
+        }
+        throw err;
+      }
+    }
+    assert.equal(unlinked, true, 'revoked owned attachment file must be unlinked from disk');
   } finally {
     attachments.dispose();
     server.close();
