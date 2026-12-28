@@ -223,6 +223,7 @@ export interface TranscriptTailCursor {
   lastCheckpointStepIndex: number | null;
   lastUserWasCompact: boolean;
   hadPlannerSinceLastUser: boolean;
+  hadCheckpointSinceLastUser?: boolean;
   seenUserTurns: number;
   lastUserTurnIndex: number;
   turnBlocksSinceLastUser?: TranscriptBlockCounts;
@@ -251,8 +252,14 @@ export interface ManagedSessionState {
     userMessageId: string;
     userTurnIndex: number;
     createdAtMs: number;
+    /** Number of USER_INPUT entries already seen in transcript.jsonl when this placeholder was created. */
+    transcriptSeenUserTurnsAtCreate: number;
+    /** Exact transcript user turn index if this /compact USER_INPUT was already flushed at creation; else null. */
+    transcriptTurnIndex: number | null;
   }>;
   transcriptCursor?: TranscriptTailCursor | null;
+  /** Monotonic `seenUserTurns` recorded after the previous non-midTurn compaction scan or historical load. */
+  lastCompletedScanSeenUserTurns?: number;
   compactScanChain?: Promise<void> | null;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
@@ -276,6 +283,7 @@ export interface SessionManagerOptions {
   brainRoots?: string[];
   bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
+  onRunningStateChanged?: () => void;
   isSocketAuthorized?: (ws: WebSocket) => boolean;
 }
 
@@ -1106,6 +1114,7 @@ export class SessionManager {
   private readonly brainRoots: string[];
   private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
+  private readonly onRunningStateChanged?: () => void;
   private readonly isSocketAuthorized?: (ws: WebSocket) => boolean;
   private readonly sessions = new Map<string, ManagedSessionState>();
   private readonly loadedInCurrentAcp = new Set<string>();
@@ -1225,6 +1234,7 @@ export class SessionManager {
     ];
     this.bootId = options.bootId;
     this.onTurnFinished = options.onTurnFinished;
+    this.onRunningStateChanged = options.onRunningStateChanged;
     this.isSocketAuthorized = options.isSocketAuthorized;
 
     this.acp.on('notification', (evt: { method: string; params: Record<string, unknown> }) => {
@@ -1417,12 +1427,16 @@ export class SessionManager {
   }
 
   private revokeUntrustedSession(state: ManagedSessionState): void {
+    const wasRunning = state.isRunning;
     this.clearTextIdleTimer(state.sessionId);
     this.recentTurnFinishes.delete(state.sessionId);
     this.recentSessionReads.delete(state.sessionId);
     this.detachRevokedSessionSubscribers(state);
     this.cancelSessionPendingInteractions(state);
     this.attachments?.revokeBySession(state.sessionId);
+    if (wasRunning) {
+      this.onRunningStateChanged?.();
+    }
   }
 
   private assertSessionTrusted(state: ManagedSessionState) {
@@ -3304,6 +3318,19 @@ export class SessionManager {
   }
 
   /**
+   * Read-only list of currently running trusted session IDs (used by background quota refreshers).
+   */
+  getRunningSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.isRunning && this.isCwdCurrentlyTrusted(s.cwd)) {
+        ids.push(s.sessionId);
+      }
+    }
+    return ids;
+  }
+
+  /**
    * Returns currently running trusted sessions and bounded recent turn finishes
    * for initial WebSocket hydration and reconnect reconciliation.
    */
@@ -3408,7 +3435,8 @@ export class SessionManager {
     state: ManagedSessionState,
     isRunning: boolean,
     turnStatus?: TurnFinishStatus,
-    updatedAt = new Date().toISOString()
+    updatedAt = new Date().toISOString(),
+    opts?: { skipRunningChangeHook?: boolean }
   ): void {
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.revokeUntrustedSession(state);
@@ -3430,6 +3458,9 @@ export class SessionManager {
       ...(workspaceName ? { workspaceName } : {}),
       updatedAt,
     });
+    if (!opts?.skipRunningChangeHook) {
+      this.onRunningStateChanged?.();
+    }
   }
 
   unsubscribe(ws: WebSocket, sessionId: string): void {
@@ -4073,12 +4104,16 @@ export class SessionManager {
                 serverNow: finishedAtIso,
               },
             });
+            const shouldNotifyTurnFinished =
+              !state.isRunning && !state.lastError && this.sessions.get(sessionId) === state;
             if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
               const effectiveStatus: TurnFinishStatus =
                 finishedStatus ?? (state.lastError ? 'failed' : 'completed');
-              this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso);
+              this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso, {
+                skipRunningChangeHook: shouldNotifyTurnFinished,
+              });
             }
-            if (!state.isRunning && !state.lastError && this.sessions.get(sessionId) === state) {
+            if (shouldNotifyTurnFinished) {
               this.onTurnFinished?.(sessionId);
             }
           }
@@ -5058,6 +5093,7 @@ export class SessionManager {
 
       const parsed = await extractTranscriptRecords(transcriptPath);
       state.transcriptCursor = parsed.cursor;
+      state.lastCompletedScanSeenUserTurns = parsed.cursor.seenUserTurns;
       state.pendingFallbackCompacts = [];
       if (!state.seenCheckpointStepIndices) {
         state.seenCheckpointStepIndices = new Set();
@@ -5701,13 +5737,13 @@ export class SessionManager {
     if (!state.seenCheckpointStepIndices) {
       state.seenCheckpointStepIndices = new Set();
     }
+    const prevCompletedSeenUserTurns = state.lastCompletedScanSeenUserTurns ?? 0;
 
     const scanNewCheckpoints = async (): Promise<{
       cursor: TranscriptTailCursor | null;
       fresh: TranscriptCheckpointRecord[];
       trailingCompactPending: boolean;
       lastUserTurnIndex: number;
-      hasTranscriptActivity: boolean;
     }> => {
       if (!SESSION_UUID_RE.test(state.sessionId)) {
         return {
@@ -5715,7 +5751,6 @@ export class SessionManager {
           fresh: [],
           trailingCompactPending: false,
           lastUserTurnIndex: -1,
-          hasTranscriptActivity: false,
         };
       }
       const transcriptPath = findSessionTranscriptPath(this.brainRoots, state.sessionId);
@@ -5725,7 +5760,6 @@ export class SessionManager {
           fresh: [],
           trailingCompactPending: false,
           lastUserTurnIndex: -1,
-          hasTranscriptActivity: false,
         };
       }
       const res = await readTranscriptTailCheckpoints(transcriptPath, state.transcriptCursor ?? null);
@@ -5735,7 +5769,6 @@ export class SessionManager {
         fresh,
         trailingCompactPending: res.trailingCompactPending,
         lastUserTurnIndex: res.cursor.lastUserTurnIndex,
-        hasTranscriptActivity: res.cursor.byteOffset > 0 && res.cursor.seenUserTurns > 0,
       };
     };
 
@@ -5783,6 +5816,7 @@ export class SessionManager {
     }
 
     let emittedAny = false;
+    let emittedForCurrentTurn = false;
     let shouldMarkUsageStale = false;
     let lastEmittedHasPostCompactUsage = false;
     if (detected.fresh.length > 0) {
@@ -5792,13 +5826,38 @@ export class SessionManager {
         if (cp.trigger === 'manual') {
           const belongsToEarlierTurn =
             detected.lastUserTurnIndex >= 0 && cp.afterUserTurnIndex < detected.lastUserTurnIndex;
+          // Prioritize exact/older known pending fallbacks BEFORE attributing a checkpoint to the
+          // current `/compact` turn (e.g. Turn 0's delayed CHECKPOINT arrives during Turn 1 `/compact`
+          // while Turn 1's USER_INPUT has not flushed yet, so `belongsToEarlierTurn` is still false).
+          const hasPendingOlderTurnMatch =
+            Boolean(state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) &&
+            cp.afterUserTurnIndex >= 0 &&
+            state.pendingFallbackCompacts!.some(
+              (entry) =>
+                entry.transcriptTurnIndex === cp.afterUserTurnIndex ||
+                (entry.transcriptTurnIndex === null &&
+                  cp.afterUserTurnIndex < currentUserTurnIndex &&
+                  entry.userTurnIndex === cp.afterUserTurnIndex)
+            );
           const allowReconcile =
             Boolean(state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) &&
-            (belongsToEarlierTurn || !isManualCompact || remainingManualCount > 1);
+            (hasPendingOlderTurnMatch || belongsToEarlierTurn || !isManualCompact || remainingManualCount > 1);
           remainingManualCount -= 1;
           if (allowReconcile && state.pendingFallbackCompacts) {
             let matchedIdx = -1;
-            if (belongsToEarlierTurn && cp.afterUserTurnIndex >= 0) {
+            if (cp.afterUserTurnIndex >= 0) {
+              while (
+                state.pendingFallbackCompacts.length > 0 &&
+                state.pendingFallbackCompacts[0].transcriptTurnIndex !== null &&
+                state.pendingFallbackCompacts[0].transcriptTurnIndex < cp.afterUserTurnIndex
+              ) {
+                state.pendingFallbackCompacts.shift();
+              }
+              matchedIdx = state.pendingFallbackCompacts.findIndex(
+                (entry) => entry.transcriptTurnIndex === cp.afterUserTurnIndex
+              );
+            }
+            if (matchedIdx < 0 && belongsToEarlierTurn && cp.afterUserTurnIndex >= 0) {
               const turnsAgo = detected.lastUserTurnIndex - cp.afterUserTurnIndex;
               const expectedUserTurnIndex = currentUserTurnIndex - turnsAgo;
               // Transcript is append-only: once a checkpoint for a later turn arrives, any strictly
@@ -5812,7 +5871,7 @@ export class SessionManager {
               matchedIdx = state.pendingFallbackCompacts.findIndex(
                 (entry) => entry.userTurnIndex === expectedUserTurnIndex
               );
-            } else if (cp.afterUserTurnIndex >= 0) {
+            } else if (matchedIdx < 0 && cp.afterUserTurnIndex >= 0) {
               // Current turn's own USER_INPUT has not flushed yet (only a prior /compact flushed)
               // or multiple manual checkpoints arrived together; require matching turn index rather
               // than blindly shifting an unrelated stale placeholder.
@@ -5895,13 +5954,22 @@ export class SessionManager {
         const msg = buildCompactionMessageFromInfo(info, `msg_compact_${cp.stepIndex}`, `blk_compact_${cp.stepIndex}`);
         if (this.insertCompactionMessageInState(state, msg, effectiveAnchorId)) {
           emittedAny = true;
+          emittedForCurrentTurn = true;
           lastEmittedHasPostCompactUsage = hasPostCompactUsage;
         }
       }
       if (emittedAny && (!hasAssistantReply || (detected.trailingCompactPending && !lastEmittedHasPostCompactUsage))) {
         shouldMarkUsageStale = true;
       }
-    } else if (!isMidTurn && isPureManualCompact && !hasAssistantReply && !opts.cancelledOrErrored && anchorUserMsgId) {
+    }
+    if (
+      !emittedForCurrentTurn &&
+      !isMidTurn &&
+      isPureManualCompact &&
+      !hasAssistantReply &&
+      !opts.cancelledOrErrored &&
+      anchorUserMsgId
+    ) {
       // Fail-safe fallback when transcript.jsonl is unavailable or delayed beyond retry budget
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -5917,26 +5985,78 @@ export class SessionManager {
         if (!state.pendingFallbackCompacts) {
           state.pendingFallbackCompacts = [];
         }
+        const cursorAtCreate = detected.cursor ?? state.transcriptCursor ?? null;
+        // Only bind `transcriptTurnIndex` when the transcript has observably advanced to a fresh
+        // un-checkpointed `/compact` USER_INPUT for THIS turn (not a prior turn's `/compact` or an
+        // ambiguous earlier un-flushed fallback). Otherwise leave `null` so offset matching applies.
+        const hasAmbiguousEarlierFallback = state.pendingFallbackCompacts.some(
+          (entry) =>
+            entry.transcriptTurnIndex === null ||
+            (cursorAtCreate !== null && entry.transcriptTurnIndex >= cursorAtCreate.lastUserTurnIndex)
+        );
+        const createdTranscriptTurnIndex =
+          cursorAtCreate &&
+          cursorAtCreate.lastUserWasCompact &&
+          !cursorAtCreate.hadCheckpointSinceLastUser &&
+          !cursorAtCreate.hadPlannerSinceLastUser &&
+          cursorAtCreate.lastUserTurnIndex >= 0 &&
+          cursorAtCreate.seenUserTurns > prevCompletedSeenUserTurns &&
+          !hasAmbiguousEarlierFallback
+            ? cursorAtCreate.lastUserTurnIndex
+            : null;
         state.pendingFallbackCompacts.push({
           messageId: msg.id,
           userMessageId: anchorUserMsgId,
           userTurnIndex: currentUserTurnIndex,
           createdAtMs: nowMs,
+          transcriptSeenUserTurnsAtCreate: cursorAtCreate?.seenUserTurns ?? 0,
+          transcriptTurnIndex: createdTranscriptTurnIndex,
         });
       }
       shouldMarkUsageStale = true;
     }
 
     // Evict stale unresolved fallback placeholders (e.g. `/compact` on an empty session that never writes a CHECKPOINT)
+    // only once transcript advancement proves the placeholder can no longer match, while keeping time & count bounds.
     if (!isMidTurn && state.pendingFallbackCompacts && state.pendingFallbackCompacts.length > 0) {
       const nowMs = Date.now();
       const FALLBACK_TTL_MS = 5 * 60 * 1000;
+      const MAX_PENDING_FALLBACK_COMPACTS = 8;
+      const latestCursor = detected.cursor ?? state.transcriptCursor ?? null;
       state.pendingFallbackCompacts = state.pendingFallbackCompacts.filter((entry) => {
         if (nowMs - entry.createdAtMs > FALLBACK_TTL_MS) return false;
-        if (currentUserTurnIndex - entry.userTurnIndex > 2) return false;
-        if (detected.hasTranscriptActivity && currentUserTurnIndex > entry.userTurnIndex) return false;
+        if (
+          entry.transcriptTurnIndex !== null &&
+          latestCursor &&
+          latestCursor.lastUserTurnIndex > entry.transcriptTurnIndex
+        ) {
+          return false;
+        }
+        if (
+          entry.transcriptTurnIndex === null &&
+          currentUserTurnIndex > entry.userTurnIndex &&
+          latestCursor &&
+          latestCursor.seenUserTurns > entry.transcriptSeenUserTurnsAtCreate &&
+          !latestCursor.lastUserWasCompact
+        ) {
+          return false;
+        }
         return true;
       });
+      if (state.pendingFallbackCompacts.length > MAX_PENDING_FALLBACK_COMPACTS) {
+        state.pendingFallbackCompacts.splice(
+          0,
+          state.pendingFallbackCompacts.length - MAX_PENDING_FALLBACK_COMPACTS
+        );
+      }
+    }
+
+    const finalCursor = detected.cursor ?? state.transcriptCursor ?? null;
+    if (!isMidTurn && finalCursor) {
+      state.lastCompletedScanSeenUserTurns = Math.max(
+        state.lastCompletedScanSeenUserTurns ?? 0,
+        finalCursor.seenUserTurns
+      );
     }
 
     if (emittedAny && shouldMarkUsageStale) {
@@ -5983,6 +6103,7 @@ export class SessionManager {
       seenCheckpointStepIndices: new Set(),
       pendingFallbackCompacts: [],
       transcriptCursor: null,
+      lastCompletedScanSeenUserTurns: 0,
       configOptions: [],
       modes: null,
       acpCommands: [],
@@ -6762,6 +6883,7 @@ function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor
   let lastUserTurnIndex = -1;
   let lastUserWasCompact = false;
   let hadPlannerSinceLastUser = false;
+  let hadCheckpointSinceLastUser = false;
   let lastCheckpointStepIndex: number | null = null;
   let turnBlocksSinceLastUser = emptyBlockCounts();
   let currentTurnCheckpoints: TranscriptCheckpointRecord[] = [];
@@ -6776,6 +6898,7 @@ function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor
     lastUserTurnIndex = cursor?.lastUserTurnIndex ?? -1;
     lastUserWasCompact = cursor?.lastUserWasCompact ?? false;
     hadPlannerSinceLastUser = cursor?.hadPlannerSinceLastUser ?? false;
+    hadCheckpointSinceLastUser = cursor?.hadCheckpointSinceLastUser ?? false;
     lastCheckpointStepIndex = cursor?.lastCheckpointStepIndex ?? null;
     turnBlocksSinceLastUser = cloneBlockCounts(cursor?.turnBlocksSinceLastUser);
     currentTurnCheckpoints = [];
@@ -6824,6 +6947,7 @@ function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor
       const requestText = normalizePromptText(reqMatch ? reqMatch[1] : parsed.content);
       lastUserWasCompact = isCompactCommandText(requestText);
       hadPlannerSinceLastUser = false;
+      hadCheckpointSinceLastUser = false;
       turnBlocksSinceLastUser = emptyBlockCounts();
       currentTurnCheckpoints = [];
       if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
@@ -6865,6 +6989,7 @@ function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor
       currentTurnCheckpoints.push(cp);
       pendingCheckpoint = cp;
       trailingCompactPending = true;
+      hadCheckpointSinceLastUser = true;
       lastCheckpointStepIndex = stepIndex;
     } else if (parsed.type === 'PLANNER_RESPONSE') {
       hadPlannerSinceLastUser = true;
@@ -6905,6 +7030,7 @@ function createTranscriptLineParser(initialCursor?: Partial<TranscriptTailCursor
       lastCheckpointStepIndex,
       lastUserWasCompact,
       hadPlannerSinceLastUser,
+      hadCheckpointSinceLastUser,
       seenUserTurns,
       lastUserTurnIndex,
       turnBlocksSinceLastUser: cloneBlockCounts(turnBlocksSinceLastUser),

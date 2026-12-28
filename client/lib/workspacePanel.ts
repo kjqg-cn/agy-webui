@@ -5,6 +5,7 @@ import {
   type ChatMessage,
   type GitStatusSummary,
   type WorkspaceMediaKind,
+  type WorkspaceSearchEntry,
   type WorkspaceTreeEntry,
 } from '@shared/protocol';
 import { isCaseInsensitiveWorkspace } from './fileLinks';
@@ -110,37 +111,103 @@ export function shouldAllowTreeDirectoryRecursion(
   return { allowed: true, dirKey };
 }
 
+export interface MergedFileTreeSearchMatch {
+  path: string;
+  size?: number;
+  isImage?: boolean;
+  mediaKind?: WorkspaceMediaKind;
+  /** True when preview metadata came from server target-resolved tree/search entries rather than display-name guessing. */
+  hasResolvedMeta: boolean;
+}
+
+export function mergeFileTreeSearchMatchItems(
+  needleRaw: string,
+  serverFiles: readonly string[] | null,
+  serverEntries: readonly WorkspaceSearchEntry[] | null,
+  loadedEntries: Iterable<WorkspaceTreeEntry>,
+  caseInsensitive: boolean
+): MergedFileTreeSearchMatch[] {
+  const needle = needleRaw.trim().toLowerCase();
+  if (!needle) return [];
+
+  const loadedByKey = new Map<string, WorkspaceTreeEntry>();
+  for (const entry of loadedEntries) {
+    if (entry.kind !== 'file') continue;
+    const key = normalizeTreePathKey(entry.path, caseInsensitive);
+    if (key && !loadedByKey.has(key)) {
+      loadedByKey.set(key, entry);
+    }
+  }
+
+  const serverMetaByKey = new Map<string, WorkspaceSearchEntry>();
+  if (serverEntries) {
+    for (const entry of serverEntries) {
+      const key = normalizeTreePathKey(entry.path, caseInsensitive);
+      if (key && !serverMetaByKey.has(key)) {
+        serverMetaByKey.set(key, entry);
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  const items: MergedFileTreeSearchMatch[] = [];
+  const pushMatch = (filePath: string) => {
+    const key = normalizeTreePathKey(filePath, caseInsensitive);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const loaded = loadedByKey.get(key);
+    const serverMeta = serverMetaByKey.get(key);
+    if (loaded) {
+      items.push({
+        path: filePath,
+        ...(loaded.size !== undefined ? { size: loaded.size } : {}),
+        ...(loaded.isImage ? { isImage: true } : {}),
+        ...(loaded.mediaKind ? { mediaKind: loaded.mediaKind } : {}),
+        hasResolvedMeta: true,
+      });
+      return;
+    }
+    if (serverMeta) {
+      items.push({
+        path: filePath,
+        ...(serverMeta.isImage ? { isImage: true } : {}),
+        ...(serverMeta.mediaKind ? { mediaKind: serverMeta.mediaKind } : {}),
+        hasResolvedMeta: true,
+      });
+      return;
+    }
+    items.push({ path: filePath, hasResolvedMeta: false });
+  };
+
+  if (serverEntries && serverEntries.length > 0) {
+    for (const entry of serverEntries) {
+      if (!entry.path.toLowerCase().includes(needle)) continue;
+      pushMatch(entry.path);
+    }
+  }
+  if (serverFiles) {
+    for (const filePath of serverFiles) {
+      if (!filePath.toLowerCase().includes(needle)) continue;
+      pushMatch(filePath);
+    }
+  }
+  for (const entry of loadedByKey.values()) {
+    if (!entry.path.toLowerCase().includes(needle)) continue;
+    pushMatch(entry.path);
+  }
+
+  return items;
+}
+
 export function mergeFileTreeSearchMatches(
   needleRaw: string,
   serverFiles: readonly string[] | null,
   loadedEntries: Iterable<WorkspaceTreeEntry>,
   caseInsensitive: boolean
 ): string[] {
-  const needle = needleRaw.trim().toLowerCase();
-  if (!needle) return [];
-  const seen = new Set<string>();
-  const items: string[] = [];
-
-  if (serverFiles) {
-    for (const filePath of serverFiles) {
-      if (!filePath.toLowerCase().includes(needle)) continue;
-      const key = normalizeTreePathKey(filePath, caseInsensitive);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      items.push(filePath);
-    }
-  }
-
-  for (const entry of loadedEntries) {
-    if (entry.kind !== 'file') continue;
-    if (!entry.path.toLowerCase().includes(needle)) continue;
-    const key = normalizeTreePathKey(entry.path, caseInsensitive);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    items.push(entry.path);
-  }
-
-  return items;
+  return mergeFileTreeSearchMatchItems(needleRaw, serverFiles, null, loadedEntries, caseInsensitive).map(
+    (item) => item.path
+  );
 }
 
 export const WORKSPACE_PANEL_TAB_STORAGE_KEY = 'agy_webui_right_panel_tab_v1';
@@ -408,6 +475,8 @@ export function resolveWorkspaceLightboxTarget(req: {
   size?: number;
   isImage?: boolean;
   mediaKind?: WorkspaceMediaKind | null;
+  /** When true, trust server target-resolved `isImage` / `mediaKind` instead of guessing from display path extension. */
+  strictResolvedMeta?: boolean;
 }): WorkspaceLightboxTarget | null {
   const filePath = req.path.trim();
   if (!filePath) return null;
@@ -415,7 +484,10 @@ export function resolveWorkspaceLightboxTarget(req: {
   const name = req.name?.trim() || fallbackName;
   const copyPath = req.copyPath?.trim() || filePath;
 
-  if (req.isImage || isWorkspaceImagePath(filePath)) {
+  const isImage = req.strictResolvedMeta
+    ? Boolean(req.isImage)
+    : Boolean(req.isImage || isWorkspaceImagePath(filePath));
+  if (isImage) {
     const params = new URLSearchParams({ path: filePath });
     if (req.cwd) params.set('cwd', req.cwd);
     const url = `/api/workspaces/image?${params.toString()}`;
@@ -430,7 +502,9 @@ export function resolveWorkspaceLightboxTarget(req: {
     };
   }
 
-  const mediaKind = req.mediaKind ?? classifyMediaKind(undefined, filePath);
+  const mediaKind = req.strictResolvedMeta
+    ? (req.mediaKind ?? null)
+    : (req.mediaKind ?? classifyMediaKind(undefined, filePath));
   if (mediaKind) {
     const inlineParams = new URLSearchParams({ path: filePath });
     if (req.cwd) inlineParams.set('cwd', req.cwd);

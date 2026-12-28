@@ -22,6 +22,7 @@ import {
   isWorkspaceImagePath,
   lookupTreeGitStatus,
   MAX_RENDER_TREE_DEPTH,
+  mergeFileTreeSearchMatchItems,
   mergeFileTreeSearchMatches,
   parseLocalPanelSlashCommand,
   parseSideChatStore,
@@ -177,19 +178,24 @@ import {
 import {
   APPEARANCE_CSS_HOOKS_REFERENCE,
   AppearanceSyncCoordinator,
+  acquireThemeColorOverlay,
+  applyAppearanceToDocument,
   applyWorkspaceAccentBinding,
   acquireChatOverlayLock,
+  blendHexWithOverlay,
   buildCssPreviewConfirmSaveInput,
   buildCustomTokensCss,
   buildRemoveWorkspaceAccentUpdater,
   cancelActiveWorkspaceTransition,
   clampWorkspaceTransitionDurationMs,
   createNextCssPreviewState,
+  DEFAULT_LOCAL_APPEARANCE_PREFS,
   DEFAULT_WORKSPACE_TRANSITION_MS,
   executeAppearanceRefresh,
   executeAppearanceSave,
   formatWorkspaceAccentDisplay,
   getActiveChatOverlayCount,
+  getEffectiveThemeColor,
   hasActiveChatOverlay,
   isSafeThemeMode,
   lockChromeEnterPace,
@@ -205,6 +211,7 @@ import {
   resolveAppearanceSaveInput,
   resolveEffectiveAccent,
   resolveEffectiveDark,
+  resolveManifestHref,
   resolveWorkspaceAccentBindingKey,
   resolveWorkspaceAccentRemovalTarget,
   runWithThemeTransition,
@@ -10876,5 +10883,285 @@ test('REVIEW_20261222_02: readonly media cross-workspace isolation & streamFileW
     attachments.dispose();
     server.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('PWA theme-color modal scrim blending, dual-manifest sync, and manifest JSON invariants', async () => {
+  // 1. Pure alpha blending & fail-safe parsing (HEX 3/4/6/8, RGB(A), HSL(A), OKLCH, alpha semantics)
+  assert.equal(blendHexWithOverlay('#ffffff', 0.65), '#5b5d68');
+  assert.equal(blendHexWithOverlay('#fff', 0.5, '#000'), '#808080');
+  assert.equal(blendHexWithOverlay('rgb(255, 255, 255)', 0.9, '#020617'), '#1b1f2e');
+  assert.equal(blendHexWithOverlay('rgb(255 255 255)', 0.25, '#020617'), '#c0c1c5');
+  assert.equal(blendHexWithOverlay('hsl(35 70% 90%)', 0.25, '#020617'), '#bab0a4');
+  assert.equal(blendHexWithOverlay('oklch(0.9 0.05 80)', 0.25, '#020617'), '#b4a691');
+  // Translucent bases preserve alpha when composited standalone and flatten cleanly over an explicit backdrop
+  assert.equal(blendHexWithOverlay('#ff000080', 0.5, '#000000'), 'rgba(85, 0, 0, 0.751)');
+  assert.equal(blendHexWithOverlay('hsl(35 70% 90% / 0.5)', 0.25, '#020617', '#ffffff'), '#bdb8b5');
+  assert.equal(blendHexWithOverlay('#ffffff', 0), '#ffffff');
+  assert.equal(blendHexWithOverlay('var(--custom)', 0.65), 'var(--custom)');
+  assert.equal(resolveManifestHref(true), '/manifest.webmanifest');
+  assert.equal(resolveManifestHref(false), '/manifest-light.webmanifest');
+
+  // 2. Dual static manifests share identity/scope and differ only in theme/background colors
+  const [darkRaw, lightRaw] = await Promise.all([
+    fs.readFile(path.resolve('public/manifest.webmanifest'), 'utf8'),
+    fs.readFile(path.resolve('public/manifest-light.webmanifest'), 'utf8'),
+  ]);
+  const darkManifest = JSON.parse(darkRaw) as Record<string, unknown>;
+  const lightManifest = JSON.parse(lightRaw) as Record<string, unknown>;
+  assert.equal(darkManifest.id, '/');
+  assert.equal(lightManifest.id, '/');
+  assert.equal(darkManifest.scope, '/');
+  assert.equal(lightManifest.scope, '/');
+  assert.equal(darkManifest.start_url, '/');
+  assert.equal(lightManifest.start_url, '/');
+  assert.equal(darkManifest.background_color, '#0b0f17');
+  assert.equal(darkManifest.theme_color, '#0b0f17');
+  assert.equal(lightManifest.background_color, '#ffffff');
+  assert.equal(lightManifest.theme_color, '#ffffff');
+
+  // 3. DOM synchronization: manifest link switches by color mode, stacked scrim overlays pick strongest & restore cleanly
+  type FakeHeadNode = {
+    tagName: string;
+    name: string;
+    content: string;
+    rel: string;
+    href: string;
+    id: string;
+    textContent: string;
+    parentNode: unknown;
+    getAttribute: (attr: string) => string | null;
+    remove: () => void;
+  };
+  const headNodes: FakeHeadNode[] = [];
+  const createHeadNode = (tag: string): FakeHeadNode => {
+    const node: FakeHeadNode = {
+      tagName: tag.toUpperCase(),
+      name: '',
+      content: '',
+      rel: '',
+      href: '',
+      id: '',
+      textContent: '',
+      parentNode: null,
+      getAttribute(attr: string) {
+        if (attr === 'content') return node.content;
+        if (attr === 'href') return node.href;
+        if (attr === 'name') return node.name;
+        if (attr === 'rel') return node.rel;
+        return null;
+      },
+      remove() {
+        const idx = headNodes.indexOf(node);
+        if (idx >= 0) headNodes.splice(idx, 1);
+        node.parentNode = null;
+      },
+    };
+    return node;
+  };
+
+  const fakeHead = {
+    querySelectorAll(selector: string) {
+      const metaMatch = /^meta\[name="([^"]+)"\]$/.exec(selector);
+      if (metaMatch) {
+        return headNodes.filter((n) => n.tagName === 'META' && n.name === metaMatch[1]);
+      }
+      if (selector === 'link[rel="manifest"]') {
+        return headNodes.filter((n) => n.tagName === 'LINK' && n.rel === 'manifest');
+      }
+      return [];
+    },
+    appendChild(node: FakeHeadNode) {
+      headNodes.push(node);
+      node.parentNode = fakeHead;
+      return node;
+    },
+  };
+  const rootClasses = new Set<string>();
+  const fakeDoc = {
+    head: fakeHead,
+    documentElement: {
+      dataset: {} as Record<string, string>,
+      classList: {
+        toggle(cls: string, force?: boolean) {
+          if (force) rootClasses.add(cls);
+          else rootClasses.delete(cls);
+        },
+      },
+      style: {
+        setProperty() {},
+      },
+    },
+    createElement: createHeadNode,
+    getElementById(id: string) {
+      return headNodes.find((n) => n.id === id) ?? null;
+    },
+  };
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = fakeDoc;
+  let releaseModal: (() => void) | null = null;
+  let releaseLightbox: (() => void) | null = null;
+  try {
+    const readMeta = (name: string) =>
+      headNodes.find((n) => n.tagName === 'META' && n.name === name)?.content ?? null;
+    const readManifest = () =>
+      headNodes.find((n) => n.tagName === 'LINK' && n.rel === 'manifest')?.href ?? null;
+
+    applyAppearanceToDocument({
+      config: DEFAULT_APPEARANCE_CONFIG,
+      local: { ...DEFAULT_LOCAL_APPEARANCE_PREFS, colorMode: 'light' },
+      isDark: false,
+    });
+    assert.equal(readMeta('theme-color'), '#ffffff');
+    assert.equal(readManifest(), '/manifest-light.webmanifest');
+
+    releaseModal = acquireThemeColorOverlay(0.65);
+    assert.equal(readMeta('theme-color'), '#5b5d68');
+    assert.equal(getEffectiveThemeColor(), '#5b5d68');
+
+    releaseLightbox = acquireThemeColorOverlay(0.9);
+    assert.equal(readMeta('theme-color'), '#1b1f2e');
+
+    // Switching theme while scrim is active recomputes dimmed status-bar color from the new base
+    applyAppearanceToDocument({
+      config: DEFAULT_APPEARANCE_CONFIG,
+      local: { ...DEFAULT_LOCAL_APPEARANCE_PREFS, colorMode: 'dark' },
+      isDark: true,
+    });
+    assert.equal(readManifest(), '/manifest.webmanifest');
+    assert.equal(readMeta('theme-color'), blendHexWithOverlay('#0f172a', 0.9));
+
+    releaseLightbox();
+    releaseLightbox(); // idempotent double release
+    releaseLightbox = null;
+    assert.equal(readMeta('theme-color'), blendHexWithOverlay('#0f172a', 0.65));
+
+    releaseModal();
+    releaseModal = null;
+    assert.equal(readMeta('theme-color'), '#0f172a');
+    assert.equal(getEffectiveThemeColor(), '#0f172a');
+
+    // Custom non-HEX/RGB surface (HSL & translucent HSLA) blends accurately under modal scrims and restores cleanly
+    applyAppearanceToDocument({
+      config: {
+        ...DEFAULT_APPEARANCE_CONFIG,
+        customTokens: { light: { surface: 'hsl(35 70% 90%)' } },
+      },
+      local: { ...DEFAULT_LOCAL_APPEARANCE_PREFS, colorMode: 'light' },
+      isDark: false,
+    });
+    assert.equal(readMeta('theme-color'), 'hsl(35 70% 90%)');
+    releaseModal = acquireThemeColorOverlay(0.25);
+    assert.equal(readMeta('theme-color'), '#bab0a4');
+    releaseModal();
+    releaseModal = null;
+    assert.equal(readMeta('theme-color'), 'hsl(35 70% 90%)');
+  } finally {
+    releaseLightbox?.();
+    releaseModal?.();
+    if (origDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = origDoc;
+    }
+  }
+});
+
+test('REVIEW_20261227_05 P3-01: File tree search preserves loaded and server target-resolved media metadata', async () => {
+  // 1. Loaded tree metadata (e.g. extensionless symlink pointing to PDF) wins even if server only returns string paths
+  const mergedFromLoaded = mergeFileTreeSearchMatchItems(
+    'docs',
+    ['docs/linked-report', 'docs/alias-image.png'],
+    null,
+    [
+      { name: 'linked-report', path: 'docs/linked-report', kind: 'file', size: 4096, mediaKind: 'pdf' },
+      { name: 'alias-image.png', path: 'docs/alias-image.png', kind: 'file', size: 128 },
+    ],
+    true
+  );
+  assert.equal(mergedFromLoaded.length, 2);
+  assert.deepEqual(mergedFromLoaded[0], {
+    path: 'docs/linked-report',
+    size: 4096,
+    mediaKind: 'pdf',
+    hasResolvedMeta: true,
+  });
+  // Explicit server-resolved non-media entry preserves `hasResolvedMeta: true` so UI does not misclassify by `.png` name
+  assert.deepEqual(mergedFromLoaded[1], {
+    path: 'docs/alias-image.png',
+    size: 128,
+    hasResolvedMeta: true,
+  });
+  // Verify strictResolvedMeta routes extensionless PDF alias to lightbox & `.png` text alias to text viewer
+  assert.equal(
+    resolveWorkspaceLightboxTarget({
+      path: mergedFromLoaded[0].path,
+      cwd: '/ws',
+      isImage: mergedFromLoaded[0].isImage,
+      mediaKind: mergedFromLoaded[0].mediaKind,
+      strictResolvedMeta: mergedFromLoaded[0].hasResolvedMeta,
+    })?.kind,
+    'pdf'
+  );
+  assert.equal(
+    resolveWorkspaceLightboxTarget({
+      path: mergedFromLoaded[1].path,
+      cwd: '/ws',
+      strictResolvedMeta: mergedFromLoaded[1].hasResolvedMeta,
+    }),
+    null
+  );
+
+  // 2. Unloaded entries returned by `/api/workspaces/files` retain server target-resolved `entries` metadata
+  // including reverse aliases (e.g. `readme-alias.pdf` whose resolved target is plain text, so no mediaKind/isImage)
+  const mergedFromServerEntries = mergeFileTreeSearchMatchItems(
+    'sub',
+    ['sub/deep-pdf', 'sub/deep-photo', 'sub/readme-alias.pdf'],
+    [
+      { path: 'sub/deep-pdf', mediaKind: 'pdf' },
+      { path: 'sub/deep-photo', isImage: true },
+      { path: 'sub/readme-alias.pdf' },
+    ],
+    [],
+    false
+  );
+  assert.deepEqual(mergedFromServerEntries, [
+    { path: 'sub/deep-pdf', mediaKind: 'pdf', hasResolvedMeta: true },
+    { path: 'sub/deep-photo', isImage: true, hasResolvedMeta: true },
+    { path: 'sub/readme-alias.pdf', hasResolvedMeta: true },
+  ]);
+  assert.equal(
+    resolveWorkspaceLightboxTarget({
+      path: 'sub/readme-alias.pdf',
+      cwd: '/ws',
+      strictResolvedMeta: true,
+    }),
+    null,
+    'Reverse-aliased `.pdf` resolved by server as text must NOT route to PDF lightbox'
+  );
+
+  // 3. WorkspaceService.searchFileEntries classifies media & image files consistently with listWorkspaceTree
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev27-r5-search-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.mkdir(path.join(wsDir, 'assets'), { recursive: true });
+  await fs.writeFile(path.join(wsDir, 'assets', 'manual.pdf'), '%PDF-1.4\n', 'utf8');
+  await fs.writeFile(path.join(wsDir, 'assets', 'cover.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  await fs.writeFile(path.join(wsDir, 'assets', 'notes.txt'), 'hello', 'utf8');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+  try {
+    const svc = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+    const entries = await svc.searchFileEntries(wsDir, 'assets', 20);
+    const byPath = new Map(entries.map((e) => [e.path, e]));
+    assert.equal(byPath.get('assets/manual.pdf')?.mediaKind, 'pdf');
+    assert.equal(byPath.get('assets/cover.png')?.isImage, true);
+    assert.equal(byPath.get('assets/notes.txt')?.mediaKind, undefined);
+    assert.equal(byPath.get('assets/notes.txt')?.isImage, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

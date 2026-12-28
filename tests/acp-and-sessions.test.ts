@@ -32,6 +32,7 @@ import {
 } from '../server/local-customizations.js';
 import { normalizeWorkspacePath, type ServerConfig } from '../server/config.js';
 import { evaluateCliPermission } from '../server/permission-policy.js';
+import { RunningQuotaRefresher } from '../server/running-quota-refresher.js';
 import { createApiRouter } from '../server/routes.js';
 import {
   applyAcpSessionUpdate,
@@ -10221,8 +10222,1162 @@ test('REVIEW_20261222_02: turnEpoch isolation in post-turn scan window, fork clo
       false,
       'must not send ghost session/prompt after closeSession during rehydrate'
     );
+
+    // 5) REVIEW_20261227_05 P2-03: Delayed checkpoint flush two turns later (after Turn 0 USER_INPUT already flushed)
+    // must reconcile Turn 0's fallback placeholder in-place without duplicating or misplacing a divider on Turn 2.
+    const sidDelayed2 = '66666666-2222-4333-8444-555555555555';
+    const delayed2Log = path.join(brainDir, sidDelayed2, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(delayed2Log), { recursive: true });
+    await mgr.loadOrGetSession(sidDelayed2, wsA, false);
+    promptBehavior = 'ok';
+    // Turn 0: /compact flushes its own USER_INPUT during Turn 0, while CHECKPOINT is not written yet -> fallback placeholder
+    await fs.writeFile(
+      delayed2Log,
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: '2026-12-27T02:00:00Z',
+        content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+      }) + '\n',
+      'utf8'
+    );
+    const d0 = await mgr.acceptAndStartPrompt(sidDelayed2, '/compact');
+    await d0.completion;
+    // Turn 1: normal prompt finishes while transcript still has not flushed CHECKPOINT or Turn 1 USER_INPUT
+    const d1 = await mgr.acceptAndStartPrompt(sidDelayed2, 'turn 1 question');
+    await d1.completion;
+    // Turn 2: transcript finally flushes Turn 0 CHECKPOINT + Turn 1 USER_INPUT + Turn 2 USER_INPUT in order
+    await fs.appendFile(
+      delayed2Log,
+      [
+        JSON.stringify({
+          step_index: 2,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-27T02:00:03Z',
+          input_tokens: 99_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_500,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-27T02:00:10Z',
+          content: '<USER_REQUEST>\nturn 1 question\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-27T02:00:20Z',
+          content: '<USER_REQUEST>\nturn 2 question\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const d2 = await mgr.acceptAndStartPrompt(sidDelayed2, 'turn 2 question');
+    await d2.completion;
+    const snapDelayed2 = await mgr.loadOrGetSession(sidDelayed2, wsA, false);
+    const allCompactsD2 = snapDelayed2.messages.filter(
+      (m) => m.role === 'system' && m.blocks.some((b) => b.kind === 'compaction')
+    );
+    assert.equal(allCompactsD2.length, 1, 'Delayed checkpoint must reconcile Turn 0 placeholder without creating a duplicate divider');
+    const d0Idx = snapDelayed2.messages.findIndex((m) => m.id === d0.message.id);
+    const d0Sys = snapDelayed2.messages[d0Idx + 1];
+    assert.equal(d0Sys?.id, allCompactsD2[0].id, 'Compaction divider must stay anchored right after Turn 0');
+    assert.equal(
+      d0Sys?.blocks[0].kind === 'compaction' ? d0Sys.blocks[0].compaction.beforeTokens : undefined,
+      99_000,
+      'Turn 0 placeholder must be enriched with delayed 99,000 token stats'
+    );
+
+    // 6) Verify dead empty-session placeholder IS evicted once transcript advances past its USER_INPUT without a CHECKPOINT
+    const sidDeadAdv = '77777777-2222-4333-8444-555555555555';
+    const deadAdvLog = path.join(brainDir, sidDeadAdv, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(deadAdvLog), { recursive: true });
+    await fs.writeFile(
+      deadAdvLog,
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: '2026-12-27T03:00:00Z',
+        content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+      }) + '\n',
+      'utf8'
+    );
+    await mgr.loadOrGetSession(sidDeadAdv, wsA, false);
+    const e0 = await mgr.acceptAndStartPrompt(sidDeadAdv, '/compact');
+    await e0.completion;
+    // Turn 1 advances transcript past Turn 0 with no CHECKPOINT -> proves Turn 0 will never receive a CHECKPOINT
+    await fs.appendFile(
+      deadAdvLog,
+      JSON.stringify({
+        step_index: 2,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: '2026-12-27T03:00:10Z',
+        content: '<USER_REQUEST>\nnormal turn 1\n</USER_REQUEST>',
+      }) + '\n',
+      'utf8'
+    );
+    const e1 = await mgr.acceptAndStartPrompt(sidDeadAdv, 'normal turn 1');
+    await e1.completion;
+    // Turn 2 runs a real /compact with CHECKPOINT -> must NOT reconcile into dead Turn 0 placeholder
+    await fs.appendFile(
+      deadAdvLog,
+      [
+        JSON.stringify({
+          step_index: 3,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-27T03:00:20Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-27T03:00:22Z',
+          input_tokens: 77_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_200,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const e2 = await mgr.acceptAndStartPrompt(sidDeadAdv, '/compact');
+    await e2.completion;
+    const snapDeadAdv = await mgr.loadOrGetSession(sidDeadAdv, wsA, false);
+    const e0Idx = snapDeadAdv.messages.findIndex((m) => m.id === e0.message.id);
+    const e2Idx = snapDeadAdv.messages.findIndex((m) => m.id === e2.message.id);
+    const b0 = snapDeadAdv.messages[e0Idx + 1]?.blocks[0];
+    const b2 = snapDeadAdv.messages[e2Idx + 1]?.blocks[0];
+    assert.equal(
+      b0?.kind === 'compaction' ? b0.compaction.beforeTokens : undefined,
+      undefined,
+      'Dead Turn 0 placeholder evicted once transcript advanced must NOT steal Turn 2 stats'
+    );
+    assert.equal(
+      b2?.kind === 'compaction' ? b2.compaction.beforeTokens : undefined,
+      77_000,
+      'Turn 2 /compact must display its own 77,000 token stats'
+    );
+
+    // Scenario C (REVIEW_20261228_01 P2-03): Consecutive `/compact` turns where Turn 0's `/compact`
+    // flushed USER_INPUT + CHECKPOINT, Turn 1's `/compact` finishes before either record flushes (creating
+    // a fallback), and Turn 1's records + Turn 2's normal USER_INPUT flush together before Turn 2 ends.
+    // Turn 1's fallback must NOT bind to Turn 0's already-checkpointed transcriptTurnIndex; instead it
+    // reconciles in place with 42,000 tokens without emitting a duplicate divider under Turn 2.
+    const sidConsec = '77777777-2222-4222-8222-222222222223';
+    const consecLog = path.join(brainDir, sidConsec, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(consecLog), { recursive: true });
+    await mgr.loadOrGetSession(sidConsec, wsA, false);
+
+    // Turn 0: `/compact` writes both USER_INPUT (turn 0) and CHECKPOINT (step 1) immediately
+    await fs.writeFile(
+      consecLog,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-28T01:00:00Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-28T01:00:02Z',
+          input_tokens: 60_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_000,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const c0 = await mgr.acceptAndStartPrompt(sidConsec, '/compact');
+    await c0.completion;
+
+    // Turn 1: consecutive `/compact` completes before either USER_INPUT or CHECKPOINT flushes -> fallback created
+    const c1 = await mgr.acceptAndStartPrompt(sidConsec, '/compact');
+    await c1.completion;
+
+    // Before Turn 2 ends, Turn 1's USER_INPUT + CHECKPOINT (42,000) and Turn 2's normal USER_INPUT flush in order
+    await fs.appendFile(
+      consecLog,
+      [
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-28T01:00:10Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-28T01:00:12Z',
+          input_tokens: 42_000,
+          cache_read_tokens: 0,
+          output_tokens: 900,
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-28T01:00:20Z',
+          content: '<USER_REQUEST>\nnormal turn after consecutive compact\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const c2 = await mgr.acceptAndStartPrompt(sidConsec, 'normal turn after consecutive compact');
+    await c2.completion;
+
+    const snapConsec = await mgr.loadOrGetSession(sidConsec, wsA, false);
+    const consecCompacts = snapConsec.messages.filter((m) => m.blocks.some((b) => b.kind === 'compaction'));
+    assert.equal(consecCompacts.length, 2, 'Consecutive /compact must have exactly 2 compaction dividers (no duplicate on Turn 2)');
+    const c0Idx = snapConsec.messages.findIndex((m) => m.id === c0.message.id);
+    const c1Idx = snapConsec.messages.findIndex((m) => m.id === c1.message.id);
+    const c2Idx = snapConsec.messages.findIndex((m) => m.id === c2.message.id);
+    const cb0 = snapConsec.messages[c0Idx + 1]?.blocks[0];
+    const cb1 = snapConsec.messages[c1Idx + 1]?.blocks[0];
+    const cb2 = snapConsec.messages[c2Idx + 1]?.blocks[0];
+    assert.equal(cb0?.kind === 'compaction' ? cb0.compaction.beforeTokens : undefined, 60_000);
+    assert.equal(
+      cb1?.kind === 'compaction' ? cb1.compaction.beforeTokens : undefined,
+      42_000,
+      'Turn 1 fallback placeholder must reconcile in-place with 42,000 tokens'
+    );
+    assert.notEqual(
+      cb2?.kind,
+      'compaction',
+      'Turn 2 normal prompt must NOT receive a duplicate misplaced compaction divider'
+    );
+
+    // Scenario D (REVIEW_20261228_02 P2-03): Turn 0 `/compact` flushed USER_INPUT only (creating exact
+    // fallback F0 with transcriptTurnIndex=0). During Turn 1 `/compact`, ONLY Turn 0's delayed CHECKPOINT
+    // (99,000) arrives while Turn 1's USER_INPUT has NOT flushed yet. Turn 0's CHECKPOINT must reconcile
+    // into F0 (NOT steal Turn 1's slot), AND Turn 1 must still create its own fallback F1 so Turn 1's
+    // delayed records (42,000) reconcile into Turn 1 on Turn 2 instead of spilling into Turn 2's normal turn.
+    const sidStaggered = '77777777-2222-4222-8222-222222222224';
+    const staggeredLog = path.join(brainDir, sidStaggered, '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(staggeredLog), { recursive: true });
+    await mgr.loadOrGetSession(sidStaggered, wsA, false);
+
+    // Turn 0: `/compact` flushes only USER_INPUT -> creates fallback F0 with exact transcriptTurnIndex=0
+    await fs.writeFile(
+      staggeredLog,
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: '2026-12-28T02:00:00Z',
+        content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+      }) + '\n',
+      'utf8'
+    );
+    const s0 = await mgr.acceptAndStartPrompt(sidStaggered, '/compact');
+    await s0.completion;
+
+    // Before Turn 1 completes, ONLY Turn 0's delayed CHECKPOINT (99,000) flushes (Turn 1 USER_INPUT still missing)
+    await fs.appendFile(
+      staggeredLog,
+      JSON.stringify({
+        step_index: 1,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-28T02:00:03Z',
+        input_tokens: 99_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_100,
+      }) + '\n',
+      'utf8'
+    );
+    const s1 = await mgr.acceptAndStartPrompt(sidStaggered, '/compact');
+    await s1.completion;
+
+    // Before Turn 2 completes, Turn 1's USER_INPUT + CHECKPOINT (42,000) and Turn 2's normal USER_INPUT flush
+    await fs.appendFile(
+      staggeredLog,
+      [
+        JSON.stringify({
+          step_index: 2,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-28T02:00:10Z',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: '2026-12-28T02:00:12Z',
+          input_tokens: 42_000,
+          cache_read_tokens: 0,
+          output_tokens: 800,
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-28T02:00:20Z',
+          content: '<USER_REQUEST>\nnormal turn after staggered compacts\n</USER_REQUEST>',
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const s2 = await mgr.acceptAndStartPrompt(sidStaggered, 'normal turn after staggered compacts');
+    await s2.completion;
+
+    const snapStaggered = await mgr.loadOrGetSession(sidStaggered, wsA, false);
+    const staggeredCompacts = snapStaggered.messages.filter((m) => m.blocks.some((b) => b.kind === 'compaction'));
+    assert.equal(staggeredCompacts.length, 2, 'Staggered consecutive /compact must have exactly 2 compaction dividers');
+    const s0Idx = snapStaggered.messages.findIndex((m) => m.id === s0.message.id);
+    const s1Idx = snapStaggered.messages.findIndex((m) => m.id === s1.message.id);
+    const s2Idx = snapStaggered.messages.findIndex((m) => m.id === s2.message.id);
+    const sb0 = snapStaggered.messages[s0Idx + 1]?.blocks[0];
+    const sb1 = snapStaggered.messages[s1Idx + 1]?.blocks[0];
+    const sb2 = snapStaggered.messages[s2Idx + 1]?.blocks[0];
+    assert.equal(
+      sb0?.kind === 'compaction' ? sb0.compaction.beforeTokens : undefined,
+      99_000,
+      'Turn 0 fallback must reconcile with Turn 0 delayed 99,000 tokens'
+    );
+    assert.equal(
+      sb1?.kind === 'compaction' ? sb1.compaction.beforeTokens : undefined,
+      42_000,
+      'Turn 1 must keep its own fallback and reconcile with Turn 1 delayed 42,000 tokens'
+    );
+    assert.notEqual(
+      sb2?.kind,
+      'compaction',
+      'Turn 2 normal prompt must NOT inherit Turn 1 compaction divider'
+    );
   } finally {
     attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RunningQuotaRefresher & CliBridge: mid-turn periodic refresh, Option B turn-end settle, idle/no-client gating, & SessionManager wiring', async () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const makeUsage = (pct: number, fetchedAt = new Date().toISOString()) => ({
+    fetchedAt,
+    groups: [
+      {
+        name: 'Gemini',
+        buckets: [
+          {
+            id: 'gemini-5h',
+            name: '5h',
+            window: '5h',
+            remainingFraction: pct / 100,
+            remainingPercent: pct,
+            resetTime: '2026-12-28T10:00:00Z',
+          },
+        ],
+      },
+    ],
+  });
+
+  // 1) Short turn (< intervalMs): never refreshes mid-turn; onTurnFinished uses standard TTL (no minCooldownMs)
+  {
+    const running = new Set<string>();
+    const refreshCalls: Array<{ minCooldownMs?: number } | undefined> = [];
+    const broadcasts: number[] = [];
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 120,
+      turnEndSettleCooldownMs: 40,
+      getRunningSessionIds: () => Array.from(running),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: () => 0,
+      refreshUsage: async (opts) => {
+        refreshCalls.push(opts);
+        return makeUsage(95);
+      },
+      broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      running.add('s-short');
+      refresher.syncRunningState();
+      // Calling onClientActive() during a short turn when no tick was skipped must NOT spawn a spurious fetch
+      refresher.onClientActive();
+      await sleep(35);
+      assert.equal(refreshCalls.length, 0, 'Short turn must not refresh before first interval');
+
+      running.delete('s-short');
+      refresher.onTurnFinished('s-short');
+      await sleep(20);
+      assert.equal(refreshCalls.length, 1);
+      assert.equal(refreshCalls[0], undefined, 'Short turn finish must use standard TTL (no Option B override)');
+      assert.deepEqual(broadcasts, [95]);
+
+      // After idle, no further periodic refreshes should ever run
+      await sleep(160);
+      assert.equal(refreshCalls.length, 1, 'Idle refresher must not fire after turn finishes');
+    } finally {
+      refresher.dispose();
+    }
+  }
+
+  // 2) Long turn (>= intervalMs): refreshes periodically mid-turn, then Option B passes turnEndSettleCooldownMs on finish
+  {
+    const running = new Set<string>(['s-long']);
+    const refreshCalls: Array<{ minCooldownMs?: number } | undefined> = [];
+    const broadcasts: number[] = [];
+    let pct = 90;
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 45,
+      turnEndSettleCooldownMs: 25,
+      getRunningSessionIds: () => Array.from(running),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: () => 0,
+      refreshUsage: async (opts) => {
+        refreshCalls.push(opts);
+        pct -= 5;
+        return makeUsage(pct);
+      },
+      broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresher.syncRunningState();
+      await sleep(115);
+      assert.ok(refreshCalls.length >= 2, `Expected >=2 mid-turn refreshes, got ${refreshCalls.length}`);
+      assert.ok(refreshCalls.every((c) => c === undefined), 'Mid-turn ticks must use standard passive TTL');
+
+      const midCount = refreshCalls.length;
+      running.delete('s-long');
+      refresher.onTurnFinished('s-long');
+      await sleep(20);
+      assert.equal(refreshCalls.length, midCount + 1);
+      assert.deepEqual(
+        refreshCalls[midCount],
+        { minCooldownMs: 25 },
+        'Long turn with mid-turn refreshes must trigger Option B settle cooldown on finish'
+      );
+      assert.equal(broadcasts.length, midCount + 1);
+    } finally {
+      refresher.dispose();
+    }
+  }
+
+  // 3) No active WS clients skips CLI calls during unattended run; client reconnect/sync_quota catches up immediately
+  {
+    const running = new Set<string>(['s-unattended']);
+    let hasClients = false;
+    let refreshCount = 0;
+    const broadcasts: number[] = [];
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 40,
+      turnEndSettleCooldownMs: 20,
+      getRunningSessionIds: () => Array.from(running),
+      hasActiveClients: () => hasClients,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: () => 0,
+      refreshUsage: async () => {
+        refreshCount += 1;
+        return makeUsage(70);
+      },
+      broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresher.syncRunningState();
+      await sleep(105);
+      assert.equal(refreshCount, 0, 'Unattended run with 0 active WS clients must skip CLI refresh');
+
+      hasClients = true;
+      refresher.onClientActive();
+      await sleep(20);
+      assert.equal(refreshCount, 1, 'Client reconnect after skipped tick must catch up immediately');
+      assert.deepEqual(broadcasts, [70]);
+    } finally {
+      refresher.dispose();
+    }
+  }
+
+  // 4) Manual refresh alignment, maintenance skip, and dispose safety during in-flight fetch
+  {
+    const running = new Set<string>(['s-align']);
+    let maintenance = true;
+    let remainingDelay = 50;
+    let refreshCount = 0;
+    let resolveInFlight: (u: ReturnType<typeof makeUsage> | null) => void = () => {};
+    const broadcasts: number[] = [];
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 35,
+      getRunningSessionIds: () => Array.from(running),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => maintenance,
+      getNextRefreshDelayMs: () => remainingDelay,
+      refreshUsage: async () => {
+        refreshCount += 1;
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+      broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresher.syncRunningState();
+      await sleep(55);
+      assert.equal(refreshCount, 0, 'Maintenance mode must skip mid-turn refresh');
+
+      maintenance = false;
+      // Next tick sees remainingDelay=50 (simulating recent manual refresh) -> defers instead of calling refreshUsage
+      await sleep(45);
+      assert.equal(refreshCount, 0, 'Tick must defer when cache cooldown remains');
+
+      remainingDelay = 0;
+      await sleep(75);
+      assert.equal(refreshCount, 1, 'Tick must run once remaining manual-refresh cooldown expires');
+
+      // Dispose while in-flight -> late resolution must NOT broadcast or reschedule
+      refresher.dispose();
+      resolveInFlight(makeUsage(50));
+      await sleep(25);
+      assert.equal(broadcasts.length, 0, 'Disposed refresher must suppress late broadcast');
+    } finally {
+      refresher.dispose();
+    }
+  }
+
+  // 5) CliBridge.refreshUsageIfStale({ minCooldownMs }) & getNextPassiveUsageRefreshDelayMs()
+  {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-running-quota-cli-'));
+    try {
+      const cfg: ServerConfig = {
+        host: '127.0.0.1',
+        port: 3080,
+        authToken: 'test-token-strong-12345',
+        authTokenGenerated: false,
+        authTokenWeak: false,
+        authTokenFile: path.join(tmpDir, '.agy-webui.token'),
+        allowedOrigins: [],
+        agyBin: 'agy',
+        agySettingsPath: path.join(tmpDir, 'nonexistent-settings.json'),
+        applyCliPermissions: false,
+        extraWorkspaces: [tmpDir],
+        processPerSession: false,
+        quotaCacheTtlMs: 300_000,
+        projectRoot: tmpDir,
+        childEnv: process.env,
+        proxySummary: 'none',
+      };
+      const cli = new CliBridge(cfg);
+      let nextMode: 'ok' | 'err' = 'ok';
+      let pct = 100;
+      const calls: Array<{ inc: boolean; force: boolean }> = [];
+      (
+        cli as unknown as { fetchUsageAndCredits: (inc?: boolean, force?: boolean) => Promise<unknown> }
+      ).fetchUsageAndCredits = async (inc = true, force = false) => {
+        calls.push({ inc, force });
+        if (nextMode === 'err') {
+          return { fetchedAt: new Date().toISOString(), groups: [], error: 'upstream 503' };
+        }
+        pct -= 10;
+        return makeUsage(pct);
+      };
+
+      // Initial passive fetch succeeds (includeCredits=false)
+      const u1 = await cli.refreshUsageIfStale();
+      assert.equal(u1?.groups[0].buckets[0].remainingPercent, 90);
+      assert.deepEqual(calls, [{ inc: false, force: false }]);
+      assert.ok(cli.getNextPassiveUsageRefreshDelayMs() > 250_000);
+
+      // Only 30s elapsed -> even Option B (60s) must return null
+      const thirtySecAgo = Date.now() - 30_000;
+      (cli as unknown as { lastUsageAttemptAt: number }).lastUsageAttemptAt = thirtySecAgo;
+      (cli as unknown as { cachedUsage: { value: { fetchedAt: string }; expiresAt: number } }).cachedUsage.value.fetchedAt =
+        new Date(thirtySecAgo).toISOString();
+      assert.equal(await cli.refreshUsageIfStale({ minCooldownMs: 60_000 }), null);
+      assert.equal(calls.length, 1);
+
+      // 90s elapsed (< 5m TTL, >= 60s Option B cooldown) -> standard skips, Option B refreshes /usage only!
+      const ninetySecAgo = Date.now() - 90_000;
+      (cli as unknown as { lastUsageAttemptAt: number }).lastUsageAttemptAt = ninetySecAgo;
+      (cli as unknown as { cachedUsage: { value: { fetchedAt: string }; expiresAt: number } }).cachedUsage.value.fetchedAt =
+        new Date(ninetySecAgo).toISOString();
+      assert.equal(await cli.refreshUsageIfStale(), null, 'Standard passive refresh still honors 5-min TTL');
+      const u2 = await cli.refreshUsageIfStale({ minCooldownMs: 60_000 });
+      assert.equal(u2?.groups[0].buckets[0].remainingPercent, 80);
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[1], { inc: false, force: true });
+
+      // Upstream error -> Option B must NOT bypass full 5-min error backoff!
+      nextMode = 'err';
+      const sixMinAgo = Date.now() - 360_000;
+      (cli as unknown as { lastUsageAttemptAt: number }).lastUsageAttemptAt = sixMinAgo;
+      (cli as unknown as { cachedUsage: { expiresAt: number } }).cachedUsage.expiresAt = Date.now() - 1;
+      const errRes = await cli.refreshUsageIfStale();
+      assert.equal(errRes?.error, 'upstream 503');
+      // Advance 90s past error & expire 15s negative cache -> Option B must STILL back off full 5 min
+      (cli as unknown as { lastUsageAttemptAt: number }).lastUsageAttemptAt = Date.now() - 90_000;
+      (cli as unknown as { cachedUsage: { expiresAt: number } }).cachedUsage.expiresAt = Date.now() - 1;
+      assert.equal(
+        await cli.refreshUsageIfStale({ minCooldownMs: 60_000 }),
+        null,
+        'Option B must keep full TTL backoff after upstream error'
+      );
+      assert.equal(calls.length, 3);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 6) Integration: real SessionManager + RunningQuotaRefresher preserves Option B across normal turn finish
+  {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-running-quota-sm-'));
+    const wsDir = path.join(tmpDir, 'ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const attachments = new AttachmentStore(path.join(tmpDir, 'uploads'));
+    let releasePrompt: () => void = () => {};
+    const fakeAcp = {
+      on: () => {},
+      getStatus: () => ({ connected: true, version: '0.1.0' }),
+      ensureStarted: async () => {},
+      request: async (method: string) => {
+        if (method === 'session/new') return { sessionId: '88888888-1111-4111-8111-111111111111' };
+        if (method === 'session/load') return {};
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            releasePrompt = r;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      notify: async () => {},
+    } as unknown as AcpClient;
+
+    const wsSvc = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+
+    const refreshCalls: Array<{ minCooldownMs?: number } | undefined> = [];
+    const mgr = new SessionManager(fakeAcp, wsSvc, {
+      agySettingsPath: settingsPath,
+      applyCliPermissions: false,
+      attachments,
+      brainRoots: [path.join(tmpDir, 'brain')],
+      bootId: 'boot-rq',
+      onTurnFinished: (sid) => refresher.onTurnFinished(sid),
+      onRunningStateChanged: () => refresher.syncRunningState(),
+    });
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 45,
+      turnEndSettleCooldownMs: 25,
+      getRunningSessionIds: () => mgr.getRunningSessionIds(),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: () => 0,
+      refreshUsage: async (opts) => {
+        refreshCalls.push(opts);
+        return makeUsage(85);
+      },
+      broadcastUsage: () => {},
+    });
+    try {
+      const sid = '88888888-1111-4111-8111-111111111111';
+      await mgr.loadOrGetSession(sid, wsDir, false);
+      const started = await mgr.acceptAndStartPrompt(sid, 'run a long job');
+      await sleep(75);
+      assert.ok(refreshCalls.length >= 1, 'Mid-turn periodic refresh must fire while SessionManager turn is running');
+      const midCount = refreshCalls.length;
+      releasePrompt();
+      await started.completion;
+      await sleep(25);
+      assert.equal(refreshCalls.length, midCount + 1, 'Turn end must invoke Option B final settle');
+      assert.deepEqual(
+        refreshCalls[midCount],
+        { minCooldownMs: 25 },
+        'SessionManager normal finish order must preserve midTurnRefreshedSessions for Option B'
+      );
+    } finally {
+      refresher.dispose();
+      attachments.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 7) REVIEW_20261228_02 P2-01: Deferred coalesced turn-end final settle when a long turn finishes
+  // inside the 60s cooldown window OR while the periodic mid-turn refresh is still in flight,
+  // plus unattended client-reconnect catch-up for deferred settle.
+  {
+    // 7a) Finish inside cooldown window + two sessions coalesced into a single deferred final settle
+    const running = new Set<string>(['s-cool-1', 's-cool-2']);
+    let lastRefreshAtMs = 0;
+    let cached: ReturnType<typeof makeUsage> | null = null;
+    const broadcasts: number[] = [];
+    const responses = [75, 60];
+    let respIdx = 0;
+    let refreshCount = 0;
+    const refresher = new RunningQuotaRefresher({
+      intervalMs: 50,
+      turnEndSettleCooldownMs: 140,
+      getRunningSessionIds: () => Array.from(running),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: (opts) => {
+        if (!lastRefreshAtMs) return 0;
+        const win = opts?.minCooldownMs ?? 50;
+        return Math.max(0, lastRefreshAtMs + win - Date.now());
+      },
+      getCachedUsage: () => cached,
+      refreshUsage: async (opts) => {
+        const win = opts?.minCooldownMs ?? 50;
+        if (lastRefreshAtMs && Date.now() - lastRefreshAtMs < win) {
+          return null;
+        }
+        refreshCount += 1;
+        lastRefreshAtMs = Date.now();
+        cached = makeUsage(responses[Math.min(respIdx++, responses.length - 1)]);
+        return cached;
+      },
+      broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresher.syncRunningState();
+      // Wait for first mid-turn refresh -> 75%
+      await sleep(75);
+      assert.deepEqual(broadcasts, [75]);
+
+      // Both long sessions finish INSIDE the 140ms settle cooldown -> must coalesce into ONE deferred settle!
+      running.delete('s-cool-1');
+      refresher.onTurnFinished('s-cool-1');
+      await sleep(15);
+      running.delete('s-cool-2');
+      refresher.onTurnFinished('s-cool-2');
+      assert.equal(refreshCount, 1, 'Inside cooldown, final settle must be deferred rather than fired immediately');
+
+      // Once cooldown elapses, ONE deferred final settle fetches & broadcasts 60%, then stays completely idle
+      await sleep(170);
+      assert.deepEqual(broadcasts, [75, 60], 'Deferred settle must broadcast final 60% usage after cooldown');
+      assert.equal(refreshCount, 2, 'Multiple finishing sessions must coalesce into a single settle fetch');
+      await sleep(150);
+      assert.equal(refreshCount, 2, 'No further polling after deferred final settle completes');
+    } finally {
+      refresher.dispose();
+    }
+
+    // 7b) Turn finishes while the FIRST periodic mid-turn fetch is still in flight -> must still schedule final settle
+    const runningInFlight = new Set<string>(['s-inflight']);
+    let lastAt = 0;
+    let cachedInFlight: ReturnType<typeof makeUsage> | null = null;
+    const broadcastsInFlight: number[] = [];
+    let fetchCalls = 0;
+    let releaseFirstFetch: () => void = () => {};
+    const refresherInFlight = new RunningQuotaRefresher({
+      intervalMs: 30,
+      turnEndSettleCooldownMs: 55,
+      getRunningSessionIds: () => Array.from(runningInFlight),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: (opts) => {
+        if (!lastAt) return 0;
+        const win = opts?.minCooldownMs ?? 30;
+        return Math.max(0, lastAt + win - Date.now());
+      },
+      getCachedUsage: () => cachedInFlight,
+      refreshUsage: async (opts) => {
+        const win = opts?.minCooldownMs ?? 30;
+        if (lastAt && Date.now() - lastAt < win) return null;
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          await new Promise<void>((r) => {
+            releaseFirstFetch = r;
+          });
+          lastAt = Date.now();
+          cachedInFlight = makeUsage(75);
+          return cachedInFlight;
+        }
+        lastAt = Date.now();
+        cachedInFlight = makeUsage(60);
+        return cachedInFlight;
+      },
+      broadcastUsage: (u) => broadcastsInFlight.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresherInFlight.syncRunningState();
+      await sleep(50);
+      assert.equal(fetchCalls, 1, 'First periodic fetch should now be in flight');
+
+      // Turn finishes BEFORE first periodic fetch resolves
+      runningInFlight.delete('s-inflight');
+      refresherInFlight.onTurnFinished('s-inflight');
+      await sleep(10);
+      // Now the pre-finish periodic fetch resolves with stale 75% (stamped with current Date.now()!)
+      releaseFirstFetch();
+      await sleep(20);
+      assert.deepEqual(broadcastsInFlight, [75]);
+
+      // After settle cooldown expires, deferred final settle MUST run and broadcast final 60%
+      await sleep(85);
+      assert.deepEqual(
+        broadcastsInFlight,
+        [75, 60],
+        'Turn ending during in-flight periodic fetch must still settle final 60% after cooldown'
+      );
+    } finally {
+      refresherInFlight.dispose();
+    }
+
+    // 7c) Unattended client disconnect during settle cooldown -> zero idle fetch until client reconnects
+    const runningAway = new Set<string>(['s-away']);
+    let clientsOnline = true;
+    let awayLastAt = 0;
+    let awayCached: ReturnType<typeof makeUsage> | null = null;
+    const awayBroadcasts: number[] = [];
+    let awayCalls = 0;
+    const refresherAway = new RunningQuotaRefresher({
+      intervalMs: 30,
+      turnEndSettleCooldownMs: 45,
+      getRunningSessionIds: () => Array.from(runningAway),
+      hasActiveClients: () => clientsOnline,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: (opts) => {
+        if (!awayLastAt) return 0;
+        const win = opts?.minCooldownMs ?? 30;
+        return Math.max(0, awayLastAt + win - Date.now());
+      },
+      getCachedUsage: () => awayCached,
+      refreshUsage: async (opts) => {
+        const win = opts?.minCooldownMs ?? 30;
+        if (awayLastAt && Date.now() - awayLastAt < win) return null;
+        awayCalls += 1;
+        awayLastAt = Date.now();
+        awayCached = makeUsage(awayCalls === 1 ? 75 : 60);
+        return awayCached;
+      },
+      broadcastUsage: (u) => awayBroadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresherAway.syncRunningState();
+      await sleep(50);
+      assert.deepEqual(awayBroadcasts, [75]);
+
+      // Client disconnects, then turn finishes inside cooldown
+      clientsOnline = false;
+      runningAway.delete('s-away');
+      refresherAway.onTurnFinished('s-away');
+      await sleep(80);
+      assert.equal(awayCalls, 1, 'Deferred settle must NOT run while 0 authorized clients are connected');
+
+      // Client reconnects after cooldown -> immediately settles 60%
+      clientsOnline = true;
+      refresherAway.onClientActive();
+      await sleep(25);
+      assert.deepEqual(awayBroadcasts, [75, 60], 'Reconnecting client must trigger deferred final settle immediately');
+    } finally {
+      refresherAway.dispose();
+    }
+
+    // 7d) REVIEW_20261228_03 P2-01: Session B ends AFTER Session A's deferred settle request has already
+    // been dispatched (still in flight). The earlier settle response (65%) must NOT clear Session B's
+    // newer settle requirement; Session B's final 60% must still settle once cooldown elapses.
+    const runningOverlap = new Set<string>(['s-ov-a', 's-ov-b']);
+    let ovLastAt = 0;
+    let ovCached: ReturnType<typeof makeUsage> | null = null;
+    const ovBroadcasts: number[] = [];
+    let ovCalls = 0;
+    let releaseSettleA: () => void = () => {};
+    let settleAEnteredResolve: () => void = () => {};
+    const settleAEntered = new Promise<void>((r) => {
+      settleAEnteredResolve = r;
+    });
+    const refresherOverlap = new RunningQuotaRefresher({
+      intervalMs: 40,
+      turnEndSettleCooldownMs: 90,
+      getRunningSessionIds: () => Array.from(runningOverlap),
+      hasActiveClients: () => true,
+      isMaintenanceActive: () => false,
+      getNextRefreshDelayMs: (opts) => {
+        if (!ovLastAt) return 0;
+        const win = opts?.minCooldownMs ?? 40;
+        return Math.max(0, ovLastAt + win - Date.now());
+      },
+      getCachedUsage: () => ovCached,
+      refreshUsage: async (opts) => {
+        const win = opts?.minCooldownMs ?? 40;
+        if (ovLastAt && Date.now() - ovLastAt < win) return null;
+        ovCalls += 1;
+        if (ovCalls === 1) {
+          ovLastAt = Date.now();
+          ovCached = makeUsage(75);
+          return ovCached;
+        }
+        if (ovCalls === 2) {
+          settleAEnteredResolve();
+          await new Promise<void>((r) => {
+            releaseSettleA = r;
+          });
+          ovLastAt = Date.now();
+          ovCached = makeUsage(65);
+          return ovCached;
+        }
+        ovLastAt = Date.now();
+        ovCached = makeUsage(60);
+        return ovCached;
+      },
+      broadcastUsage: (u) => ovBroadcasts.push(u.groups[0].buckets[0].remainingPercent),
+    });
+    try {
+      refresherOverlap.syncRunningState();
+      // Mid-turn refresh covers both A and B -> 75%
+      await sleep(65);
+      assert.deepEqual(ovBroadcasts, [75]);
+
+      // A finishes inside cooldown -> schedules settle for A
+      runningOverlap.delete('s-ov-a');
+      refresherOverlap.onTurnFinished('s-ov-a');
+      // Wait until A's settle request has been dispatched and is in flight
+      await settleAEntered;
+
+      // B finishes AFTER A's settle request was already dispatched!
+      runningOverlap.delete('s-ov-b');
+      refresherOverlap.onTurnFinished('s-ov-b');
+      await sleep(15);
+
+      // Now A's earlier settle response resolves with 65%
+      releaseSettleA();
+      await sleep(25);
+      assert.deepEqual(ovBroadcasts, [75, 65]);
+
+      // After cooldown, B's follow-up settle MUST run and broadcast final 60%, then stay idle
+      await sleep(130);
+      assert.deepEqual(
+        ovBroadcasts,
+        [75, 65, 60],
+        'Earlier settle response must NOT clear a turn that finished after that request started'
+      );
+      await sleep(130);
+      assert.equal(ovCalls, 3, 'No further polling after final B settle completes');
+    } finally {
+      refresherOverlap.dispose();
+    }
+  }
+});
+
+test('REVIEW_20261228_04 P2-01: real CliBridge + RunningQuotaRefresher distinguishes pre-finish manual refresh (late /credits) vs post-finish manual refresh', async (t) => {
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 4; i++) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
+  };
+  const makeUsageCmdRes = (pct: number) => ({
+    command: 'usage',
+    status: 'SUCCESS',
+    data: {
+      groups: [
+        {
+          name: 'Gemini',
+          buckets: [
+            {
+              id: 'gemini-5h',
+              name: '5h',
+              window: '5h',
+              remaining_fraction: pct / 100,
+              reset_time: '2026-12-28T10:00:00Z',
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-rev2804-p201-'));
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-28T00:00:00.000Z') });
+
+    const makeCfg = (): ServerConfig => ({
+      host: '127.0.0.1',
+      port: 3080,
+      authToken: 'test-token-strong-12345',
+      authTokenGenerated: false,
+      authTokenWeak: false,
+      authTokenFile: path.join(tmpDir, '.agy-webui.token'),
+      allowedOrigins: [],
+      agyBin: 'agy',
+      agySettingsPath: path.join(tmpDir, 'nonexistent-settings.json'),
+      applyCliPermissions: false,
+      extraWorkspaces: [tmpDir],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      projectRoot: tmpDir,
+      childEnv: process.env,
+      proxySummary: 'none',
+    });
+
+    // Case A: Pre-finish manual refresh whose `/usage` runs at t=365s (65%) and `/credits` resolves
+    // late at t=370s (after turn ends at t=367s with 60%) MUST NOT cancel the deferred final settle.
+    {
+      const cli = new CliBridge(makeCfg());
+      const usagePcts = [75, 65, 60];
+      let usageIdx = 0;
+      let usageExecCount = 0;
+      let releaseLateCredits: () => void = () => {};
+      (cli as unknown as { executeInfoCommand: (c: string) => Promise<unknown> }).executeInfoCommand = async (c) => {
+        if (c === 'usage') {
+          usageExecCount += 1;
+          return makeUsageCmdRes(usagePcts[Math.min(usageIdx++, usagePcts.length - 1)]);
+        }
+        if (c === 'credits') {
+          await new Promise<void>((r) => {
+            releaseLateCredits = r;
+          });
+          return { command: 'credits', status: 'SUCCESS', data: { remaining_credits: 42 } };
+        }
+        return { command: c, status: 'SUCCESS', data: {} };
+      };
+
+      const running = new Set<string>(['s-late-credits']);
+      const broadcasts: number[] = [];
+      const refresher = new RunningQuotaRefresher({
+        intervalMs: 300_000,
+        getRunningSessionIds: () => Array.from(running),
+        hasActiveClients: () => true,
+        isMaintenanceActive: () => false,
+        getNextRefreshDelayMs: (opts) => cli.getNextPassiveUsageRefreshDelayMs(opts),
+        getCachedUsage: () => cli.getCachedUsage(),
+        getCachedUsageSnapshot: () => cli.getCachedUsageSnapshot(),
+        refreshUsage: (opts) => cli.refreshUsageIfStale(opts),
+        broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+      });
+      try {
+        // t=0: Turn starts
+        refresher.syncRunningState();
+        // t=300s: Periodic refresh broadcasts 75%
+        t.mock.timers.tick(300_000);
+        await flushMicrotasks();
+        assert.deepEqual(broadcasts, [75]);
+        assert.equal(usageExecCount, 1);
+
+        // t=365s: User triggers manual refresh (`GET /api/usage?force=1`); `/usage` returns 65% immediately,
+        // while `/credits` remains pending until t=370s.
+        t.mock.timers.tick(65_000);
+        const manualPromise = cli.getUsage(true, true);
+        await flushMicrotasks();
+        assert.equal(usageExecCount, 2);
+
+        // t=367s: Turn finishes with final consumption down to 60%
+        t.mock.timers.tick(2_000);
+        running.delete('s-late-credits');
+        refresher.onTurnFinished('s-late-credits');
+        await flushMicrotasks();
+
+        // t=370s: Late `/credits` resolves; manual refresh writes cachedUsage with `fetchedAt = t=370s` (> 367s)
+        // but `startedAtMs = t=365s` (< 367s)!
+        t.mock.timers.tick(3_000);
+        releaseLateCredits();
+        const manualResult = await manualPromise;
+        assert.equal(manualResult.groups[0].buckets[0].remainingPercent, 65);
+        assert.equal(cli.getCachedUsageSnapshot()?.startedAtMs, Date.parse('2026-12-28T00:06:05.000Z'));
+
+        // Advance through cooldown (55s -> t=425s -> 5s -> t=430s): deferred final settle MUST run & broadcast 60%!
+        t.mock.timers.tick(55_000);
+        await flushMicrotasks();
+        t.mock.timers.tick(5_000);
+        await flushMicrotasks();
+        assert.deepEqual(
+          broadcasts,
+          [75, 60],
+          'Late /credits on a pre-finish manual refresh must NOT suppress the post-turn final settle'
+        );
+        assert.equal(usageExecCount, 3);
+
+        // Advancing another 10 minutes while idle triggers zero additional refreshes
+        t.mock.timers.tick(600_000);
+        await flushMicrotasks();
+        assert.equal(usageExecCount, 3);
+      } finally {
+        refresher.dispose();
+      }
+    }
+
+    // Case B: Manual refresh genuinely initiated AFTER the turn ended MUST satisfy the deferred settle
+    // with zero duplicate `/usage` request.
+    {
+      const cli = new CliBridge(makeCfg());
+      const usagePcts = [75, 60];
+      let usageIdx = 0;
+      let usageExecCount = 0;
+      (cli as unknown as { executeInfoCommand: (c: string) => Promise<unknown> }).executeInfoCommand = async (c) => {
+        if (c === 'usage') {
+          usageExecCount += 1;
+          return makeUsageCmdRes(usagePcts[Math.min(usageIdx++, usagePcts.length - 1)]);
+        }
+        return { command: c, status: 'SUCCESS', data: { remaining_credits: 42 } };
+      };
+
+      const running = new Set<string>(['s-post-manual']);
+      let hasClients = true;
+      const broadcasts: number[] = [];
+      const refresher = new RunningQuotaRefresher({
+        intervalMs: 300_000,
+        getRunningSessionIds: () => Array.from(running),
+        hasActiveClients: () => hasClients,
+        isMaintenanceActive: () => false,
+        getNextRefreshDelayMs: (opts) => cli.getNextPassiveUsageRefreshDelayMs(opts),
+        getCachedUsage: () => cli.getCachedUsage(),
+        getCachedUsageSnapshot: () => cli.getCachedUsageSnapshot(),
+        refreshUsage: (opts) => cli.refreshUsageIfStale(opts),
+        broadcastUsage: (u) => broadcasts.push(u.groups[0].buckets[0].remainingPercent),
+      });
+      try {
+        refresher.syncRunningState();
+        // t+300s: Periodic refresh broadcasts 75%
+        t.mock.timers.tick(300_000);
+        await flushMicrotasks();
+        assert.deepEqual(broadcasts, [75]);
+        assert.equal(usageExecCount, 1);
+
+        // Client briefly disconnects while turn finishes inside cooldown (at +15s) -> settle deferred
+        hasClients = false;
+        t.mock.timers.tick(15_000);
+        running.delete('s-post-manual');
+        refresher.onTurnFinished('s-post-manual');
+        await flushMicrotasks();
+
+        // At +50s (65s after periodic refresh, strictly AFTER turn ended): user clicks manual refresh -> gets 60%!
+        t.mock.timers.tick(50_000);
+        const manualRes = await cli.getUsage(true, true);
+        assert.equal(manualRes.groups[0].buckets[0].remainingPercent, 60);
+        assert.equal(usageExecCount, 2);
+
+        // Client reconnects -> `onClientActive()` sees `startedAtMs > pendingTurnEndAtMs` and skips duplicate settle!
+        hasClients = true;
+        refresher.onClientActive();
+        await flushMicrotasks();
+        t.mock.timers.tick(600_000);
+        await flushMicrotasks();
+        assert.equal(
+          usageExecCount,
+          2,
+          'Manual refresh started after turn end must satisfy pending settle without a duplicate /usage fetch'
+        );
+        assert.deepEqual(broadcasts, [75]);
+      } finally {
+        refresher.dispose();
+      }
+    }
+  } finally {
+    t.mock.timers.reset();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

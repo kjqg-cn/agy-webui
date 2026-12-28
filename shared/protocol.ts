@@ -33,6 +33,8 @@ export interface FilePreviewRequest {
   startLine?: number;
   endLine?: number;
   attachmentId?: string;
+  /** Server target-resolved preview type (prevents outer preview entry from re-guessing reverse-aliased extensions). */
+  resolvedPreviewKind?: 'text' | 'image' | WorkspaceMediaKind;
   localContent?: {
     content: string;
     truncated?: boolean;
@@ -129,6 +131,20 @@ export interface WorkspaceTreeEntry {
   isImage?: boolean;
   /** Set when the file is a previewable workspace audio, video, or PDF file */
   mediaKind?: WorkspaceMediaKind;
+}
+
+export interface WorkspaceSearchEntry {
+  /** Workspace-relative POSIX path */
+  path: string;
+  /** True when the resolved file target is a previewable workspace image */
+  isImage?: boolean;
+  /** Set when the resolved file target is a previewable workspace audio, video, or PDF file */
+  mediaKind?: WorkspaceMediaKind;
+}
+
+export interface WorkspaceFilesSearchResponse {
+  files: string[];
+  entries?: WorkspaceSearchEntry[];
 }
 
 export interface WorkspaceTreeResponse {

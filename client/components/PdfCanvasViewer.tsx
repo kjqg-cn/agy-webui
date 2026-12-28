@@ -466,7 +466,7 @@ export default function PdfCanvasViewer({ src, name, openTabHref, downloadHref }
   return (
     <div
       data-pdf-canvas-viewer="true"
-      className="flex h-[84vh] w-[96vw] max-w-6xl flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-900 shadow-2xl sm:w-[94vw]"
+      className="flex h-full max-h-[84vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-900 shadow-2xl"
       onClick={(e) => e.stopPropagation()}
     >
       {/* Compact PDF Toolbar */}

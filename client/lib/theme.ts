@@ -587,8 +587,19 @@ export function readStoredDarkTheme(): boolean {
   return resolveEffectiveDark(local.colorMode);
 }
 
+const DARK_MANIFEST_HREF = '/manifest.webmanifest';
+const LIGHT_MANIFEST_HREF = '/manifest-light.webmanifest';
+const DEFAULT_OVERLAY_SCRIM_COLOR = '#020617';
+
+let currentBaseThemeColor = '#0f172a';
+let currentBaseThemeBackdrop = '#0f172a';
+const activeThemeColorOverlays = new Map<symbol, { alpha: number; color: string }>();
+
 function replaceMetaTag(name: string, content: string): void {
   const existing = Array.from(document.head.querySelectorAll(`meta[name="${name}"]`));
+  if (existing.length === 1 && existing[0].getAttribute('content') === content) {
+    return;
+  }
   for (const el of existing) {
     el.remove();
   }
@@ -596,6 +607,344 @@ function replaceMetaTag(name: string, content: string): void {
   meta.name = name;
   meta.content = content;
   document.head.appendChild(meta);
+}
+
+export function resolveManifestHref(isDark: boolean): string {
+  return isDark ? DARK_MANIFEST_HREF : LIGHT_MANIFEST_HREF;
+}
+
+function syncManifestLink(isDark: boolean): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  const targetHref = resolveManifestHref(isDark);
+  const existing = Array.from(document.head.querySelectorAll('link[rel="manifest"]'));
+  if (existing.length === 1 && existing[0].getAttribute('href') === targetHref) {
+    return;
+  }
+  for (const el of existing) {
+    el.remove();
+  }
+  const link = document.createElement('link');
+  link.rel = 'manifest';
+  link.href = targetHref;
+  document.head.appendChild(link);
+}
+
+type RgbaColor = [number, number, number, number];
+
+let colorProbeCtx: CanvasRenderingContext2D | null | undefined;
+
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function parseAlphaToken(raw: string): number | null {
+  const token = raw.trim();
+  if (!token) return null;
+  if (token.endsWith('%')) {
+    const num = Number(token.slice(0, -1));
+    if (!Number.isFinite(num)) return null;
+    return clampUnit(num / 100);
+  }
+  const num = Number(token);
+  if (!Number.isFinite(num)) return null;
+  return clampUnit(num);
+}
+
+function parseRgbChannel(raw: string): number | null {
+  const token = raw.trim();
+  if (!token) return null;
+  if (token.endsWith('%')) {
+    const num = Number(token.slice(0, -1));
+    if (!Number.isFinite(num)) return null;
+    return Math.max(0, Math.min(255, (num / 100) * 255));
+  }
+  const num = Number(token);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.min(255, num));
+}
+
+function parseHueDegrees(raw: string): number | null {
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|turn|grad)?$/i.exec(raw.trim());
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return null;
+  const unit = (match[2] || 'deg').toLowerCase();
+  let deg = num;
+  if (unit === 'rad') deg = (num * 180) / Math.PI;
+  else if (unit === 'turn') deg = num * 360;
+  else if (unit === 'grad') deg = num * 0.9;
+  return ((deg % 360) + 360) % 360;
+}
+
+function parsePercentToken(raw: string): number | null {
+  const token = raw.trim();
+  if (!token.endsWith('%')) return null;
+  const num = Number(token.slice(0, -1));
+  if (!Number.isFinite(num)) return null;
+  return clampUnit(num / 100);
+}
+
+function splitCssColorArgs(body: string): { channels: string[]; alpha: string | null } | null {
+  const trimmed = body.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(',')) {
+    if (trimmed.includes('/')) return null;
+    const parts = trimmed.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length !== 3 && parts.length !== 4) return null;
+    return { channels: parts.slice(0, 3), alpha: parts[3] ?? null };
+  }
+  const slashParts = trimmed.split('/');
+  if (slashParts.length > 2) return null;
+  const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  if (channels.length !== 3) return null;
+  const alpha = slashParts.length === 2 ? slashParts[1].trim() : null;
+  if (slashParts.length === 2 && !alpha) return null;
+  return { channels, alpha };
+}
+
+function hslToRgbBytes(hDeg: number, s: number, l: number): [number, number, number] {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hDeg / 60) % 2) - 1));
+  const m = l - c / 2;
+  const [r, g, b] =
+    hDeg < 60
+      ? [c, x, 0]
+      : hDeg < 120
+        ? [x, c, 0]
+        : hDeg < 180
+          ? [0, c, x]
+          : hDeg < 240
+            ? [0, x, c]
+            : hDeg < 300
+              ? [x, 0, c]
+              : [c, 0, x];
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+}
+
+function linearSrgbToByte(c: number): number {
+  const clamped = clampUnit(c);
+  const s = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, s * 255));
+}
+
+function oklabToRgbBytes(L: number, a: number, b: number): [number, number, number] {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  const r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  return [linearSrgbToByte(r), linearSrgbToByte(g), linearSrgbToByte(bl)];
+}
+
+function parseSignedScale(raw: string, percentScale: number): number | null {
+  const token = raw.trim();
+  if (!token) return null;
+  if (token.endsWith('%')) {
+    const num = Number(token.slice(0, -1));
+    return Number.isFinite(num) ? (num / 100) * percentScale : null;
+  }
+  const num = Number(token);
+  return Number.isFinite(num) ? num : null;
+}
+
+function resolveColorViaBrowserCanvas(value: string): RgbaColor | null {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+  const cssObj = (globalThis as { CSS?: { supports?: (prop: string, val: string) => boolean } }).CSS;
+  if (typeof cssObj?.supports !== 'function' || !cssObj.supports('color', value)) return null;
+  if (colorProbeCtx === undefined) {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      colorProbeCtx = canvas.getContext?.('2d', { willReadFrequently: true }) ?? null;
+    } catch {
+      colorProbeCtx = null;
+    }
+  }
+  if (!colorProbeCtx) return null;
+  try {
+    colorProbeCtx.clearRect(0, 0, 1, 1);
+    colorProbeCtx.fillStyle = value;
+    colorProbeCtx.fillRect(0, 0, 1, 1);
+    const data = colorProbeCtx.getImageData(0, 0, 1, 1).data;
+    return [data[0], data[1], data[2], data[3] / 255];
+  } catch {
+    return null;
+  }
+}
+
+function parseCssColorRgba(raw: string): RgbaColor | null {
+  const value = raw.trim();
+  if (!value) return null;
+
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(value);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3 || hex.length === 4) {
+      const r = Number.parseInt(hex[0] + hex[0], 16);
+      const g = Number.parseInt(hex[1] + hex[1], 16);
+      const b = Number.parseInt(hex[2] + hex[2], 16);
+      const a = hex.length === 4 ? Number.parseInt(hex[3] + hex[3], 16) / 255 : 1;
+      return [r, g, b, a];
+    }
+    const r = Number.parseInt(hex.slice(0, 2), 16);
+    const g = Number.parseInt(hex.slice(2, 4), 16);
+    const b = Number.parseInt(hex.slice(4, 6), 16);
+    const a = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    return [r, g, b, a];
+  }
+
+  const funcMatch = /^(rgb|rgba|hsl|hsla|oklab|oklch)\(([^()]+)\)$/i.exec(value);
+  if (funcMatch) {
+    const fn = funcMatch[1].toLowerCase();
+    const parsed = splitCssColorArgs(funcMatch[2]);
+    if (parsed) {
+      const alpha = parsed.alpha !== null ? parseAlphaToken(parsed.alpha) : 1;
+      if (alpha === null) return null;
+
+      if (fn === 'rgb' || fn === 'rgba') {
+        const r = parseRgbChannel(parsed.channels[0]);
+        const g = parseRgbChannel(parsed.channels[1]);
+        const b = parseRgbChannel(parsed.channels[2]);
+        if (r !== null && g !== null && b !== null) return [r, g, b, alpha];
+      } else if (fn === 'hsl' || fn === 'hsla') {
+        const h = parseHueDegrees(parsed.channels[0]);
+        const s = parsePercentToken(parsed.channels[1]);
+        const l = parsePercentToken(parsed.channels[2]);
+        if (h !== null && s !== null && l !== null) {
+          const [r, g, b] = hslToRgbBytes(h, s, l);
+          return [r, g, b, alpha];
+        }
+      } else if (fn === 'oklab' || fn === 'oklch') {
+        // Prefer native browser gamut-mapping when available (preserves exact rendered sRGB + alpha)
+        const browserRgba = resolveColorViaBrowserCanvas(value);
+        if (browserRgba) return browserRgba;
+        const L = parseSignedScale(parsed.channels[0], 1);
+        if (L !== null) {
+          if (fn === 'oklab') {
+            const a = parseSignedScale(parsed.channels[1], 0.4);
+            const b = parseSignedScale(parsed.channels[2], 0.4);
+            if (a !== null && b !== null) {
+              const [r, g, bl] = oklabToRgbBytes(clampUnit(L), a, b);
+              return [r, g, bl, alpha];
+            }
+          } else {
+            const C = parseSignedScale(parsed.channels[1], 0.4);
+            const H = parseHueDegrees(parsed.channels[2]);
+            if (C !== null && H !== null) {
+              const rad = (H * Math.PI) / 180;
+              const [r, g, bl] = oklabToRgbBytes(clampUnit(L), Math.max(0, C) * Math.cos(rad), Math.max(0, C) * Math.sin(rad));
+              return [r, g, bl, alpha];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return resolveColorViaBrowserCanvas(value);
+}
+
+function formatHexRgb(r: number, g: number, b: number): string {
+  const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return `#${clampByte(r).toString(16).padStart(2, '0')}${clampByte(g).toString(16).padStart(2, '0')}${clampByte(b).toString(16).padStart(2, '0')}`;
+}
+
+function formatRgbaOrHex(r: number, g: number, b: number, a: number): string {
+  if (a >= 0.9995) {
+    return formatHexRgb(r, g, b);
+  }
+  const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  const alphaRounded = Math.round(clampUnit(a) * 1000) / 1000;
+  return `rgba(${clampByte(r)}, ${clampByte(g)}, ${clampByte(b)}, ${alphaRounded})`;
+}
+
+function compositeSourceOver(fg: RgbaColor, bg: RgbaColor): RgbaColor {
+  const outA = fg[3] + bg[3] * (1 - fg[3]);
+  if (outA <= 0) return [0, 0, 0, 0];
+  return [
+    (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / outA,
+    (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / outA,
+    (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / outA,
+    outA,
+  ];
+}
+
+/**
+ * Alpha-blends a full-viewport backdrop scrim over the base status-bar color so standalone PWA
+ * status bars darken smoothly in lockstep with centered modals, popovers, and lightboxes.
+ * Supports HEX (3/4/6/8), RGB(A), HSL(A), OKLab/OKLCH, and browser-valid CSS colors while
+ * preserving alpha semantics (optionally flattening translucent bases over `backdropColor`).
+ */
+export function blendHexWithOverlay(
+  baseColor: string,
+  overlayAlpha: number,
+  overlayColor = DEFAULT_OVERLAY_SCRIM_COLOR,
+  backdropColor?: string
+): string {
+  if (!Number.isFinite(overlayAlpha) || overlayAlpha <= 0) return baseColor;
+  const alpha = Math.min(1, overlayAlpha);
+  const parsedBase = parseCssColorRgba(baseColor);
+  const parsedOverlay = parseCssColorRgba(overlayColor);
+  if (!parsedBase || !parsedOverlay) return baseColor;
+
+  let effectiveBase = parsedBase;
+  if (effectiveBase[3] < 0.9995 && backdropColor) {
+    const parsedBackdrop = parseCssColorRgba(backdropColor);
+    if (parsedBackdrop) {
+      effectiveBase = compositeSourceOver(effectiveBase, [
+        parsedBackdrop[0],
+        parsedBackdrop[1],
+        parsedBackdrop[2],
+        1,
+      ]);
+    }
+  }
+
+  const fg: RgbaColor = [parsedOverlay[0], parsedOverlay[1], parsedOverlay[2], parsedOverlay[3] * alpha];
+  const blended = compositeSourceOver(fg, effectiveBase);
+  return formatRgbaOrHex(blended[0], blended[1], blended[2], blended[3]);
+}
+
+export function getEffectiveThemeColor(baseColor = currentBaseThemeColor): string {
+  let strongest: { alpha: number; color: string } | null = null;
+  for (const entry of activeThemeColorOverlays.values()) {
+    if (!strongest || entry.alpha >= strongest.alpha) {
+      strongest = entry;
+    }
+  }
+  if (!strongest) return baseColor;
+  const backdrop = baseColor === currentBaseThemeColor ? currentBaseThemeBackdrop : undefined;
+  return blendHexWithOverlay(baseColor, strongest.alpha, strongest.color, backdrop);
+}
+
+function syncThemeColorMeta(): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  replaceMetaTag('theme-color', getEffectiveThemeColor());
+}
+
+/**
+ * Temporarily dims `<meta name="theme-color">` while a full-viewport modal backdrop is visible.
+ * Multiple concurrent overlays resolve to the strongest scrim and restore cleanly on dispose.
+ */
+export function acquireThemeColorOverlay(
+  alpha: number,
+  color = DEFAULT_OVERLAY_SCRIM_COLOR
+): () => void {
+  if (!Number.isFinite(alpha) || alpha <= 0) {
+    return () => {};
+  }
+  const token = Symbol('agy-theme-color-overlay');
+  activeThemeColorOverlays.set(token, { alpha: Math.min(1, alpha), color });
+  syncThemeColorMeta();
+  return () => {
+    if (!activeThemeColorOverlays.delete(token)) return;
+    syncThemeColorMeta();
+  };
 }
 
 function syncHeadStyleElement(id: string, cssText: string): void {
@@ -785,10 +1134,16 @@ export function applyAppearanceToDocument(input: ApplyAppearanceInput): void {
     delete root.dataset.workspaceId;
   }
 
+  const metaBackdrop = isDark
+    ? (config.customTokens.dark?.bg || presetMeta.darkMetaColor)
+    : (config.customTokens.light?.bg || presetMeta.lightMetaColor);
   const metaColor = isDark
     ? (config.customTokens.dark?.surface || presetMeta.darkMetaColor)
     : (config.customTokens.light?.surface || presetMeta.lightMetaColor);
-  replaceMetaTag('theme-color', metaColor);
+  currentBaseThemeBackdrop = metaBackdrop;
+  currentBaseThemeColor = metaColor;
+  syncThemeColorMeta();
+  syncManifestLink(isDark);
   replaceMetaTag('color-scheme', isDark ? 'dark' : 'light');
   replaceMetaTag('apple-mobile-web-app-status-bar-style', isDark ? 'black-translucent' : 'default');
 

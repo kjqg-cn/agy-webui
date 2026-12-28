@@ -236,7 +236,10 @@ html[data-ws-transition="none"] .agy-switch-progress-bar {
 
 html[data-ws-transition="none"] .agy-collapse-grid,
 html[data-ws-transition="none"] .agy-ws-accent-swatch,
-html[data-ws-transition="none"] .agy-sidebar-session {
+html[data-ws-transition="none"] .agy-sidebar-session,
+html[data-ws-transition="none"] .agy-workspace-panel-shell,
+html[data-ws-transition="none"] .agy-workspace-panel-backdrop,
+html[data-ws-transition="none"] .agy-workspace-panel {
   transition: none !important;
 }
 
@@ -412,6 +415,9 @@ html[data-ws-morph="1"] .agy-composer-box {
   .agy-collapse-grid,
   .agy-ws-accent-swatch,
   .agy-sidebar-session,
+  .agy-workspace-panel-shell,
+  .agy-workspace-panel-backdrop,
+  .agy-workspace-panel,
   html[data-ws-morph="1"] .agy-sidebar button,
   html[data-ws-morph="1"] .agy-sidebar a,
   html[data-ws-morph="1"] .agy-sidebar span,
@@ -650,8 +656,40 @@ html[data-ws-morph="1"] .agy-composer-box {
   line-height: 0;
 }
 
+/* Safe-area padding for notched/edge-to-edge standalone PWAs (0px on desktop and standard bars) */
 .safe-pb {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.agy-topbar {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.agy-sidebar,
+.agy-workspace-panel,
+.agy-file-viewer-drawer {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.agy-lightbox-header {
+  padding-top: calc(0.75rem + env(safe-area-inset-top, 0px));
+}
+
+.agy-lightbox-stage {
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+
+.agy-mermaid-fullscreen {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 40rem) {
+  .agy-mermaid-fullscreen {
+    padding-top: max(1.5rem, env(safe-area-inset-top, 0px));
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom, 0px));
+  }
 }
 
 /* Syntax highlighting tokens (light & dark synchronized for MarkdownContent & FileViewerDrawer) */
@@ -1118,12 +1156,103 @@ html[data-content-width="wide"] .agy-composer-inner {
   max-width: 78rem;
 }
 
+/* --- Right Workspace Panel: Smooth Desktop Dock Slide & Mobile Overlay Drawer --- */
+.agy-workspace-panel-shell {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  justify-content: flex-end;
+  overflow: clip;
+  pointer-events: auto;
+  visibility: visible;
+  transition: visibility 0ms linear 0ms;
+}
+
+.agy-workspace-panel-shell[data-open="false"] {
+  pointer-events: none;
+  visibility: hidden;
+  transition: visibility 0ms linear 300ms;
+}
+
+.agy-workspace-panel-backdrop {
+  position: fixed;
+  inset: 0;
+  backdrop-filter: blur(1px);
+  opacity: 1;
+  transition: opacity 220ms ease-out;
+}
+
+.agy-workspace-panel-shell[data-open="false"] .agy-workspace-panel-backdrop {
+  opacity: 0;
+}
+
+.agy-workspace-panel {
+  transform: translateX(0);
+  transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.agy-workspace-panel-shell[data-open="false"] .agy-workspace-panel {
+  transform: translateX(calc(100% + 32px));
+}
+
+@media (min-width: 64rem) {
+  .agy-workspace-panel-shell {
+    --agy-workspace-panel-w: 356px;
+    position: static;
+    inset: auto;
+    z-index: auto;
+    height: 100%;
+    flex-shrink: 0;
+    justify-content: flex-start;
+    width: var(--agy-workspace-panel-w);
+    overflow: clip;
+    pointer-events: auto;
+    visibility: visible;
+    transition:
+      width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 0ms;
+  }
+
+  .agy-workspace-panel-shell[data-open="false"] {
+    width: 0px;
+    pointer-events: none;
+    visibility: hidden;
+    transition:
+      width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0ms linear 280ms;
+  }
+
+  .agy-workspace-panel-backdrop {
+    display: none;
+  }
+
+  .agy-workspace-panel {
+    width: var(--agy-workspace-panel-w);
+    max-width: none;
+    flex: none;
+    padding-top: 0;
+    transform: none;
+    transition: width 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .agy-workspace-panel-shell[data-open="false"] .agy-workspace-panel {
+    transform: none;
+  }
+}
+
+@media (min-width: 80rem) {
+  .agy-workspace-panel-shell {
+    --agy-workspace-panel-w: 384px;
+  }
+}
+
 @media (min-width: 64rem) {
   /* Smooth monotonic wide-panel sizing across lg (1024px) through ultrawide:
      preserves at least 456px chat space around 1144px–1300px, eliminates the 1280px width jump,
      and retains full 540px–860px expansion on 1440px / 1920px / 2560px monitors. */
-  .agy-workspace-panel[data-workspace-panel-wide="true"] {
-    width: clamp(
+  .agy-workspace-panel-shell[data-workspace-panel-wide="true"] {
+    --agy-workspace-panel-w: clamp(
       384px,
       max(min(540px, calc(100vw - 760px)), calc(100vw - var(--agy-workspace-panel-chat-reserve))),
       860px

@@ -1175,8 +1175,8 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
       const q = typeof req.query.q === 'string' ? req.query.q : '';
-      const files = await workspaces.searchFiles(cwd, q, 30);
-      res.json({ files });
+      const entries = await workspaces.searchFileEntries(cwd, q, 30);
+      res.json({ files: entries.map((e) => e.path), entries });
     } catch (err) {
       handleRouteError(res, err);
     }

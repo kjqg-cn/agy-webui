@@ -123,7 +123,7 @@ flowchart LR
   - `Permissions`、`Skills`、`Agents`、`Plugins`、`Hooks`、`Config` 支持可搜索结构化卡片与原文回退视图，内置行内二次确认的 **MCP 服务器与插件启停开关**（敏感凭据自动脱敏）；
   - 点击侧边栏版本号（或 `/update`）手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases；确认后执行更新（CLI 更新排空进程后再替换；可选开启 `ENABLE_SELF_UPDATE=true` 在隔离 `git worktree` 中构建并通过 `--self-check` 与失败回滚保障）。
 - **三层渐进式外观工作台与切换动效引擎**：内置 5 套视觉风格（经典现代 / 暖纸阅读 / 极客终端 / OLED 极黑 / 柔光玻璃）× 6 种强调色、本机明暗模式（跟随系统 / 浅色 / 深色）与字号/宽屏、气泡/文档流布局、工作区专属强调色（直接着色侧栏工作区图标，切换工作区自动进入新草稿态）、6 套本机工作区/会话切换动效预设与自定义时长（`150–2000ms`，统一覆盖跨工作区/同工作区切会话与新建会话，配合零延迟顶部强调色进度条、目标标题浮层提示、旧内容微淡化与侧栏/卡片切换态标识，遵循减弱动态与弹层互斥保护）、主题包 JSON 导入导出，以及经解码安全校验的自定义 CSS（支持 10 秒未确认自动回滚与 `?safe-theme=1` 逃生模式）。
-- **大会话性能、额度可视化与移动端 PWA**：首屏自适应分页与工具详情懒加载，实时展示 `agy` 版本、上下文进度条（`tokens / 1M`）、**Gemini & 3P 模型 5H / 7D 额度与倒计时**、AI Credits 余额，以及手机 PWA 切后台/断网自动恢复。
+- **大会话性能、实时额度与移动端 PWA**：首屏自适应分页与工具详情懒加载，实时展示 `agy` 版本、上下文进度条（`tokens / 1M`）、**Gemini & 3P 模型 5H / 7D 额度与倒计时**（长任务运行中自动定期刷新并在结束后收口）、AI Credits 余额、明暗双 PWA Manifest 与状态栏/全面屏安全区适配，以及手机 PWA 切后台/断网自动恢复。
 
 ---
 
@@ -196,7 +196,7 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `EXTRA_WORKSPACES` | 空 | 额外允许的工作目录（逗号分隔），追加到 `trustedWorkspaces` |
 | `EXTRA_LOG_DIRS` | 空 | 额外允许只读预览的日志目录（逗号分隔，仅放行 `.log`/`.txt`，不会作为工作空间加载） |
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | 设为 `true` 时传 `--process-per-session` 给 `agy acp` |
-| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
+| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL 与长任务定时刷新周期（秒，默认 300s / 最小 60s；支持手动刷新、回合结束收口刷新，以及存在在线客户端且任务运行中的周期刷新；空闲或无人观看时不轮询） |
 | `UPDATE_CHECK_CACHE_TTL_SEC` | `1800` | 版本更新检查缓存 TTL（秒，默认 1800s 即 30 分钟 / 最小 60s；点击「重新检查」可强制跳过缓存） |
 | `AGY_PROXY` | 自动检测 | 为 `agy` 子进程及更新检查指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |
 | `ENABLE_SELF_UPDATE` | `false` | 是否启用网页端一键自更新 WebUI（`POST /api/updates/webui`）；要求项目 Git 已追踪工作区干净、可 `--ff-only` 快进且当前无运行中会话 |

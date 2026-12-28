@@ -22,6 +22,7 @@ import {
   type FilePreviewRequest,
   type GitStatusSummary,
   type WorkspaceMediaKind,
+  type WorkspaceSearchEntry,
   type WorkspaceTreeEntry,
   type WorkspaceTreeResponse,
 } from '@shared/protocol';
@@ -32,7 +33,7 @@ import {
   isTreeDirDirty,
   isWorkspaceImagePath,
   lookupTreeGitStatus,
-  mergeFileTreeSearchMatches,
+  mergeFileTreeSearchMatchItems,
   resolveWorkspaceLightboxTarget,
   shouldAllowTreeDirectoryRecursion,
 } from '../lib/workspacePanel';
@@ -98,14 +99,20 @@ const CODE_EXTS = new Set([
 
 const JSON_EXTS = new Set(['.json', '.jsonc', '.webmanifest']);
 
-function renderFileIcon(name: string, isImage?: boolean, mediaKind?: WorkspaceMediaKind | null): React.ReactNode {
+function renderFileIcon(
+  name: string,
+  isImage?: boolean,
+  mediaKind?: WorkspaceMediaKind | null,
+  strictResolvedMeta = false
+): React.ReactNode {
   const lower = name.toLowerCase();
   const dot = lower.lastIndexOf('.');
   const ext = dot >= 0 ? lower.slice(dot) : '';
-  if (isImage || isWorkspaceImagePath(name)) {
+  const effectiveIsImage = strictResolvedMeta ? Boolean(isImage) : Boolean(isImage || isWorkspaceImagePath(name));
+  if (effectiveIsImage) {
     return <FileImage className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />;
   }
-  const effectiveMedia = mediaKind ?? classifyMediaKind(undefined, name);
+  const effectiveMedia = strictResolvedMeta ? (mediaKind ?? null) : (mediaKind ?? classifyMediaKind(undefined, name));
   if (effectiveMedia === 'audio') {
     return <FileAudio className="h-3.5 w-3.5 shrink-0 text-violet-500 dark:text-violet-400" />;
   }
@@ -163,6 +170,7 @@ export function WorkspaceFileTreePane({
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [filterQuery, setFilterQuery] = useState('');
   const [searchResults, setSearchResults] = useState<string[] | null>(null);
+  const [searchResultEntries, setSearchResultEntries] = useState<WorkspaceSearchEntry[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchRefreshTick, setSearchRefreshTick] = useState(0);
@@ -272,6 +280,7 @@ export function WorkspaceFileTreePane({
       updateExpandedDirs({});
       setFilterQuery('');
       setSearchResults(null);
+      setSearchResultEntries(null);
       setSearchError(null);
       setSearchLoading(false);
     }
@@ -358,6 +367,7 @@ export function WorkspaceFileTreePane({
     const trimmed = filterQuery.trim();
     if (!active || !cwd || !trimmed) {
       setSearchResults(null);
+      setSearchResultEntries(null);
       setSearchError(null);
       setSearchLoading(false);
       return;
@@ -374,6 +384,7 @@ export function WorkspaceFileTreePane({
         .then((res) => {
           if (epochRef.current !== reqEpoch || controller.signal.aborted) return;
           setSearchResults(res.files || []);
+          setSearchResultEntries(res.entries ?? null);
         })
         .catch((err) => {
           if (epochRef.current !== reqEpoch || controller.signal.aborted) return;
@@ -416,7 +427,8 @@ export function WorkspaceFileTreePane({
       size: number | undefined,
       isImage: boolean | undefined,
       mediaKind: WorkspaceMediaKind | null | undefined,
-      sourceEl?: HTMLElement
+      sourceEl?: HTMLElement,
+      strictResolvedMeta = false
     ) => {
       if (!cwd || !relPath) return;
       const lightboxTarget = resolveWorkspaceLightboxTarget({
@@ -427,12 +439,20 @@ export function WorkspaceFileTreePane({
         size,
         isImage,
         mediaKind,
+        strictResolvedMeta,
       });
       if (lightboxTarget) {
         onPreviewImage(lightboxTarget, sourceEl);
         return;
       }
-      onOpenFile({ path: relPath, cwd }, sourceEl);
+      onOpenFile(
+        {
+          path: relPath,
+          cwd,
+          ...(strictResolvedMeta ? { resolvedPreviewKind: 'text' as const } : {}),
+        },
+        sourceEl
+      );
     },
     [cwd, onOpenFile, onPreviewImage]
   );
@@ -449,8 +469,14 @@ export function WorkspaceFileTreePane({
         loadedEntries.push(entry);
       }
     }
-    return mergeFileTreeSearchMatches(trimmedFilter, searchResults, loadedEntries, gitBadges.caseInsensitive);
-  }, [trimmedFilter, searchResults, dirStates, gitBadges.caseInsensitive]);
+    return mergeFileTreeSearchMatchItems(
+      trimmedFilter,
+      searchResults,
+      searchResultEntries,
+      loadedEntries,
+      gitBadges.caseInsensitive
+    );
+  }, [trimmedFilter, searchResults, searchResultEntries, dirStates, gitBadges.caseInsensitive]);
 
   const renderDirEntries = (
     entries: WorkspaceTreeEntry[],
@@ -580,12 +606,14 @@ export function WorkspaceFileTreePane({
         >
           <button
             type="button"
-            onClick={(e) => handleOpenTreeFile(entry.path, entry.size, entry.isImage, entry.mediaKind, e.currentTarget)}
+            onClick={(e) =>
+              handleOpenTreeFile(entry.path, entry.size, entry.isImage, entry.mediaKind, e.currentTarget, true)
+            }
             style={{ paddingLeft: `${indentPx + 18}px` }}
             className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pr-1.5 text-left text-xs text-slate-700 dark:text-slate-200"
             title={entry.path}
           >
-            {renderFileIcon(entry.name, entry.isImage, entry.mediaKind)}
+            {renderFileIcon(entry.name, entry.isImage, entry.mediaKind, true)}
             <span className="min-w-0 flex-1 truncate">{entry.name}</span>
             {gitCode && (
               <span
@@ -736,23 +764,27 @@ export function WorkspaceFileTreePane({
                   </button>
                 </div>
               )}
-              {mergedSearchMatches.map((relPath) => {
-                const norm = relPath.replace(/\\/g, '/');
+              {mergedSearchMatches.map((match) => {
+                const norm = match.path.replace(/\\/g, '/');
                 const slash = norm.lastIndexOf('/');
                 const fileName = slash >= 0 ? norm.slice(slash + 1) : norm;
                 const parentDir = slash >= 0 ? norm.slice(0, slash) : '';
-                const isImg = isWorkspaceImagePath(norm);
-                const mediaKind = classifyMediaKind(undefined, norm);
+                const isImg = match.hasResolvedMeta ? Boolean(match.isImage) : isWorkspaceImagePath(norm);
+                const mediaKind = match.hasResolvedMeta
+                  ? (match.mediaKind ?? null)
+                  : classifyMediaKind(undefined, norm);
                 const gitCode = lookupTreeGitStatus(gitBadges, norm);
                 return (
                   <button
                     key={norm}
                     type="button"
-                    onClick={(e) => handleOpenTreeFile(norm, undefined, isImg, mediaKind, e.currentTarget)}
+                    onClick={(e) =>
+                      handleOpenTreeFile(norm, match.size, isImg, mediaKind, e.currentTarget, match.hasResolvedMeta)
+                    }
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-slate-100 dark:hover:bg-slate-800/80"
                     title={norm}
                   >
-                    {renderFileIcon(fileName, isImg, mediaKind)}
+                    {renderFileIcon(fileName, isImg, mediaKind, match.hasResolvedMeta)}
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
                         {highlightMatchText(fileName, trimmedFilter)}

@@ -505,7 +505,7 @@ export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewe
         onClick={onClose}
       />
       <div
-        className={`relative z-10 flex h-full w-full max-w-3xl flex-col border-l border-slate-200 bg-white shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] dark:border-slate-800 dark:bg-slate-900 ${
+        className={`agy-file-viewer-drawer relative z-10 flex h-full w-full max-w-3xl flex-col border-l border-slate-200 bg-white shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] dark:border-slate-800 dark:bg-slate-900 ${
           visible ? 'translate-x-0' : 'translate-x-full'
         }`}
       >

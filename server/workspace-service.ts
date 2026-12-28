@@ -10,6 +10,7 @@ import {
   type GitStatusSummary,
   type WorkspaceInfo,
   type WorkspaceMediaKind,
+  type WorkspaceSearchEntry,
   type WorkspaceTreeEntry,
   type WorkspaceTreeResponse,
 } from '../shared/protocol.js';
@@ -511,7 +512,21 @@ export class WorkspaceService {
     return { diff, stagedDiff };
   }
 
+  private classifyWorkspaceFileMeta(targetPath: string): { isImage?: boolean; mediaKind?: WorkspaceMediaKind } {
+    const ext = path.extname(targetPath).toLowerCase();
+    const mediaKind = classifyMediaKind(undefined, targetPath);
+    return {
+      ...(WORKSPACE_IMAGE_MIME_BY_EXT[ext] ? { isImage: true } : {}),
+      ...(mediaKind ? { mediaKind } : {}),
+    };
+  }
+
   async searchFiles(rawWorkspacePath: string, query: string, limit = 30): Promise<string[]> {
+    const entries = await this.searchFileEntries(rawWorkspacePath, query, limit);
+    return entries.map((e) => e.path);
+  }
+
+  async searchFileEntries(rawWorkspacePath: string, query: string, limit = 30): Promise<WorkspaceSearchEntry[]> {
     const ws = this.assertTrusted(rawWorkspacePath);
     const q = query.trim().toLowerCase();
     let results: string[] = [];
@@ -548,7 +563,7 @@ export class WorkspaceService {
               const nextRel = current.relPrefix ? `${current.relPrefix}/${name}` : name;
               queue.push({ dir: path.join(current.dir, name), relPrefix: nextRel, depth: current.depth + 1 });
             }
-          } else if (entry.isFile()) {
+          } else if (entry.isFile() || entry.isSymbolicLink()) {
             const relPath = current.relPrefix ? `${current.relPrefix}/${name}` : name;
             if (!q || relPath.toLowerCase().includes(q)) {
               results.push(relPath);
@@ -571,12 +586,9 @@ export class WorkspaceService {
     }
 
     const safeResults = results.filter((p) => !isSensitiveFilePath(p));
-    if (!gitFiles) {
-      return safeResults.slice(0, limit);
-    }
 
-    // Git ls-files can return tracked symlinks whose target is sensitive or outside the workspace.
-    // Validate only the top ranked candidates needed to fill `limit` so large repos stay fast.
+    // Validate top ranked candidates needed to fill `limit`, enforcing workspace symlink boundaries
+    // and deriving `isImage` / `mediaKind` from the resolved file target to match `listWorkspaceTree`.
     let realWsPath: string;
     try {
       realWsPath = await fs.realpath(ws.path);
@@ -584,7 +596,7 @@ export class WorkspaceService {
       return [];
     }
 
-    const verified: string[] = [];
+    const verified: WorkspaceSearchEntry[] = [];
     for (const rel of safeResults) {
       if (verified.length >= limit) break;
       const absCandidate = path.resolve(ws.path, rel);
@@ -592,7 +604,7 @@ export class WorkspaceService {
       try {
         const lst = await fs.lstat(absCandidate);
         if (lst.isFile()) {
-          verified.push(rel);
+          verified.push({ path: rel, ...this.classifyWorkspaceFileMeta(absCandidate) });
           continue;
         }
         if (lst.isSymbolicLink()) {
@@ -601,7 +613,7 @@ export class WorkspaceService {
           if (isSensitiveFilePath(realTarget)) continue;
           const st = await fs.stat(realTarget);
           if (st.isFile()) {
-            verified.push(rel);
+            verified.push({ path: rel, ...this.classifyWorkspaceFileMeta(realTarget) });
           }
         }
       } catch {

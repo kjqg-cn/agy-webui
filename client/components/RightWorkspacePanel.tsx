@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import {
   FolderTree,
   GitBranch,
@@ -135,23 +135,15 @@ export function RightWorkspacePanel({
   onRespondElicitation,
   onClose,
 }: RightWorkspacePanelProps) {
-  const [entered, setEntered] = useState(false);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    if (!open) {
-      setEntered(false);
-      return;
+  useLayoutEffect(() => {
+    const el = shellRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (el) {
+      el.inert = !open;
     }
-    let raf2 = 0;
-    const raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => setEntered(true));
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
   }, [open]);
 
   // Manage focus when rendered as a modal overlay on mobile/tablet (< lg)
@@ -215,26 +207,21 @@ export function RightWorkspacePanel({
     };
   }, [open]);
 
-  const visible = open && entered;
   const gitChangedCount = gitStatus?.isRepo ? gitStatus.changedCount : 0;
 
   return (
     <div
-      className={
-        open
-          ? `fixed inset-0 z-50 flex justify-end lg:pointer-events-auto lg:static lg:inset-auto lg:z-auto lg:h-full lg:shrink-0 ${
-              visible ? 'pointer-events-auto' : 'pointer-events-none'
-            }`
-          : 'hidden'
-      }
+      ref={shellRef}
+      data-open={open ? 'true' : 'false'}
+      data-workspace-panel-wide={wide ? 'true' : 'false'}
+      className="agy-workspace-panel-shell"
       aria-hidden={!open}
     >
       {/* Dimmed backdrop on mobile/tablet (< lg); hidden on desktop where panel docks beside chat */}
       <div
+        aria-hidden="true"
         onClick={onClose}
-        className={`fixed inset-0 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 lg:hidden ${
-          visible ? 'opacity-100' : 'opacity-0'
-        }`}
+        className="agy-workspace-panel-backdrop bg-slate-950/45"
       />
 
       <aside
@@ -245,9 +232,7 @@ export function RightWorkspacePanel({
         tabIndex={isMobileOverlay ? -1 : undefined}
         data-workspace-panel-tab={activeTab}
         data-workspace-panel-wide={wide ? 'true' : 'false'}
-        className={`agy-workspace-panel pointer-events-auto relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl outline-none transition-[transform,width] duration-200 ease-out dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:max-w-none lg:translate-x-0 lg:shadow-none ${
-          wide ? '' : 'lg:w-[356px] xl:w-96'
-        } ${visible ? 'translate-x-0' : 'translate-x-full'}`}
+        className="agy-workspace-panel relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl outline-none dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:shadow-none"
       >
         {/* Unified Panel Header */}
         <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800 xl:gap-2 xl:px-3">

@@ -11,7 +11,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
+import { useChatOverlayGuard, useThemeColorOverlay } from '../hooks/useChatOverlayGuard';
 import { copyText } from '../lib/clipboard';
 import { shouldRenderMermaid } from '../lib/highlightMeta';
 import { renderMermaidDiagram } from '../lib/mermaidRenderer';
@@ -131,6 +131,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const fullscreenVisible = fullscreenOpen && Boolean(svg);
   useChatOverlayGuard(fullscreenVisible);
+  useThemeColorOverlay(fullscreenVisible ? 0.75 : 0);
   useEffect(() => {
     if (!svg && fullscreenOpen) {
       setFullscreenOpen(false);
@@ -337,7 +338,7 @@ export const MermaidBlock = React.memo(function MermaidBlock({ code }: { code: s
             role="dialog"
             aria-modal="true"
             aria-label="Mermaid 图表预览"
-            className="agy-fade-in fixed inset-0 z-[60] flex flex-col bg-slate-950/75 p-3 backdrop-blur-xs sm:p-6"
+            className="agy-fade-in agy-mermaid-fullscreen fixed inset-0 z-[60] flex flex-col bg-slate-950/75 p-3 backdrop-blur-xs sm:p-6"
             onClick={() => setFullscreenOpen(false)}
           >
             <div

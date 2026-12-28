@@ -26,7 +26,7 @@ import type { WorkspaceFileQueryRequest } from './components/WorkspaceFileTreePa
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
-import { useChatOverlayGuard } from './hooks/useChatOverlayGuard';
+import { useChatOverlayGuard, useThemeColorOverlay } from './hooks/useChatOverlayGuard';
 import { copyText } from './lib/clipboard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { toDisplayRelativePath } from './lib/fileLinks';
@@ -277,12 +277,23 @@ export default function App() {
   const openFilePreview = React.useCallback(
     (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
       const effectiveCwd = req.cwd || activeCwdRef.current || undefined;
-      if (!req.localContent && !req.attachmentId && !req.startLine) {
+      if (!req.localContent && !req.attachmentId && !req.startLine && req.resolvedPreviewKind !== 'text') {
+        const hasResolvedKind = Boolean(req.resolvedPreviewKind);
         const lightboxTarget = resolveWorkspaceLightboxTarget({
           path: req.path,
           cwd: effectiveCwd,
           name: toDisplayRelativePath(req.path, effectiveCwd),
           copyPath: req.path,
+          ...(hasResolvedKind
+            ? {
+                isImage: req.resolvedPreviewKind === 'image',
+                mediaKind:
+                  req.resolvedPreviewKind && req.resolvedPreviewKind !== 'image'
+                    ? req.resolvedPreviewKind
+                    : null,
+                strictResolvedMeta: true,
+              }
+            : {}),
         });
         if (lightboxTarget) {
           openImagePreview(lightboxTarget, sourceEl);
@@ -514,6 +525,14 @@ export default function App() {
     (workspacePanelOpen && isMobileViewport) ||
     hasTopOverlayOverPanel;
   useChatOverlayGuard(hasBlockingOverlayOpen);
+  const statusBarScrimAlpha = !ui.authenticated
+    ? 0
+    : previewImage
+      ? 0.9
+      : appearanceModalOpen || Boolean(ui.infoModalTab) || snippetsModalOpen
+        ? 0.65
+        : 0;
+  useThemeColorOverlay(statusBarScrimAlpha);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -1254,7 +1273,16 @@ export default function App() {
   const promoteSideChatUi = ui.promoteSideChatToMain;
 
   const handleForkSessionDetailed = React.useCallback(
-    async (opts?: { messageId?: string; initialPrompt?: string }): Promise<{ ok: boolean; followUpSent?: boolean }> => {
+    async (opts?: {
+      messageId?: string;
+      initialPrompt?: string;
+    }): Promise<{
+      ok: boolean;
+      sessionId?: string;
+      switchedToFork?: boolean;
+      followUpSent?: boolean;
+      followUpStatus?: 'none' | 'sent' | 'failed' | 'not_sent';
+    }> => {
       const res = await forkActiveUiSession({
         messageId: opts?.messageId,
         initialPrompt: opts?.initialPrompt,
@@ -1265,7 +1293,13 @@ export default function App() {
           });
         },
       });
-      return { ok: res.ok, followUpSent: res.followUpSent };
+      return {
+        ok: res.ok,
+        sessionId: res.sessionId,
+        switchedToFork: res.switchedToFork,
+        followUpSent: res.followUpSent,
+        followUpStatus: res.followUpStatus,
+      };
     },
     [forkActiveUiSession, runWorkspaceVisualTransition]
   );
@@ -1586,16 +1620,41 @@ export default function App() {
           >
             <span className="flex min-w-0 items-center gap-1.5">
               <GitFork className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{ui.forkNotice.message}</span>
+              <span className="truncate" title={ui.forkNotice.message}>
+                {ui.forkNotice.message}
+              </span>
             </span>
-            <button
-              type="button"
-              onClick={ui.dismissForkNotice}
-              className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
-              aria-label="关闭分叉提示"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {ui.forkNotice.targetSessionId && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const targetSid = ui.forkNotice?.targetSessionId;
+                    const targetCwd = ui.forkNotice?.targetCwd || activeCwd;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const origin =
+                      e.clientX || e.clientY
+                        ? { x: e.clientX, y: e.clientY }
+                        : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                    ui.dismissForkNotice();
+                    if (targetSid) {
+                      handleOpenSession(targetSid, targetCwd, origin);
+                    }
+                  }}
+                  className="shrink-0 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 active:scale-95 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+                >
+                  切换到该分叉
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={ui.dismissForkNotice}
+                className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
+                aria-label="关闭分叉提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1799,6 +1858,9 @@ export default function App() {
               onSetMode={ui.setMode}
               onOpenResume={handleOpenResume}
               onForkSession={handleForkFromComposer}
+              pendingForkFollowUp={ui.pendingForkFollowUp}
+              onStorePendingForkFollowUp={ui.setPendingForkFollowUp}
+              onConsumePendingForkFollowUp={ui.clearPendingForkFollowUp}
               onOpenWorkspacePanel={openWorkspacePanel}
               onLocalSlashAction={handleLocalSlashAction}
               onPreviewImage={openImagePreview}

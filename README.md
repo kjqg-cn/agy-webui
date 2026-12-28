@@ -125,7 +125,7 @@ flowchart LR
   - Searchable structured cards for `Permissions`, `Skills`, `Agents`, `Plugins`, `Hooks`, and `Config` (with raw-text fallback), plus inline-confirmed **MCP server & Plugin enable/disable** toggles with credential redaction;
   - Click the sidebar version badge (or run `/update`) to manually check WebUI Git updates and official `google-antigravity/antigravity-cli` GitHub Releases with collapsible Release Notes; opt-in `ENABLE_SELF_UPDATE=true` builds in an isolated `git worktree` with `--self-check` probing and rollback protection.
 - **3-Tier Appearance Studio & Smooth Switch Transitions**: 5 built-in visual personas (`Classic`, `Paper`, `Terminal`, `OLED`, `Aura`) × 6 accents, device-local color mode (`System` / `Light` / `Dark`) + font size + content width, bubble/document-stream chat layouts, per-workspace accent colors tinted on sidebar workspace icons (auto-entering a fresh draft session on workspace switch), 6 local switch transition presets (`zoom`, `slide`, `curtain`, `ripple`, `fade`, `none`) with customizable duration (`150–2000ms`) unified across workspace, session, and draft switches (paired with zero-delay top progress bar, target-title switching pill, dimmed stage feedback, and reduced-motion / overlay protection), JSON Theme Pack import/export, and security-validated custom CSS with a 10-second auto-rollback preview safeguard and `?safe-theme=1` escape mode.
-- **Large-Session Performance & Quota Visibility**: Adaptive viewport pagination, lazy tool-detail fetching, context-window meter (`tokens / 1M`), **Gemini & 3P 5H / 7D model quotas + reset countdown**, AI Credits balance, and resilient mobile PWA reconnect recovery.
+- **Large-Session Performance, Live Quota & Mobile PWA**: Adaptive viewport pagination, lazy tool-detail fetching, context-window meter (`tokens / 1M`), **Gemini & 3P 5H / 7D model quotas + reset countdown** (auto-refreshing periodically during long-running turns with active clients and settling cleanly on completion), AI Credits balance, light/dark PWA manifests with status-bar/safe-area adaptation, and resilient mobile reconnect recovery.
 
 ---
 
@@ -198,7 +198,7 @@ Copy [`.env.example`](.env.example) to `.env` and adjust as needed:
 | `EXTRA_WORKSPACES` | Empty | Comma-separated extra workspace directories appended to `trustedWorkspaces` |
 | `EXTRA_LOG_DIRS` | Empty | Comma-separated read-only log directories allowed for `.log`/`.txt` preview only (never exposed as workspaces) |
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | Passes `--process-per-session` to `agy acp` when `true` |
-| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D quota cache TTL in seconds (min `60`; manual or stale turn-end refresh only, zero background polling) |
+| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D quota cache TTL & long-turn refresh cadence in seconds (min `60`; refreshes on manual click, turn completion, and periodically while a turn is running with active clients, plus a post-turn final settle; zero polling when idle or unattended) |
 | `UPDATE_CHECK_CACHE_TTL_SEC` | `1800` | Update check cache TTL in seconds (default 30 min, min `60`; manual "Re-check" bypasses cache) |
 | `AGY_PROXY` | Auto-detect | Proxy URL for `agy` subprocesses & GitHub release checks (e.g. `http://127.0.0.1:7890`); auto-detects Windows WinINET system proxy when unset; set `direct` to bypass |
 | `ENABLE_SELF_UPDATE` | `false` | Enables one-click WebUI self-update (`POST /api/updates/webui`); requires clean tracked Git tree, fast-forwardable upstream, and no active sessions |

@@ -230,6 +230,7 @@ export function SideChatPane({
 }: SideChatPaneProps) {
   const [input, setInput] = useState('');
   const draftByParentRef = useRef<Map<string, string>>(new Map());
+  const draftRevisionByParentRef = useRef<Map<string, number>>(new Map());
   const appliedPromptSeqRef = useRef<number>(requestedPrompt?.seq ?? 0);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -262,6 +263,8 @@ export function SideChatPane({
 
   const updateInputForParent = (value: string, targetParentId: string | null = latestRef.current.parentSessionId) => {
     if (targetParentId) {
+      const nextRev = (draftRevisionByParentRef.current.get(targetParentId) ?? 0) + 1;
+      draftRevisionByParentRef.current.set(targetParentId, nextRev);
       if (value) {
         draftByParentRef.current.set(targetParentId, value);
       } else {
@@ -311,12 +314,16 @@ export function SideChatPane({
       if (active) window.setTimeout(() => inputRef.current?.focus(), 60);
       return;
     }
+    const reqDraftRev = draftRevisionByParentRef.current.get(currParentId) ?? 0;
     void send(trimmed).then((ok) => {
       if (ok) {
         if (latestRef.current.parentSessionId === currParentId) {
           pinnedRef.current = true;
         }
-      } else {
+      } else if (
+        (draftRevisionByParentRef.current.get(currParentId) ?? 0) === reqDraftRev &&
+        !(draftByParentRef.current.get(currParentId) ?? '').trim()
+      ) {
         updateInputForParent(trimmed, currParentId);
       }
     });
@@ -366,10 +373,14 @@ export function SideChatPane({
   const handleSubmit = async () => {
     if (!canSend || !parentSessionId) return;
     const submitParentId = parentSessionId;
+    const submitDraftRev = draftRevisionByParentRef.current.get(submitParentId) ?? 0;
     const payload = input.trim();
     const ok = await onSendPrompt(payload);
     if (ok) {
-      updateInputForParent('', submitParentId);
+      // Consume only the submitted draft version; preserve anything the user typed while waiting for confirmation
+      if ((draftRevisionByParentRef.current.get(submitParentId) ?? 0) === submitDraftRev) {
+        updateInputForParent('', submitParentId);
+      }
       if (latestRef.current.parentSessionId === submitParentId) {
         pinnedRef.current = true;
       }

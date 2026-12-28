@@ -31,7 +31,7 @@ import type {
   ThemePresetId,
   UsageSummary,
 } from '@shared/protocol';
-import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
+import { useChatOverlayGuard, useThemeColorOverlay } from '../hooks/useChatOverlayGuard';
 import { copyText } from '../lib/clipboard';
 import {
   contextBarClass,
@@ -58,6 +58,14 @@ const VOLUME_LABELS: Record<NotificationVolume, string> = {
   medium: '中',
   high: '高',
 };
+
+function buildPopoverStyle(pos: { top: number; left?: number } | null): React.CSSProperties | undefined {
+  if (!pos) return undefined;
+  const maxHeight = `calc(var(--app-height, 100dvh) - ${pos.top + 12}px - env(safe-area-inset-bottom, 0px))`;
+  return pos.left !== undefined
+    ? { top: `${pos.top}px`, left: `${pos.left}px`, right: 'auto', maxHeight }
+    : { top: `${pos.top}px`, maxHeight };
+}
 
 function readNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof Notification === 'undefined') return 'unsupported';
@@ -166,13 +174,21 @@ export function TopBar({
   useChatOverlayGuard(
     infoPopoverOpen || soundPopoverOpen || ctxPopoverVisible || themePopoverOpen || logoutModalOpen
   );
+  useThemeColorOverlay(
+    logoutModalOpen
+      ? 0.4
+      : infoPopoverOpen || soundPopoverOpen || ctxPopoverVisible || themePopoverOpen
+        ? 0.25
+        : 0
+  );
   const [logoutSubmittingScope, setLogoutSubmittingScope] = useState<'current' | 'all' | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const logoutAbortRef = useRef<AbortController | null>(null);
-  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
-  const [soundPopoverPos, setSoundPopoverPos] = useState<{ top: number; left: number } | null>(null);
-  const [ctxPopoverPos, setCtxPopoverPos] = useState<{ top: number; left: number } | null>(null);
-  const [themePopoverPos, setThemePopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left?: number } | null>(null);
+  const [soundPopoverPos, setSoundPopoverPos] = useState<{ top: number; left?: number } | null>(null);
+  const [ctxPopoverPos, setCtxPopoverPos] = useState<{ top: number; left?: number } | null>(null);
+  const [themePopoverPos, setThemePopoverPos] = useState<{ top: number; left?: number } | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const soundButtonRef = useRef<HTMLButtonElement | null>(null);
   const ctxButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -186,8 +202,15 @@ export function TopBar({
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
   const isMuted = soundVolume === 'mute';
 
-  const computePopoverPos = useCallback((): { top: number; left: number } | null => {
-    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+  const computeMobilePopoverTop = useCallback((): { top: number } | null => {
+    const rect = headerRef.current?.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+    return { top: Math.round(rect.bottom + 8) };
+  }, []);
+
+  const computePopoverPos = useCallback((): { top: number; left?: number } | null => {
+    if (typeof window === 'undefined') return null;
+    if (window.innerWidth < 640) return computeMobilePopoverTop();
     const rect = titleButtonRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 384; // matches sm:w-96
@@ -196,10 +219,11 @@ export function TopBar({
       top: Math.round(rect.bottom + 8),
       left: Math.round(Math.max(12, Math.min(rect.left, maxLeft))),
     };
-  }, []);
+  }, [computeMobilePopoverTop]);
 
-  const computeSoundPopoverPos = useCallback((): { top: number; left: number } | null => {
-    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+  const computeSoundPopoverPos = useCallback((): { top: number; left?: number } | null => {
+    if (typeof window === 'undefined') return null;
+    if (window.innerWidth < 640) return computeMobilePopoverTop();
     const rect = soundButtonRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 288; // matches sm:w-72
@@ -208,10 +232,11 @@ export function TopBar({
       top: Math.round(rect.bottom + 8),
       left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
     };
-  }, []);
+  }, [computeMobilePopoverTop]);
 
-  const computeCtxPopoverPos = useCallback((): { top: number; left: number } | null => {
-    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+  const computeCtxPopoverPos = useCallback((): { top: number; left?: number } | null => {
+    if (typeof window === 'undefined') return null;
+    if (window.innerWidth < 640) return computeMobilePopoverTop();
     const rect = ctxButtonRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 288; // matches sm:w-72
@@ -220,10 +245,11 @@ export function TopBar({
       top: Math.round(rect.bottom + 8),
       left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
     };
-  }, []);
+  }, [computeMobilePopoverTop]);
 
-  const computeThemePopoverPos = useCallback((): { top: number; left: number } | null => {
-    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+  const computeThemePopoverPos = useCallback((): { top: number; left?: number } | null => {
+    if (typeof window === 'undefined') return null;
+    if (window.innerWidth < 640) return computeMobilePopoverTop();
     const rect = themeButtonRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return null;
     const popoverWidth = 304;
@@ -232,7 +258,7 @@ export function TopBar({
       top: Math.round(rect.bottom + 8),
       left: Math.round(Math.max(12, Math.min(rect.right - popoverWidth, maxLeft))),
     };
-  }, []);
+  }, [computeMobilePopoverTop]);
 
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
@@ -476,7 +502,7 @@ export function TopBar({
   };
 
   return (
-    <header className="agy-topbar relative z-30 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+    <header ref={headerRef} className="agy-topbar relative z-30 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
       <div className="flex h-12 items-center justify-between gap-2 px-2.5 sm:px-4">
         {/* Left: Menu + Status + Workspace/Title */}
         <div className="flex min-w-0 items-center gap-2">
@@ -835,12 +861,8 @@ export function TopBar({
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
             <div
               onClick={(e) => e.stopPropagation()}
-              style={
-                popoverPos
-                  ? { top: `${popoverPos.top}px`, left: `${popoverPos.left}px`, right: 'auto' }
-                  : undefined
-              }
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-96"
+              style={buildPopoverStyle(popoverPos)}
+              className="agy-pop-down fixed top-[calc(5.25rem+env(safe-area-inset-top,0px))] right-3 left-3 z-10 max-h-[calc(var(--app-height,100dvh)-6rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-[calc(3.5rem+env(safe-area-inset-top,0px))] sm:w-96"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -966,12 +988,8 @@ export function TopBar({
               role="dialog"
               aria-label="当前会话上下文用量"
               onClick={(e) => e.stopPropagation()}
-              style={
-                ctxPopoverPos
-                  ? { top: `${ctxPopoverPos.top}px`, left: `${ctxPopoverPos.left}px`, right: 'auto' }
-                  : undefined
-              }
-              className="agy-pop-down fixed top-20 right-3 left-3 z-10 space-y-2.5 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-14 sm:left-auto sm:w-72"
+              style={buildPopoverStyle(ctxPopoverPos)}
+              className="agy-pop-down fixed top-[calc(5.25rem+env(safe-area-inset-top,0px))] right-3 left-3 z-10 max-h-[calc(var(--app-height,100dvh)-6rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] space-y-2.5 overflow-y-auto overscroll-contain rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-[calc(3.5rem+env(safe-area-inset-top,0px))] sm:left-auto sm:w-72"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -1051,12 +1069,8 @@ export function TopBar({
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
             <div
               onClick={(e) => e.stopPropagation()}
-              style={
-                soundPopoverPos
-                  ? { top: `${soundPopoverPos.top}px`, left: `${soundPopoverPos.left}px`, right: 'auto' }
-                  : undefined
-              }
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:left-auto sm:w-72"
+              style={buildPopoverStyle(soundPopoverPos)}
+              className="agy-pop-down fixed top-[calc(5.25rem+env(safe-area-inset-top,0px))] right-3 left-3 z-10 max-h-[calc(var(--app-height,100dvh)-6rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-[calc(3.5rem+env(safe-area-inset-top,0px))] sm:left-auto sm:w-72"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -1206,12 +1220,8 @@ export function TopBar({
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
             <div
               onClick={(e) => e.stopPropagation()}
-              style={
-                themePopoverPos
-                  ? { top: `${themePopoverPos.top}px`, left: `${themePopoverPos.left}px`, right: 'auto' }
-                  : undefined
-              }
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:left-auto sm:w-[304px]"
+              style={buildPopoverStyle(themePopoverPos)}
+              className="agy-pop-down fixed top-[calc(5.25rem+env(safe-area-inset-top,0px))] right-3 left-3 z-10 max-h-[calc(var(--app-height,100dvh)-6rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] space-y-3 overflow-y-auto overscroll-contain rounded-2xl border border-slate-300/90 bg-white p-3.5 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:top-[calc(3.5rem+env(safe-area-inset-top,0px))] sm:left-auto sm:w-[304px]"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">

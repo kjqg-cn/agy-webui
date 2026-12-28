@@ -63,7 +63,7 @@ class PdfViewerErrorBoundary extends Component<PdfErrorBoundaryProps, PdfErrorBo
     return (
       <div
         data-pdf-error-boundary="true"
-        className="flex h-[84vh] w-[96vw] max-w-6xl flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-slate-900 px-6 text-center text-xs text-rose-200 shadow-2xl sm:w-[94vw]"
+        className="flex h-full max-h-[84vh] w-full max-w-6xl flex-col items-center justify-center overflow-y-auto rounded-xl border border-rose-500/30 bg-slate-900 px-6 py-4 text-center text-xs text-rose-200 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex max-w-sm flex-col items-center gap-3">
@@ -133,6 +133,28 @@ const KIND_LABELS: Record<LightboxMediaKind, { dialogLabel: string; fallbackTitl
   video: { dialogLabel: '视频预览', fallbackTitle: '视频预览', badge: '视频' },
   pdf: { dialogLabel: 'PDF 预览', fallbackTitle: 'PDF 预览', badge: 'PDF' },
 };
+
+function getStageContentBox(el: HTMLElement): {
+  width: number;
+  height: number;
+  centerX: number;
+  centerY: number;
+} {
+  const rect = el.getBoundingClientRect();
+  const cs = typeof window !== 'undefined' ? window.getComputedStyle(el) : null;
+  const padLeft = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
+  const padRight = cs ? parseFloat(cs.paddingRight) || 0 : 0;
+  const padTop = cs ? parseFloat(cs.paddingTop) || 0 : 0;
+  const padBottom = cs ? parseFloat(cs.paddingBottom) || 0 : 0;
+  const contentWidth = Math.max(0, rect.width - padLeft - padRight);
+  const contentHeight = Math.max(0, rect.height - padTop - padBottom);
+  return {
+    width: Math.floor(contentWidth),
+    height: Math.floor(contentHeight),
+    centerX: rect.left + padLeft + contentWidth / 2,
+    centerY: rect.top + padTop + contentHeight / 2,
+  };
+}
 
 function formatBytes(bytes: number | undefined): string {
   if (!bytes || bytes <= 0) return '';
@@ -319,15 +341,18 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   useEffect(() => {
     if (!stageEl) return;
     const measure = () => {
-      const width = Math.max(160, Math.floor(stageEl.clientWidth - 32));
-      const height = Math.max(160, Math.floor(stageEl.clientHeight - 32));
-      setStageSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+      const box = getStageContentBox(stageEl);
+      setStageSize((prev) => (prev.width === box.width && prev.height === box.height ? prev : { width: box.width, height: box.height }));
     };
     measure();
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(measure);
       ro.observe(stageEl);
-      return () => ro.disconnect();
+      window.addEventListener('resize', measure);
+      return () => {
+        ro.disconnect();
+        window.removeEventListener('resize', measure);
+      };
     }
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
@@ -371,9 +396,9 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
     const onWheel = (e: WheelEvent) => {
       if (e.deltaY === 0) return;
       e.preventDefault();
-      const rect = stageEl.getBoundingClientRect();
-      const focalX = e.clientX - (rect.left + rect.width / 2);
-      const focalY = e.clientY - (rect.top + rect.height / 2);
+      const box = getStageContentBox(stageEl);
+      const focalX = e.clientX - box.centerX;
+      const focalY = e.clientY - box.centerY;
       const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
       const cur = transformRef.current;
       const geo = geometryRef.current;
@@ -554,9 +579,9 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       resetImageTransform();
       return;
     }
-    const rect = stageEl.getBoundingClientRect();
-    const focalX = clientX - (rect.left + rect.width / 2);
-    const focalY = clientY - (rect.top + rect.height / 2);
+    const box = getStageContentBox(stageEl);
+    const focalX = clientX - box.centerX;
+    const focalY = clientY - box.centerY;
     const geo = geometryRef.current;
     const next = computeAnchoredZoom({
       currentScale: cur.scale,
@@ -600,14 +625,14 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         const [p1, p2] = Array.from(activePointersRef.current.values());
         const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
         if (dist > 4) {
-          const rect = stageEl.getBoundingClientRect();
+          const box = getStageContentBox(stageEl);
           dragStateRef.current = null;
           pinchStateRef.current = {
             startDist: dist,
             startScale: transformRef.current.scale,
             startOffset: { ...transformRef.current.offset },
-            startMidX: (p1.x + p2.x) / 2 - (rect.left + rect.width / 2),
-            startMidY: (p1.y + p2.y) / 2 - (rect.top + rect.height / 2),
+            startMidX: (p1.x + p2.x) / 2 - box.centerX,
+            startMidY: (p1.y + p2.y) / 2 - box.centerY,
           };
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -655,9 +680,9 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       const [p1, p2] = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       if (dist > 4) {
-        const rect = stageEl.getBoundingClientRect();
-        const curMidX = (p1.x + p2.x) / 2 - (rect.left + rect.width / 2);
-        const curMidY = (p1.y + p2.y) / 2 - (rect.top + rect.height / 2);
+        const box = getStageContentBox(stageEl);
+        const curMidX = (p1.x + p2.x) / 2 - box.centerX;
+        const curMidY = (p1.y + p2.y) / 2 - box.centerY;
         const targetScale = clampImageScale(pinch.startScale * (dist / pinch.startDist));
         const ratio = targetScale / Math.max(IMAGE_MIN_SCALE, pinch.startScale);
         const rawOffset = {
@@ -753,7 +778,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
     >
       {/* Top Bar */}
       <div
-        className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-slate-950/75 px-4 py-3 text-slate-100"
+        className="agy-lightbox-header flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-slate-950/75 px-4 py-3 text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="min-w-0 flex-1">
@@ -900,7 +925,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       {/* Media Viewport */}
       <div
         ref={setStageEl}
-        className={`relative flex flex-1 items-center justify-center overflow-hidden p-4 ${
+        className={`agy-lightbox-stage relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4 ${
           kind === 'image' ? 'touch-none select-none' : ''
         }`}
         onPointerDown={handleStagePointerDown}
@@ -972,7 +997,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
                     ? 'transition-none'
                     : 'transition-transform duration-150 ease-out motion-reduce:transition-none'
                 } ${
-                  fitDims.baseWidth > 0 ? '' : 'max-h-[82vh] max-w-[94vw] object-contain'
+                  fitDims.baseWidth > 0 ? '' : 'max-h-full max-w-full object-contain'
                 } ${
                   canPanImage ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
                 }`}
@@ -982,12 +1007,12 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         )}
 
         {kind === 'video' && (
-          <div
-            className="flex max-h-full max-w-full flex-col items-center justify-center gap-3"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className="pointer-events-none flex h-full w-full flex-col items-center justify-center gap-3">
             {error ? (
-              <div className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/30 bg-slate-900/95 px-6 py-5 text-center text-xs text-rose-200 shadow-2xl">
+              <div
+                className="pointer-events-auto flex max-h-full flex-col items-center gap-3 overflow-y-auto rounded-2xl border border-rose-500/30 bg-slate-900/95 px-6 py-5 text-center text-xs text-rose-200 shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
                 <FileVideo className="h-7 w-7 text-rose-400" />
                 <div>当前浏览器无法播放此视频编码，或文件已过期失效</div>
                 <a
@@ -1008,7 +1033,8 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
                 playsInline
                 preload="metadata"
                 onError={() => setError(true)}
-                className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto max-h-full max-w-full min-h-0 rounded-xl bg-black object-contain shadow-2xl"
               />
             )}
           </div>
@@ -1062,7 +1088,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
         {kind === 'pdf' &&
           (resolvedPdfMode === 'iframe' ? (
             <div
-              className="flex h-[84vh] w-[94vw] max-w-6xl flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-900 shadow-2xl"
+              className="flex h-full max-h-[84vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-white/10 bg-slate-900 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <iframe
@@ -1082,7 +1108,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
               <Suspense
                 fallback={
                   <div
-                    className="flex h-[84vh] w-[96vw] max-w-6xl flex-col items-center justify-center gap-2.5 rounded-xl border border-white/10 bg-slate-900 text-xs text-slate-300 shadow-2xl sm:w-[94vw]"
+                    className="flex h-full max-h-[84vh] w-full max-w-6xl flex-col items-center justify-center gap-2.5 rounded-xl border border-white/10 bg-slate-900 text-xs text-slate-300 shadow-2xl"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
@@ -1102,7 +1128,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
           ) : (
             <div
               data-pdf-consent="true"
-              className="w-full max-w-md rounded-2xl border border-white/10 bg-slate-900/95 p-6 text-slate-100 shadow-2xl"
+              className="max-h-full w-full max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-slate-900/95 p-6 text-slate-100 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-4 flex items-center gap-3">

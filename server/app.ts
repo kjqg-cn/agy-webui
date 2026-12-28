@@ -15,6 +15,7 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion, resolveProjectRoot } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
+import { RunningQuotaRefresher } from './running-quota-refresher.js';
 import { SNIPPETS_FILE_NAME, SnippetStore } from './snippet-store.js';
 import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from './turn-metrics-store.js';
 import {
@@ -89,16 +90,11 @@ const sessions = new SessionManager(acp, workspaces, {
   turnMetrics,
   bootId,
   isSocketAuthorized: (ws) => wsSessionGuard.isSocketAuthorized(ws),
-  onTurnFinished: () => {
-    if (updates.isCliMaintenanceActive()) return;
-    void cli
-      .refreshUsageIfStale()
-      .then((usage) => {
-        if (usage && !usage.error) {
-          sessions.broadcastGlobal({ type: 'quota_updated', usage });
-        }
-      })
-      .catch(() => {});
+  onTurnFinished: (sessionId) => {
+    runningQuotaRefresher.onTurnFinished(sessionId);
+  },
+  onRunningStateChanged: () => {
+    runningQuotaRefresher.syncRunningState();
   },
 });
 
@@ -160,6 +156,27 @@ const wss = new WebSocketServer({
 });
 
 const wsSessionGuard = createWsSessionGuard(auth, wss);
+
+const runningQuotaRefresher = new RunningQuotaRefresher({
+  intervalMs: config.quotaCacheTtlMs,
+  getRunningSessionIds: () => sessions.getRunningSessionIds(),
+  hasActiveClients: () => {
+    for (const client of wss.clients) {
+      if (client.readyState === client.OPEN && wsSessionGuard.isSocketAuthorized(client)) {
+        return true;
+      }
+    }
+    return false;
+  },
+  isMaintenanceActive: () => updates.isCliMaintenanceActive(),
+  getNextRefreshDelayMs: (opts) => cli.getNextPassiveUsageRefreshDelayMs(opts),
+  getCachedUsage: () => cli.getCachedUsage(),
+  getCachedUsageSnapshot: () => cli.getCachedUsageSnapshot(),
+  refreshUsage: (opts) => cli.refreshUsageIfStale(opts),
+  broadcastUsage: (usage) => {
+    sessions.broadcastGlobal({ type: 'quota_updated', usage });
+  },
+});
 
 app.use(
   '/api',
@@ -323,6 +340,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   if (cachedUsage) {
     sendWs(ws, { type: 'quota_updated', usage: cachedUsage });
   }
+  runningQuotaRefresher.onClientActive();
 
   ws.on('message', async (raw) => {
     if (!wsSessionGuard.ensureSocketAuthorized(ws)) {
@@ -345,6 +363,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           if (latest) {
             sendWs(ws, { type: 'quota_updated', usage: latest });
           }
+          runningQuotaRefresher.onClientActive();
           break;
         }
         case 'mark_read':
@@ -480,6 +499,7 @@ function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n[server] Received ${signal}, shutting down...`);
+  runningQuotaRefresher.dispose();
   acp.dispose();
   attachments.dispose();
   // Close active WS clients with standard 1001 Going Away (never 4001, so browser reconnects cleanly)

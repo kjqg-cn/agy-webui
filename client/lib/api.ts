@@ -28,6 +28,7 @@ import type {
   UpdateJobStatus,
   UpdateStartResponse,
   UsageSummary,
+  WorkspaceFilesSearchResponse,
   WorkspaceTreeResponse,
 } from '@shared/protocol';
 
@@ -557,7 +558,7 @@ export const api = {
   },
   searchFiles: (cwd: string, q: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ cwd, q });
-    return fetchJson<{ files: string[] }>(
+    return fetchJson<WorkspaceFilesSearchResponse>(
       `/api/workspaces/files?${params.toString()}`,
       signal ? { signal } : undefined
     );

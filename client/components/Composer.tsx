@@ -85,7 +85,22 @@ interface ComposerProps {
   onOpenResume: () => void;
   onForkSession?: (
     initialPrompt?: string
-  ) => Promise<boolean | { ok: boolean; followUpSent?: boolean }> | boolean;
+  ) =>
+    | Promise<
+        | boolean
+        | {
+            ok: boolean;
+            sessionId?: string;
+            switchedToFork?: boolean;
+            followUpSent?: boolean;
+            followUpStatus?: 'none' | 'sent' | 'failed' | 'not_sent';
+          }
+      >
+    | boolean;
+  /** Unsent `/fork <followUp>` bound specifically to `sessionId` (only non-null when that target fork is open). */
+  pendingForkFollowUp?: string | null;
+  onStorePendingForkFollowUp?: (sessionId: string, text: string) => void;
+  onConsumePendingForkFollowUp?: (sessionId: string) => void;
   onOpenWorkspacePanel?: (
     tab: WorkspacePanelTab,
     opts?: { outlineMode?: 'outline' | 'search'; query?: string }
@@ -277,6 +292,9 @@ export function Composer({
   onSetMode,
   onOpenResume,
   onForkSession,
+  pendingForkFollowUp = null,
+  onStorePendingForkFollowUp,
+  onConsumePendingForkFollowUp,
   onOpenWorkspacePanel,
   onLocalSlashAction,
   onPreviewImage,
@@ -317,7 +335,17 @@ export function Composer({
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
+  const sendingRef = useRef(false);
+  const draftRevisionRef = useRef(0);
   const pendingSubmitRef = useRef<{ signature: string; clientMessageId: string } | null>(null);
+  const failedForkFollowUpRef = useRef<{ sessionId: string; text: string } | null>(null);
+  /** Tracks when the current composer text is an unsent `/fork <followUp>` bound strictly to a target fork session. */
+  const boundForkFollowUpRef = useRef<{ sessionId: string; text: string } | null>(null);
+
+  const setSendingSync = (next: boolean) => {
+    sendingRef.current = next;
+    setSending(next);
+  };
 
   const setHistoryStateSync = (next: ComposerHistoryState) => {
     historyStateRef.current = next;
@@ -332,6 +360,23 @@ export function Composer({
     const prevSid = sessionIdRef.current;
     sessionIdRef.current = sessionId;
     if (prevSid === sessionId) return;
+    // If the composer currently holds an unsent follow-up bound to `prevSid`, park it back
+    // onto `prevSid` and clear the shared input so it can never leak into or be sent to `sessionId`.
+    const bound = boundForkFollowUpRef.current;
+    if (bound && prevSid && bound.sessionId === prevSid) {
+      boundForkFollowUpRef.current = null;
+      const toPark = textRef.current.trim() || bound.text.trim();
+      if (toPark) {
+        onStorePendingForkFollowUp?.(prevSid, toPark);
+      }
+      textRef.current = '';
+      setText('');
+      setActiveMention(null);
+      setFileSuggestions([]);
+      setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+      setSlashDismissed(false);
+      return;
+    }
     const resolved = resolveComposerSessionSwitch(historyStateRef.current, textRef.current);
     historyStateRef.current = resolved.state;
     setHistoryState(resolved.state);
@@ -342,7 +387,24 @@ export function Composer({
       setFileSuggestions([]);
     }
     setSlashDismissed(false);
-  }, [sessionId]);
+  }, [sessionId, onStorePendingForkFollowUp]);
+
+  // Hydrate an unsent `/fork <followUp>` bound to this fork session once it is opened (only when composer is empty & idle)
+  useEffect(() => {
+    if (!sessionId || !pendingForkFollowUp) return;
+    if (sendingRef.current) return;
+    if (textRef.current.trim().length > 0) return;
+    draftRevisionRef.current += 1;
+    boundForkFollowUpRef.current = { sessionId, text: pendingForkFollowUp };
+    textRef.current = pendingForkFollowUp;
+    setText(pendingForkFollowUp);
+    setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+    setSlashDismissed(false);
+    setActiveMention(null);
+    pendingCaretPosRef.current = pendingForkFollowUp.length;
+    onConsumePendingForkFollowUp?.(sessionId);
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [sessionId, pendingForkFollowUp, onConsumePendingForkFollowUp, textareaRef]);
 
   useLayoutEffect(() => {
     const pos = pendingCaretPosRef.current;
@@ -362,7 +424,6 @@ export function Composer({
   const quickSlashStripRef = useRef<HTMLDivElement | null>(null);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const onRevokePreviewUrlRef = useRef(onRevokePreviewUrl);
-  const failedForkFollowUpRef = useRef<string | null>(null);
 
   useEffect(() => {
     onRevokePreviewUrlRef.current = onRevokePreviewUrl;
@@ -678,7 +739,17 @@ export function Composer({
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
+    draftRevisionRef.current += 1;
+    textRef.current = val;
     setText(val);
+    if (boundForkFollowUpRef.current) {
+      if (!val.trim()) {
+        // User explicitly cleared the bound follow-up -> release the target-fork constraint
+        boundForkFollowUpRef.current = null;
+      } else if (boundForkFollowUpRef.current.sessionId === sessionIdRef.current) {
+        boundForkFollowUpRef.current = { sessionId: boundForkFollowUpRef.current.sessionId, text: val };
+      }
+    }
     setSelectedIndex(0);
     setSlashDismissed(false);
     setQuickMenuOpen(false);
@@ -715,19 +786,27 @@ export function Composer({
     failedForkFollowUpRef.current = null;
     setAttachMenuOpen(false);
     setQuickMenuOpen(false);
-    setSending(true);
+    setSendingSync(true);
     setSendStage({ phase: 'sending' });
     try {
       const result = await onForkSession(forkPrompt || undefined);
       if (typeof result === 'boolean') return result;
-      if (result.ok && result.followUpSent === false && forkPrompt?.trim()) {
-        // Fork succeeded and switched to the new session, but the follow-up prompt failed:
-        // record ONLY the plain follow-up text (never `/fork ...`) so retrying won't create a duplicate branch.
-        failedForkFollowUpRef.current = forkPrompt.trim();
+      const stayedOnForkWithFailedFollowUp =
+        result.switchedToFork !== false &&
+        (result.followUpStatus === 'failed' ||
+          (result.followUpStatus === undefined && result.followUpSent === false));
+      if (result.ok && stayedOnForkWithFailedFollowUp && forkPrompt?.trim()) {
+        // Fork succeeded AND stayed on the new branch, but the follow-up failed to send:
+        // preserve ONLY the plain follow-up text bound to the new branch so switching away later
+        // parks it back onto that branch instead of leaking into another session.
+        const targetSid = result.sessionId || sessionIdRef.current || '';
+        if (targetSid) {
+          failedForkFollowUpRef.current = { sessionId: targetSid, text: forkPrompt.trim() };
+        }
       }
       return Boolean(result.ok);
     } finally {
-      setSending(false);
+      setSendingSync(false);
       setSendStage(null);
     }
   };
@@ -736,9 +815,21 @@ export function Composer({
     const failedFollowUp = failedForkFollowUpRef.current;
     failedForkFollowUpRef.current = null;
     if (failedFollowUp) {
-      setText(failedFollowUp);
-      pendingCaretPosRef.current = failedFollowUp.length;
+      if (sessionIdRef.current === failedFollowUp.sessionId) {
+        boundForkFollowUpRef.current = failedFollowUp;
+        textRef.current = failedFollowUp.text;
+        setText(failedFollowUp.text);
+        pendingCaretPosRef.current = failedFollowUp.text.length;
+      } else {
+        // User navigated away before post-fork update applied: bind to target fork and clear current composer
+        boundForkFollowUpRef.current = null;
+        onStorePendingForkFollowUp?.(failedFollowUp.sessionId, failedFollowUp.text);
+        textRef.current = '';
+        setText('');
+      }
     } else {
+      boundForkFollowUpRef.current = null;
+      textRef.current = '';
       setText('');
     }
   };
@@ -804,13 +895,17 @@ export function Composer({
         return;
       }
       const clientMessageId = createClientMessageId();
-      setSending(true);
+      const snippetDraftRev = draftRevisionRef.current;
+      setSendingSync(true);
       setSendStage({ phase: 'sending' });
       try {
         const ok = await onSend(snippet.content, [], clientMessageId, setSendStage);
         if (ok) {
           pendingSubmitRef.current = null;
-          setText('');
+          if (draftRevisionRef.current === snippetDraftRev && !boundForkFollowUpRef.current) {
+            textRef.current = '';
+            setText('');
+          }
           setActiveMention(null);
           setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
           setSlashDismissed(false);
@@ -821,11 +916,13 @@ export function Composer({
             signature: JSON.stringify([latestSessionId ?? '', cwd, snippet.content, []]),
             clientMessageId,
           };
+          draftRevisionRef.current += 1;
+          textRef.current = snippet.content;
           setText(snippet.content);
           pendingCaretPosRef.current = snippet.content.length;
         }
       } finally {
-        setSending(false);
+        setSendingSync(false);
         setSendStage(null);
       }
       return;
@@ -862,6 +959,18 @@ export function Composer({
     if (disabled || submitDisabled || sending) return;
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    // Defense in depth: never allow a follow-up bound to another fork session to be sent to the current session
+    const activeBound = boundForkFollowUpRef.current;
+    if (activeBound && activeBound.sessionId !== sessionIdRef.current) {
+      boundForkFollowUpRef.current = null;
+      const toPark = trimmed || activeBound.text.trim();
+      if (toPark) {
+        onStorePendingForkFollowUp?.(activeBound.sessionId, toPark);
+      }
+      textRef.current = '';
+      setText('');
+      return;
+    }
     if (attachments.length === 0) {
       const localSlash = tryHandleLocalPanelSlash(trimmed);
       if (localSlash.handled) {
@@ -874,12 +983,16 @@ export function Composer({
           }
           return;
         }
+        boundForkFollowUpRef.current = null;
+        textRef.current = '';
         setText('');
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
         setSlashDismissed(false);
         return;
       }
     }
+    const boundTargetAtSend = activeBound?.sessionId ?? null;
+    const submitDraftRev = draftRevisionRef.current;
     const payloadText = text;
     const payloadItems = attachments;
     const payloadIds = new Set(payloadItems.map((a) => a.id));
@@ -892,7 +1005,7 @@ export function Composer({
     pendingSubmitRef.current = { signature: submitSignature, clientMessageId };
     setAttachMenuOpen(false);
     setQuickMenuOpen(false);
-    setSending(true);
+    setSendingSync(true);
     setSendStage(
       payloadFiles.length > 0
         ? { phase: 'uploading', uploaded: 0, total: payloadFiles.length }
@@ -902,10 +1015,19 @@ export function Composer({
       const ok = await onSend(payloadText, payloadFiles, clientMessageId, setSendStage);
       if (ok) {
         pendingSubmitRef.current = null;
+        if (boundTargetAtSend) {
+          if (boundForkFollowUpRef.current?.sessionId === boundTargetAtSend && draftRevisionRef.current === submitDraftRev) {
+            boundForkFollowUpRef.current = null;
+          }
+          onConsumePendingForkFollowUp?.(boundTargetAtSend);
+        }
         for (const item of payloadItems) {
           revokePreviewUrl(item.previewUrl);
         }
-        setText('');
+        if (draftRevisionRef.current === submitDraftRev) {
+          textRef.current = '';
+          setText('');
+        }
         setAttachments((prev) => prev.filter((a) => !payloadIds.has(a.id)));
         setActiveMention(null);
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
@@ -913,13 +1035,25 @@ export function Composer({
       } else {
         // Rebind signature to current sessionId in case a draft submit created a new session before timing out
         const latestSessionId = sessionIdRef.current;
-        pendingSubmitRef.current = {
-          signature: JSON.stringify([latestSessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]),
-          clientMessageId,
-        };
+        if (boundTargetAtSend && latestSessionId !== boundTargetAtSend) {
+          boundForkFollowUpRef.current = null;
+          if (payloadText.trim()) {
+            onStorePendingForkFollowUp?.(boundTargetAtSend, payloadText.trim());
+          }
+          if (draftRevisionRef.current === submitDraftRev) {
+            textRef.current = '';
+            setText('');
+          }
+          pendingSubmitRef.current = null;
+        } else {
+          pendingSubmitRef.current = {
+            signature: JSON.stringify([latestSessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]),
+            clientMessageId,
+          };
+        }
       }
     } finally {
-      setSending(false);
+      setSendingSync(false);
       setSendStage(null);
     }
   };
@@ -1622,6 +1756,52 @@ export function Composer({
                 }))}
               />
             )}
+          </div>
+        )}
+
+        {/* Unconsumed bound `/fork <followUp>` notice when the target fork opened while composer already had a draft */}
+        {sessionId && pendingForkFollowUp && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs text-indigo-700 dark:border-sky-400/30 dark:bg-sky-500/10 dark:text-sky-200"
+          >
+            <span className="min-w-0 truncate" title={pendingForkFollowUp}>
+              该分叉有未发送的追问：{pendingForkFollowUp}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => {
+                  if (sendingRef.current) return;
+                  draftRevisionRef.current += 1;
+                  boundForkFollowUpRef.current = { sessionId, text: pendingForkFollowUp };
+                  textRef.current = pendingForkFollowUp;
+                  setText(pendingForkFollowUp);
+                  setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
+                  setSlashDismissed(false);
+                  pendingCaretPosRef.current = pendingForkFollowUp.length;
+                  onConsumePendingForkFollowUp?.(sessionId);
+                  window.requestAnimationFrame(() => textareaRef.current?.focus());
+                }}
+                className="rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+              >
+                填入追问
+              </button>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => {
+                  if (sendingRef.current) return;
+                  onConsumePendingForkFollowUp?.(sessionId);
+                }}
+                className="rounded p-0.5 hover:bg-indigo-500/15 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-sky-500/20"
+                aria-label="忽略未发送的分叉追问"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 

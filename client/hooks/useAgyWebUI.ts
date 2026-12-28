@@ -296,7 +296,13 @@ export function useAgyWebUI() {
   const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
-  const [forkNotice, setForkNotice] = useState<{ id: number; message: string } | null>(null);
+  const [forkNotice, setForkNotice] = useState<{
+    id: number;
+    message: string;
+    targetSessionId?: string;
+    targetCwd?: string;
+  } | null>(null);
+  const [pendingForkFollowUpBySession, setPendingForkFollowUpBySession] = useState<Record<string, string>>({});
   const [forkingSession, setForkingSession] = useState(false);
   const [sideChatStore, setSideChatStore] = useState<SideChatStoreData>(() => readSideChatStore());
   const [sideChatSession, setSideChatSession] = useState<ClientSessionSnapshot | null>(null);
@@ -596,24 +602,36 @@ export function useAgyWebUI() {
         removeStoredSessionUnread(nextSnap.sessionId);
         notifySessionRead(nextSnap.sessionId);
         setBackgroundNotice((curr) => (curr?.sessionId === nextSnap.sessionId ? null : curr));
+        setForkNotice((curr) => (curr?.targetSessionId === nextSnap.sessionId ? null : curr));
       }
       setActiveSession(nextSnap);
     },
     [invalidateOlderMessagesLoad, notifySessionRead, syncActiveSessionRefs, updateClockOffset, updateSessionActivity]
   );
 
-  const showForkNotice = useCallback((message: string) => {
-    if (forkNoticeTimerRef.current !== null) {
-      window.clearTimeout(forkNoticeTimerRef.current);
-      forkNoticeTimerRef.current = null;
-    }
-    const id = Date.now();
-    setForkNotice({ id, message });
-    forkNoticeTimerRef.current = window.setTimeout(() => {
-      setForkNotice((curr) => (curr?.id === id ? null : curr));
-      forkNoticeTimerRef.current = null;
-    }, 5500);
-  }, []);
+  const showForkNotice = useCallback(
+    (
+      message: string,
+      opts?: { targetSessionId?: string; targetCwd?: string; durationMs?: number }
+    ) => {
+      if (forkNoticeTimerRef.current !== null) {
+        window.clearTimeout(forkNoticeTimerRef.current);
+        forkNoticeTimerRef.current = null;
+      }
+      const id = Date.now();
+      setForkNotice({
+        id,
+        message,
+        ...(opts?.targetSessionId ? { targetSessionId: opts.targetSessionId } : {}),
+        ...(opts?.targetCwd ? { targetCwd: opts.targetCwd } : {}),
+      });
+      forkNoticeTimerRef.current = window.setTimeout(() => {
+        setForkNotice((curr) => (curr?.id === id ? null : curr));
+        forkNoticeTimerRef.current = null;
+      }, opts?.durationMs ?? 5500);
+    },
+    []
+  );
 
   const dismissForkNotice = useCallback(() => {
     if (forkNoticeTimerRef.current !== null) {
@@ -621,6 +639,29 @@ export function useAgyWebUI() {
       forkNoticeTimerRef.current = null;
     }
     setForkNotice(null);
+  }, []);
+
+  const setPendingForkFollowUp = useCallback((targetSessionId: string, promptText: string) => {
+    const cleaned = promptText.trim();
+    if (!targetSessionId || !cleaned) return;
+    setPendingForkFollowUpBySession((prev) => {
+      const next = { ...prev, [targetSessionId]: cleaned };
+      const keys = Object.keys(next);
+      if (keys.length > 20) {
+        delete next[keys[0]];
+      }
+      return next;
+    });
+  }, []);
+
+  const clearPendingForkFollowUp = useCallback((targetSessionId: string) => {
+    if (!targetSessionId) return;
+    setPendingForkFollowUpBySession((prev) => {
+      if (!(targetSessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetSessionId];
+      return next;
+    });
   }, []);
 
   const setSideChatStoreSync = useCallback((next: SideChatStoreData) => {
@@ -3133,7 +3174,16 @@ export function useAgyWebUI() {
       messageId?: string;
       initialPrompt?: string;
       wrapSessionCommit?: (commit: () => boolean) => void;
-    }): Promise<{ ok: boolean; sessionId?: string; followUpSent?: boolean; error?: string }> => {
+    }): Promise<{
+      ok: boolean;
+      sessionId?: string;
+      cwd?: string;
+      title?: string;
+      switchedToFork?: boolean;
+      followUpSent?: boolean;
+      followUpStatus?: 'none' | 'sent' | 'failed' | 'not_sent';
+      error?: string;
+    }> => {
       const current = activeSessionRef.current;
       if (!current) {
         const msg = '请先打开一个会话再执行分叉';
@@ -3190,11 +3240,44 @@ export function useAgyWebUI() {
         } else if (sourceCwd) {
           void refreshSessions(sourceCwd, false);
         }
+        const followUp = opts?.initialPrompt?.trim() || '';
+        const notifyUncommittedFork = () => {
+          const shortId = forked.sessionId.slice(0, 8);
+          const branchLabel = forked.title?.trim() ? `「${forked.title.trim()}」(${shortId})` : shortId;
+          if (followUp) {
+            setPendingForkFollowUp(forked.sessionId, followUp);
+            showForkNotice(
+              `已创建分叉会话 ${branchLabel}，因等待期间已切换会话，追问已绑定至该分叉暂未发送，切换后可发送`,
+              { targetSessionId: forked.sessionId, targetCwd: forked.cwd, durationMs: 12_000 }
+            );
+            return {
+              ok: true,
+              sessionId: forked.sessionId,
+              cwd: forked.cwd,
+              title: forked.title,
+              switchedToFork: false,
+              followUpSent: false,
+              followUpStatus: 'not_sent' as const,
+            };
+          }
+          showForkNotice(`已创建分叉会话 ${branchLabel}（因等待期间已切换会话，未自动跳转）`, {
+            targetSessionId: forked.sessionId,
+            targetCwd: forked.cwd,
+            durationMs: 8_000,
+          });
+          return {
+            ok: true,
+            sessionId: forked.sessionId,
+            cwd: forked.cwd,
+            title: forked.title,
+            switchedToFork: false,
+            followUpStatus: 'none' as const,
+          };
+        };
         if (openRequestIdRef.current !== reqId) {
-          return { ok: true, sessionId: forked.sessionId };
+          return notifyUncommittedFork();
         }
         versionTrackerRef.current.shouldApplySnapshot(forked.sessionId, forked.stateVersion, forked.bootId);
-        const followUp = opts?.initialPrompt?.trim();
         let resolveCommit!: (committed: boolean) => void;
         const commitPromise = new Promise<boolean>((resolve) => {
           resolveCommit = resolve;
@@ -3251,11 +3334,48 @@ export function useAgyWebUI() {
         // Release the fork lock before sending the optional follow-up prompt so the new session is interactive immediately
         forkingSessionRef.current = false;
         setForkingSession(false);
-        if (didCommit && followUp && activeSessionIdRef.current === forked.sessionId) {
-          const followUpSent = await sendPrompt(followUp, []);
-          return { ok: true, sessionId: forked.sessionId, followUpSent };
+        if (!didCommit || activeSessionIdRef.current !== forked.sessionId) {
+          return notifyUncommittedFork();
         }
-        return { ok: true, sessionId: forked.sessionId };
+        if (followUp) {
+          const followUpSent = await sendPrompt(followUp, []);
+          const stillOnFork = activeSessionIdRef.current === forked.sessionId;
+          if (!followUpSent && !stillOnFork) {
+            const shortId = forked.sessionId.slice(0, 8);
+            const branchLabel = forked.title?.trim() ? `「${forked.title.trim()}」(${shortId})` : shortId;
+            setPendingForkFollowUp(forked.sessionId, followUp);
+            showForkNotice(
+              `分叉会话 ${branchLabel} 的追问发送失败（等待期间已切换会话），已绑定至该分叉，切回后可重试`,
+              { targetSessionId: forked.sessionId, targetCwd: forked.cwd, durationMs: 12_000 }
+            );
+            return {
+              ok: true,
+              sessionId: forked.sessionId,
+              cwd: forked.cwd,
+              title: forked.title,
+              switchedToFork: false,
+              followUpSent: false,
+              followUpStatus: 'failed',
+            };
+          }
+          return {
+            ok: true,
+            sessionId: forked.sessionId,
+            cwd: forked.cwd,
+            title: forked.title,
+            switchedToFork: true,
+            followUpSent,
+            followUpStatus: followUpSent ? 'sent' : 'failed',
+          };
+        }
+        return {
+          ok: true,
+          sessionId: forked.sessionId,
+          cwd: forked.cwd,
+          title: forked.title,
+          switchedToFork: true,
+          followUpStatus: 'none',
+        };
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
@@ -3280,6 +3400,7 @@ export function useAgyWebUI() {
       refreshSessions,
       sendPrompt,
       setActiveSessionSync,
+      setPendingForkFollowUp,
       setSessionLoadingSync,
       showError,
       showForkNotice,
@@ -3784,6 +3905,9 @@ export function useAgyWebUI() {
     forkingSession,
     forkNotice,
     dismissForkNotice,
+    pendingForkFollowUp: activeSession ? (pendingForkFollowUpBySession[activeSession.sessionId] ?? null) : null,
+    setPendingForkFollowUp,
+    clearPendingForkFollowUp,
     sideChatSession,
     sideChatBinding: activeSideChatBinding,
     sideChatBadgeIds,

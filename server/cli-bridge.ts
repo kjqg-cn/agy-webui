@@ -79,7 +79,7 @@ const QUOTA_MANUAL_COOLDOWN_MS = 60_000;
 export class CliBridge {
   private readonly config: ServerConfig;
   private cachedVersion: string | null = null;
-  private cachedUsage: { value: UsageSummary; expiresAt: number } | null = null;
+  private cachedUsage: { value: UsageSummary; expiresAt: number; startedAtMs: number } | null = null;
   private cachedCredits: {
     value: { remaining: number; upgradeUri?: string } | undefined;
     error?: string;
@@ -922,24 +922,97 @@ export class CliBridge {
   }
 
   /**
-   * Passively refreshes `/usage` ONLY when both the cache TTL and the full attempt backoff
-   * (`quotaCacheTtlMs`, default 5 min) have elapsed and no fetch is in flight.
-   * Skipping `/credits` cuts cold `agy -p` launches in half; enforcing full backoff even after
-   * upstream errors prevents 15s retry storms during outages or rate limits.
+   * Returns the latest valid cached usage along with the timestamp (`startedAtMs`) when its
+   * `/usage` query was initiated (before `/credits` completed), so deferred turn-end settles
+   * never mistake a pre-finish fetch whose `/credits` resolved late for a post-finish refresh.
    */
-  async refreshUsageIfStale(): Promise<UsageSummary | null> {
+  getCachedUsageSnapshot(): { usage: UsageSummary; startedAtMs: number } | null {
+    if (!this.cachedUsage || this.cachedUsage.value.error) return null;
+    return { usage: this.cachedUsage.value, startedAtMs: this.cachedUsage.startedAtMs };
+  }
+
+  /**
+   * Returns how many milliseconds remain until the next passive `/usage` refresh is eligible
+   * (0 if stale/eligible now), using the same TTL, optional shorter Option B settle cooldown,
+   * upstream error backoff, and clock-rollback rules as `refreshUsageIfStale`.
+   */
+  getNextPassiveUsageRefreshDelayMs(opts?: { minCooldownMs?: number }): number {
     const now = Date.now();
-    if (this.cachedUsage && now < this.cachedUsage.expiresAt) {
-      return null;
+    const hasError = Boolean(this.cachedUsage?.value.error);
+    const requestedMinMs = opts?.minCooldownMs;
+    const useShorterSettle =
+      !hasError &&
+      typeof requestedMinMs === 'number' &&
+      Number.isFinite(requestedMinMs) &&
+      requestedMinMs < this.config.quotaCacheTtlMs;
+    const effectiveCooldownMs = useShorterSettle
+      ? Math.min(this.config.quotaCacheTtlMs, Math.max(QUOTA_MANUAL_COOLDOWN_MS, requestedMinMs))
+      : this.config.quotaCacheTtlMs;
+
+    let waitMs = 0;
+    if (this.cachedUsage) {
+      if (useShorterSettle) {
+        const fetchedAtMs = Date.parse(this.cachedUsage.value.fetchedAt || '');
+        if (Number.isFinite(fetchedAtMs)) {
+          const age = now - fetchedAtMs;
+          if (age >= 0 && age < effectiveCooldownMs) {
+            waitMs = Math.max(waitMs, effectiveCooldownMs - age);
+          }
+        }
+      } else if (this.cachedUsage.expiresAt > now) {
+        const ttlRemaining = this.cachedUsage.expiresAt - now;
+        if (ttlRemaining <= this.config.quotaCacheTtlMs) {
+          waitMs = Math.max(waitMs, ttlRemaining);
+        }
+      }
+    }
+    if (this.lastUsageAttemptAt > 0) {
+      const elapsed = now - this.lastUsageAttemptAt;
+      if (elapsed >= 0 && elapsed < effectiveCooldownMs) {
+        waitMs = Math.max(waitMs, effectiveCooldownMs - elapsed);
+      }
+    }
+    return Math.max(0, waitMs);
+  }
+
+  /**
+   * Passively refreshes `/usage` when both the cache window and attempt backoff have elapsed
+   * and no fetch is in flight. By default requires the full `quotaCacheTtlMs` (5 min);
+   * callers may pass a shorter `minCooldownMs` (clamped to >= 60s manual cooldown, and only
+   * honored when the last cached result succeeded so upstream errors always keep full backoff).
+   * Skipping `/credits` cuts cold `agy -p` launches in half.
+   */
+  async refreshUsageIfStale(opts?: { minCooldownMs?: number }): Promise<UsageSummary | null> {
+    const now = Date.now();
+    const hasError = Boolean(this.cachedUsage?.value.error);
+    const requestedMinMs = opts?.minCooldownMs;
+    const useShorterSettle =
+      !hasError &&
+      typeof requestedMinMs === 'number' &&
+      Number.isFinite(requestedMinMs) &&
+      requestedMinMs < this.config.quotaCacheTtlMs;
+    const effectiveCooldownMs = useShorterSettle
+      ? Math.min(this.config.quotaCacheTtlMs, Math.max(QUOTA_MANUAL_COOLDOWN_MS, requestedMinMs))
+      : this.config.quotaCacheTtlMs;
+
+    if (this.cachedUsage) {
+      if (useShorterSettle) {
+        const fetchedAtMs = Date.parse(this.cachedUsage.value.fetchedAt || '');
+        if (Number.isFinite(fetchedAtMs) && now - fetchedAtMs >= 0 && now - fetchedAtMs < effectiveCooldownMs) {
+          return null;
+        }
+      } else if (now < this.cachedUsage.expiresAt) {
+        return null;
+      }
     }
     const elapsed = now - this.lastUsageAttemptAt;
-    if (this.lastUsageAttemptAt > 0 && elapsed >= 0 && elapsed < this.config.quotaCacheTtlMs) {
+    if (this.lastUsageAttemptAt > 0 && elapsed >= 0 && elapsed < effectiveCooldownMs) {
       return null;
     }
     if (this.inFlightUsage) {
       return null;
     }
-    return this.getUsage(false, false);
+    return this.getUsage(useShorterSettle, false);
   }
 
   private extractCreditsFromResult(
@@ -1121,7 +1194,10 @@ export class CliBridge {
     }
 
     const prevValid = this.cachedUsage && !this.cachedUsage.value.error ? this.cachedUsage.value : null;
+    const prevValidStartedAtMs =
+      this.cachedUsage && !this.cachedUsage.value.error ? this.cachedUsage.startedAtMs : 0;
     const prevCreditsEntry = this.cachedCredits;
+    const fetchStartedAtMs = now;
     this.lastUsageAttemptAt = now;
     this.inFlightUsageIncludesCredits = includeCredits;
 
@@ -1139,6 +1215,7 @@ export class CliBridge {
           this.cachedUsage = {
             value: merged,
             expiresAt: Date.now() + 15_000,
+            startedAtMs: prevValidStartedAtMs,
           };
           return merged;
         }
@@ -1186,6 +1263,7 @@ export class CliBridge {
         this.cachedUsage = {
           value: mergedSuccess,
           expiresAt: Date.now() + this.config.quotaCacheTtlMs,
+          startedAtMs: fetchStartedAtMs,
         };
         return mergedSuccess;
       })
