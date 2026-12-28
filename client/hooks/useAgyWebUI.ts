@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  MAX_SESSION_ADDITIONAL_DIRECTORIES,
   SessionStateVersionTracker,
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
+  type AcpSessionCapabilities,
   type AppearanceConfig,
   type ChatMessage,
   type GitStatusSummary,
@@ -80,6 +82,7 @@ import {
   mergeNewerMessagesPage,
   mergeOlderMessagesPage,
   mergeReturnToLatestSnapshot,
+  reconcileIncomingDirectories,
   shouldApplyRunningFromPromptAck,
   type ClientSessionSnapshot,
 } from '../lib/sessionWindow';
@@ -256,6 +259,31 @@ function pickNewerUsage(a: UsageSummary | null, b: UsageSummary | null): UsageSu
   return a;
 }
 
+function buildNormalizedAdditionalDirsKey(
+  dirs: readonly string[],
+  primaryCwd?: string
+): string {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of dirs) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (primaryCwd && isSameWorkspacePath(trimmed, primaryCwd)) continue;
+    let norm = trimmed.replace(/\\/g, '/');
+    if (/^\/[A-Za-z]:\//.test(norm)) norm = norm.slice(1);
+    if (norm.length > 1 && !/^[A-Za-z]:\/$/.test(norm)) {
+      norm = norm.replace(/\/+$/, '');
+    }
+    const key = /^[A-Za-z]:\//.test(norm) ? norm.toLowerCase() : norm;
+    if (!seen.has(key)) {
+      seen.add(key);
+      normalized.push(key);
+    }
+  }
+  normalized.sort();
+  return normalized.join('\0');
+}
+
 export function useAgyWebUI() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -288,9 +316,19 @@ export function useAgyWebUI() {
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [loadingNewerMessages, setLoadingNewerMessages] = useState(false);
   const [pinBottomSeq, setPinBottomSeq] = useState(0);
+  const [turnFinishSeq, setTurnFinishSeq] = useState(0);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [draftConfigOptions, setDraftConfigOptions] = useState<AcpConfigOption[]>([]);
   const [draftModes, setDraftModes] = useState<AcpModesState | null>(null);
+  const [draftAdditionalDirectories, setDraftAdditionalDirectories] = useState<string[]>([]);
+  const [updatingDirectories, setUpdatingDirectories] = useState(false);
+  const draftAdditionalDirsRef = useRef<string[]>([]);
+  const draftAdditionalDirsRevRef = useRef(0);
+  const setDraftAdditionalDirsSync = useCallback((next: string[]) => {
+    draftAdditionalDirsRevRef.current += 1;
+    draftAdditionalDirsRef.current = next;
+    setDraftAdditionalDirectories(next);
+  }, []);
   const [globalPermissions, setGlobalPermissions] = useState<PendingPermission[]>([]);
   const [globalElicitations, setGlobalElicitations] = useState<PendingElicitation[]>([]);
   const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
@@ -395,11 +433,21 @@ export function useAgyWebUI() {
   const prevRunningRef = useRef(false);
   const versionTrackerRef = useRef<SessionStateVersionTracker>(new SessionStateVersionTracker());
   const wsBootEpochRef = useRef(0);
+  const prevAcpConnectedRef = useRef(false);
+  const prevAcpVersionRef = useRef('');
+  const wsAcpStatusEpochRef = useRef(0);
+  const latestWsAcpStatusRef = useRef<{
+    connected: boolean;
+    version: string;
+    capabilities?: AcpSessionCapabilities;
+  } | null>(null);
+  const dirUpdateObservedSeqRef = useRef<Map<string, number>>(new Map());
   const pendingPromptAttemptRef = useRef<{
     clientMessageId: string;
     sessionId: string;
     cwd?: string;
     attachmentIds: string[];
+    additionalDirectoriesKey?: string;
   } | null>(null);
   const inFlightPromptAcksRef = useRef<
     Map<
@@ -593,8 +641,12 @@ export function useAgyWebUI() {
       if (snap?.serverNow) {
         updateClockOffset(snap.serverNow);
       }
-      const nextSnap: ClientSessionSnapshot | null = snap
-        ? { ...snap, detachedTailEntries: undefined, tailObservationSeq: 0 }
+      const prev = activeSessionRef.current;
+      const bootChanged = Boolean(prev && snap?.bootId && prev.bootId && snap.bootId !== prev.bootId);
+      const sameGenerationSession = Boolean(prev && snap && prev.sessionId === snap.sessionId && !bootChanged);
+      const reconciledSnap = snap ? reconcileIncomingDirectories(prev, snap, sameGenerationSession) : null;
+      const nextSnap: ClientSessionSnapshot | null = reconciledSnap
+        ? { ...reconciledSnap, detachedTailEntries: undefined, tailObservationSeq: 0 }
         : null;
       syncActiveSessionRefs(nextSnap);
       if (nextSnap?.sessionId) {
@@ -957,12 +1009,25 @@ export function useAgyWebUI() {
 
   const refreshStatus = useCallback(async () => {
     const wsEpochBefore = wsBootEpochRef.current;
+    const wsAcpEpochBefore = wsAcpStatusEpochRef.current;
     try {
       const st = await api.getStatus();
       if (wsBootEpochRef.current === wsEpochBefore) {
         versionTrackerRef.current.syncBootId(st.bootId);
       }
-      setStatus(st);
+      const wsLatest = wsAcpStatusEpochRef.current > wsAcpEpochBefore ? latestWsAcpStatusRef.current : null;
+      const mergedStatus: SystemStatus =
+        wsLatest && wsLatest.connected && !st.acpConnected
+          ? {
+              ...st,
+              acpConnected: wsLatest.connected,
+              agyVersion: wsLatest.version || st.agyVersion,
+              ...(wsLatest.capabilities ? { capabilities: wsLatest.capabilities } : {}),
+            }
+          : st;
+      prevAcpConnectedRef.current = mergedStatus.acpConnected;
+      prevAcpVersionRef.current = mergedStatus.agyVersion || '';
+      setStatus(mergedStatus);
     } catch {
       // Ignore transient status refresh errors
     }
@@ -1121,11 +1186,24 @@ export function useAgyWebUI() {
     }
     try {
       const wsEpochBefore = wsBootEpochRef.current;
+      const wsAcpEpochBefore = wsAcpStatusEpochRef.current;
       const st = await api.getStatus();
       if (wsBootEpochRef.current === wsEpochBefore) {
         versionTrackerRef.current.syncBootId(st.bootId);
       }
-      setStatus(st);
+      const wsLatest = wsAcpStatusEpochRef.current > wsAcpEpochBefore ? latestWsAcpStatusRef.current : null;
+      const mergedStatus: SystemStatus =
+        wsLatest && wsLatest.connected && !st.acpConnected
+          ? {
+              ...st,
+              acpConnected: wsLatest.connected,
+              agyVersion: wsLatest.version || st.agyVersion,
+              ...(wsLatest.capabilities ? { capabilities: wsLatest.capabilities } : {}),
+            }
+          : st;
+      prevAcpConnectedRef.current = mergedStatus.acpConnected;
+      prevAcpVersionRef.current = mergedStatus.agyVersion || '';
+      setStatus(mergedStatus);
       statusDefaultsRef.current = {
         configOptions: st.defaultConfigOptions || [],
         modes: st.defaultModes || null,
@@ -1249,10 +1327,28 @@ export function useAgyWebUI() {
       switch (msg.type) {
         case 'pong':
           break;
-        case 'acp_status':
-          if (msg.bootId) {
-            wsBootEpochRef.current += 1;
-            versionTrackerRef.current.syncBootId(msg.bootId);
+        case 'acp_status': {
+          const bootChanged = msg.bootId
+            ? (() => {
+                wsBootEpochRef.current += 1;
+                return versionTrackerRef.current.syncBootId(msg.bootId);
+              })()
+            : false;
+          wsAcpStatusEpochRef.current += 1;
+          latestWsAcpStatusRef.current = {
+            connected: msg.connected,
+            version: msg.version,
+            ...(msg.capabilities ? { capabilities: msg.capabilities } : {}),
+          };
+          const needsStatusRefresh =
+            msg.connected &&
+            !msg.capabilities &&
+            (!prevAcpConnectedRef.current ||
+              bootChanged ||
+              (Boolean(msg.version) && msg.version !== prevAcpVersionRef.current));
+          prevAcpConnectedRef.current = msg.connected;
+          if (msg.version) {
+            prevAcpVersionRef.current = msg.version;
           }
           setStatus((prev) =>
             prev
@@ -1260,12 +1356,17 @@ export function useAgyWebUI() {
                   ...prev,
                   acpConnected: msg.connected,
                   agyVersion: msg.version || prev.agyVersion,
+                  ...(msg.capabilities ? { capabilities: msg.capabilities } : {}),
                   ...(msg.bootId ? { bootId: msg.bootId } : {}),
                 }
               : prev
           );
+          if (needsStatusRefresh) {
+            void refreshStatus();
+          }
           if (msg.error) showError(msg.error);
           break;
+        }
         case 'quota_updated':
           setUsage((curr) => pickNewerUsage(curr, msg.usage));
           setUsageUpdatedAtMs(Date.now());
@@ -1316,6 +1417,10 @@ export function useAgyWebUI() {
           ) {
             break;
           }
+          dirUpdateObservedSeqRef.current.set(
+            msg.snapshot.sessionId,
+            (dirUpdateObservedSeqRef.current.get(msg.snapshot.sessionId) ?? 0) + 1
+          );
           if (msg.snapshot.serverNow) {
             updateClockOffset(msg.snapshot.serverNow);
           }
@@ -1406,6 +1511,12 @@ export function useAgyWebUI() {
           if (!versionTrackerRef.current.shouldApplyDelta(msg.sessionId, deltaStateVersion, msg.bootId)) {
             break;
           }
+          if (msg.patch.kind === 'metadata_update' && msg.patch.additionalDirectories !== undefined) {
+            dirUpdateObservedSeqRef.current.set(
+              msg.sessionId,
+              (dirUpdateObservedSeqRef.current.get(msg.sessionId) ?? 0) + 1
+            );
+          }
           if (isCurrent) {
             if (msg.patch.kind === 'metadata_update' && msg.patch.title) {
               activeSessionMetaRef.current = { ...activeSessionMetaRef.current, title: msg.patch.title };
@@ -1441,6 +1552,7 @@ export function useAgyWebUI() {
               if (activeSessionMetaRef.current.cwd) {
                 void refreshGitStatus(activeSessionMetaRef.current.cwd);
               }
+              setTurnFinishSeq((n) => n + 1);
             }
           } else if (isSideChat) {
             const sideTurnJustFinished =
@@ -1486,6 +1598,7 @@ export function useAgyWebUI() {
               if (sideCwd) {
                 void refreshGitStatus(sideCwd);
               }
+              setTurnFinishSeq((n) => n + 1);
             }
           }
           if (msg.patch.kind === 'metadata_update' && msg.patch.title) {
@@ -1903,6 +2016,7 @@ export function useAgyWebUI() {
     recordSessionRunEpoch,
     refreshBootstrap,
     refreshGitStatus,
+    refreshStatus,
     refreshPromptSnippets,
     refreshAppearance,
     setActiveSessionSync,
@@ -1991,6 +2105,7 @@ export function useAgyWebUI() {
       writeStoredUsage(null);
       setDraftConfigOptions([]);
       setDraftModes(null);
+      setDraftAdditionalDirsSync([]);
       statusDefaultsRef.current = { configOptions: [], modes: null };
       draftOverridesRef.current = {};
       sessionsRef.current = [];
@@ -2006,6 +2121,10 @@ export function useAgyWebUI() {
       setGitStatus(null);
       setInfoModalTab(null);
       prevRunningRef.current = false;
+      prevAcpConnectedRef.current = false;
+      prevAcpVersionRef.current = '';
+      latestWsAcpStatusRef.current = null;
+      dirUpdateObservedSeqRef.current.clear();
       versionTrackerRef.current.reset();
       pendingPromptAttemptRef.current = null;
       writeSessionIdToHash(null);
@@ -2021,6 +2140,7 @@ export function useAgyWebUI() {
       invalidateOlderMessagesLoad,
       recordSessionRunEpoch,
       setActiveSessionSync,
+      setDraftAdditionalDirsSync,
       showError,
       updateSessionActivity,
     ]
@@ -2051,8 +2171,9 @@ export function useAgyWebUI() {
     if (statusDefaultsRef.current.modes) {
       setDraftModes(statusDefaultsRef.current.modes);
     }
+    setDraftAdditionalDirsSync([]);
     writeSessionIdToHash(null);
-  }, [detachSideChatView, invalidateOlderMessagesLoad, setActiveSessionSync, setSessionLoadingSync]);
+  }, [detachSideChatView, invalidateOlderMessagesLoad, setActiveSessionSync, setDraftAdditionalDirsSync, setSessionLoadingSync]);
 
   const selectWorkspace = useCallback(
     (nextPath: string) => {
@@ -2380,6 +2501,7 @@ export function useAgyWebUI() {
     loadingNewerRef.current = true;
     setLoadingNewerMessages(true);
     const reqBaseTailSeq = current.tailObservationSeq ?? 0;
+    const dirObservedBeforeReturn = dirUpdateObservedSeqRef.current.get(targetSessionId) ?? 0;
     try {
       const fresh = await api.loadSession(
         targetSessionId,
@@ -2397,8 +2519,14 @@ export function useAgyWebUI() {
       if (fresh.serverNow) {
         updateClockOffset(fresh.serverNow);
       }
+      const dirObservedAfterReturn = dirUpdateObservedSeqRef.current.get(targetSessionId) ?? 0;
       updateActiveSession((prev) => {
-        const merged = mergeReturnToLatestSnapshot(prev, fresh, reqBaseTailSeq);
+        const merged = mergeReturnToLatestSnapshot(
+          prev,
+          fresh,
+          reqBaseTailSeq,
+          dirObservedAfterReturn > dirObservedBeforeReturn
+        );
         activeSessionIdRef.current = merged.sessionId;
         activeSessionMetaRef.current = { title: merged.title, cwd: merged.cwd };
         activeSessionConfigRef.current = merged.configOptions || [];
@@ -2630,13 +2758,23 @@ export function useAgyWebUI() {
       )?.currentValue;
       const initialDraftMode = draftModes?.currentModeId;
       const initialDraftOverrides = { ...draftOverridesRef.current };
+      const initialDraftDirsRev = draftAdditionalDirsRevRef.current;
+      const initialDraftAdditionalDirs = draftAdditionalDirsRef.current.filter(
+        (d) => !isSameWorkspacePath(d, initialWorkspace)
+      );
+      const initialDraftDirsKey = initialSessionId
+        ? undefined
+        : buildNormalizedAdditionalDirsKey(initialDraftAdditionalDirs, initialWorkspace);
 
       // Reuse already-created session & uploaded attachmentIds ONLY when retrying the exact same
-      // clientMessageId on the matching target session (or draft) so switching sessions never misdelivers (R14-02).
+      // clientMessageId on the matching target session (or matching draft directories) so switching
+      // sessions or changing draft directories never silently reuses a mismatched session (R14-02, P1-02).
       const cachedAttempt =
         clientMessageId &&
         pendingPromptAttemptRef.current?.clientMessageId === clientMessageId &&
-        (!initialSessionId || pendingPromptAttemptRef.current.sessionId === initialSessionId)
+        (!initialSessionId
+          ? pendingPromptAttemptRef.current.additionalDirectoriesKey === initialDraftDirsKey
+          : pendingPromptAttemptRef.current.sessionId === initialSessionId)
           ? pendingPromptAttemptRef.current
           : null;
 
@@ -2668,6 +2806,7 @@ export function useAgyWebUI() {
               sessionId: initialSessionId || '',
               cwd: targetCwd || initialWorkspace,
               attachmentIds,
+              additionalDirectoriesKey: initialDraftDirsKey,
             };
           }
         } catch (err) {
@@ -2690,18 +2829,14 @@ export function useAgyWebUI() {
               model: initialDraftModel,
               thoughtLevel: initialDraftThought,
               mode: initialDraftMode,
+              ...(initialDraftAdditionalDirs.length > 0
+                ? { additionalDirectories: initialDraftAdditionalDirs }
+                : {}),
             },
             clientMessageId
           );
           if (initialDraftOverrides.model || initialDraftOverrides.thoughtLevel) {
             writeSessionConfigPrefs(snap.sessionId, initialDraftOverrides);
-          }
-          draftOverridesRef.current = {};
-          if (statusDefaultsRef.current.configOptions.length > 0) {
-            setDraftConfigOptions(statusDefaultsRef.current.configOptions);
-          }
-          if (statusDefaultsRef.current.modes) {
-            setDraftModes(statusDefaultsRef.current.modes);
           }
           sid = snap.sessionId;
           targetCwd = snap.cwd || initialWorkspace;
@@ -2710,14 +2845,27 @@ export function useAgyWebUI() {
             snap.stateVersion,
             snap.bootId
           );
-          // Only take over active view if the user stayed on the SAME workspace's draft screen (R13-03)
+          // Only reset draft selections or take over active view if the user stayed on the SAME
+          // original draft screen (clicking "New session" or switching workspace increments openRequestIdRef
+          // / draftWorkspaceEpochRef, and editing draft dirs increments draftAdditionalDirsRevRef).
           const stayedInOriginalDraft =
-            canApplyCreatedSnapshot &&
             openRequestIdRef.current === initialOpenReqId &&
             draftWorkspaceEpochRef.current === initialDraftWorkspaceEpoch &&
             !activeSessionIdRef.current &&
             (!selectedWorkspaceRef.current || selectedWorkspaceRef.current === initialWorkspace);
           if (stayedInOriginalDraft) {
+            draftOverridesRef.current = {};
+            if (draftAdditionalDirsRevRef.current === initialDraftDirsRev) {
+              setDraftAdditionalDirsSync([]);
+            }
+            if (statusDefaultsRef.current.configOptions.length > 0) {
+              setDraftConfigOptions(statusDefaultsRef.current.configOptions);
+            }
+            if (statusDefaultsRef.current.modes) {
+              setDraftModes(statusDefaultsRef.current.modes);
+            }
+          }
+          if (stayedInOriginalDraft && canApplyCreatedSnapshot) {
             setActiveSessionSync(snap);
             writeSessionIdToHash(snap.sessionId);
             // Request snapshot on new-session first subscribe so if HTTP POST /prompt outruns WS subscribe,
@@ -2758,6 +2906,7 @@ export function useAgyWebUI() {
           sessionId: sid,
           cwd: targetCwd,
           attachmentIds,
+          additionalDirectoriesKey: initialDraftDirsKey,
         };
       }
 
@@ -2981,6 +3130,7 @@ export function useAgyWebUI() {
       recordSessionRunEpoch,
       returnToLatest,
       setActiveSessionSync,
+      setDraftAdditionalDirsSync,
       showError,
       updateActiveSession,
       updateSessionActivity,
@@ -3862,6 +4012,105 @@ export function useAgyWebUI() {
     [sessions, sessionsScope, selectedWorkspace, showAllWorkspacesSessions]
   );
 
+  const updateSessionDirectories = useCallback(
+    async (rawNextDirs: string[]): Promise<{ ok: boolean; error?: string }> => {
+      const currentSid = activeSessionIdRef.current;
+      const primaryCwd = currentSid ? activeSessionMetaRef.current.cwd : selectedWorkspaceRef.current;
+      const cleaned: string[] = [];
+      for (const raw of rawNextDirs) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        if (primaryCwd && isSameWorkspacePath(trimmed, primaryCwd)) continue;
+        if (cleaned.some((existing) => isSameWorkspacePath(existing, trimmed))) continue;
+        cleaned.push(trimmed);
+        if (cleaned.length >= MAX_SESSION_ADDITIONAL_DIRECTORIES) break;
+      }
+
+      if (!currentSid) {
+        setDraftAdditionalDirsSync(cleaned);
+        return { ok: true };
+      }
+
+      setUpdatingDirectories(true);
+      const observedSeqBeforePut = dirUpdateObservedSeqRef.current.get(currentSid) ?? 0;
+      const bootIdBeforePut = versionTrackerRef.current.getBootId() || activeSessionRef.current?.bootId || null;
+      try {
+        const updatedSnap = await api.updateSessionDirectories(currentSid, cleaned);
+        if (activeSessionIdRef.current === currentSid) {
+          const tracker = versionTrackerRef.current;
+          const activeBootIdNow = tracker.getBootId();
+          const bootChangedDuringPut = Boolean(
+            bootIdBeforePut && activeBootIdNow && activeBootIdNow !== bootIdBeforePut
+          );
+          // Reject any delayed HTTP PUT response belonging to a retired/older server generation
+          // (or missing bootId when an authoritative server bootId is already active) so it can
+          // NEVER overwrite a newer server's directory list or poison its version counter (R06 P2-05).
+          const missingBootOnTrackedServer = Boolean(activeBootIdNow && !updatedSnap.bootId);
+          if (
+            !tracker.isActiveGeneration(updatedSnap.bootId) ||
+            missingBootOnTrackedServer ||
+            (bootChangedDuringPut && updatedSnap.bootId !== activeBootIdNow)
+          ) {
+            return { ok: true };
+          }
+          const observedSeqAfterPut = dirUpdateObservedSeqRef.current.get(currentSid) ?? 0;
+          let needsGenerationResync = false;
+          updateActiveSession((prev) => {
+            if (!prev || prev.sessionId !== currentSid) {
+              return mergeIncomingSessionSnapshot(prev, updatedSnap);
+            }
+            const snapBootDiffersFromPrev = Boolean(
+              updatedSnap.bootId && prev.bootId && updatedSnap.bootId !== prev.bootId
+            );
+            if (snapBootDiffersFromPrev) {
+              // Confirmed active server switched underneath an older local snapshot before WS caught up:
+              // avoid mixing cross-generation version counters; trigger an authoritative reload instead.
+              needsGenerationResync = true;
+              return prev;
+            }
+            const hasBothVersions =
+              typeof updatedSnap.additionalDirectoriesVersion === 'number' &&
+              typeof prev.additionalDirectoriesVersion === 'number';
+            if (hasBothVersions) {
+              if (updatedSnap.additionalDirectoriesVersion! < prev.additionalDirectoriesVersion!) {
+                return prev;
+              }
+            } else if (observedSeqAfterPut > observedSeqBeforePut) {
+              // Newer WS directory update arrived while this HTTP PUT was in flight; discard stale response
+              return prev;
+            }
+            return {
+              ...prev,
+              additionalDirectories: updatedSnap.additionalDirectories ?? [],
+              ...(typeof updatedSnap.additionalDirectoriesVersion === 'number'
+                ? { additionalDirectoriesVersion: updatedSnap.additionalDirectoriesVersion }
+                : {}),
+            };
+          });
+          if (needsGenerationResync) {
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: currentSid,
+              messageLimit: getAdaptiveMessageLimit(),
+              preferredConfig: readSessionConfigPrefs(currentSid),
+            });
+          }
+        }
+        return { ok: true };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+        }
+        const msg = err instanceof Error ? err.message : '更新附加目录失败';
+        showError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setUpdatingDirectories(false);
+      }
+    },
+    [setDraftAdditionalDirsSync, showError, updateActiveSession]
+  );
+
   return {
     authChecked,
     authenticated,
@@ -3890,6 +4139,7 @@ export function useAgyWebUI() {
     loadingOlderMessages,
     loadingNewerMessages,
     pinBottomSeq,
+    turnFinishSeq,
     loadOlderMessages,
     loadNewerMessages,
     returnToLatest,
@@ -3897,6 +4147,10 @@ export function useAgyWebUI() {
     clockOffsetMs,
     draftConfigOptions,
     draftModes,
+    draftAdditionalDirectories,
+    setDraftAdditionalDirectories: setDraftAdditionalDirsSync,
+    updatingDirectories,
+    updateSessionDirectories,
     draftCommands: WEBUI_BRIDGED_COMMANDS,
     startDraftSession,
     openSession,

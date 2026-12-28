@@ -30,11 +30,14 @@ import {
   type AcpSlashCommand,
   type FilePreviewRequest,
   type PromptSnippet,
+  type WorkspaceInfo,
   type WorkspaceMediaKind,
+  type WorkspaceSearchEntry,
 } from '@shared/protocol';
 import type { PromptSendStage } from '../hooks/useAgyWebUI';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
-import { lockControlEnterPace } from '../lib/theme';
+import { isSameWorkspacePath } from '../lib/sessionActivity';
+import { formatWorkspaceAccentDisplay, lockControlEnterPace } from '../lib/theme';
 import {
   parseLocalPanelSlashCommand,
   type LocalExtraSlashAction,
@@ -63,6 +66,8 @@ import type { ImagePreviewTarget } from './ImageLightbox';
 interface ComposerProps {
   sessionId: string | null;
   cwd: string;
+  additionalDirectories?: string[];
+  workspaces?: WorkspaceInfo[];
   isRunning: boolean;
   disabled: boolean;
   submitDisabled?: boolean;
@@ -138,6 +143,8 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
 const SAFE_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 const EMPTY_USER_HISTORY: string[] = [];
 const EMPTY_PROMPT_SNIPPETS: PromptSnippet[] = [];
+const EMPTY_ADDITIONAL_DIRS: string[] = [];
+const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
 function createTextareaMeasureMirror(textarea: HTMLTextAreaElement, style: CSSStyleDeclaration): HTMLDivElement {
   const mirror = document.createElement('div');
@@ -276,6 +283,8 @@ function useIsTouchDevice(): boolean {
 export function Composer({
   sessionId,
   cwd,
+  additionalDirectories = EMPTY_ADDITIONAL_DIRS,
+  workspaces = EMPTY_WORKSPACES,
   isRunning,
   disabled,
   submitDisabled = false,
@@ -319,7 +328,7 @@ export function Composer({
   const [dragActive, setDragActive] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendStage, setSendStage] = useState<PromptSendStage | null>(null);
-  const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
+  const [fileSuggestions, setFileSuggestions] = useState<WorkspaceSearchEntry[]>([]);
   const [activeMention, setActiveMention] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -701,19 +710,61 @@ export function Composer({
   // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
   const mirrorText = !text ? '\u200b' : text.endsWith('\n') ? `${text}\u200b` : text;
 
-  // Debounced `@` file search
+  const buildDraftDirsSignature = (
+    targetSessionId: string | null,
+    targetCwd: string | undefined,
+    dirs: readonly string[]
+  ): string[] => {
+    if (targetSessionId) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of dirs) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (targetCwd && isSameWorkspacePath(trimmed, targetCwd)) continue;
+      let norm = trimmed.replace(/\\/g, '/');
+      if (/^\/[A-Za-z]:\//.test(norm)) norm = norm.slice(1);
+      if (norm.length > 1 && !/^[A-Za-z]:\/$/.test(norm)) {
+        norm = norm.replace(/\/+$/, '');
+      }
+      const key = /^[A-Za-z]:\//.test(norm) ? norm.toLowerCase() : norm;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(key);
+      }
+    }
+    out.sort();
+    return out;
+  };
+
+  // Stable directory array keyed by serialized contents so unrelated streaming chunks never reset `@` search debounce
+  const additionalDirsSearchKey = useMemo(
+    () => (additionalDirectories.length > 0 ? additionalDirectories.join('\0') : ''),
+    [additionalDirectories]
+  );
+  const stableAdditionalDirectories = useMemo(
+    () => (additionalDirsSearchKey ? additionalDirsSearchKey.split('\0') : []),
+    [additionalDirsSearchKey]
+  );
+
+  // Debounced `@` file search across primary workspace and attached additional directories
   useEffect(() => {
     if (!activeMention || !cwd) {
       setFileSuggestions([]);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void api
-        .searchFiles(cwd, activeMention.query)
+        .searchFiles(cwd, activeMention.query, controller.signal, stableAdditionalDirectories)
         .then((res) => {
           if (cancelled) return;
-          setFileSuggestions(res.files);
+          const entries: WorkspaceSearchEntry[] =
+            res.entries && res.entries.length > 0
+              ? res.entries
+              : (res.files || []).map((filePath) => ({ path: filePath, cwd }));
+          setFileSuggestions(entries);
           setSelectedIndex(0);
         })
         .catch(() => {
@@ -723,8 +774,9 @@ export function Composer({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [activeMention, cwd]);
+  }, [activeMention, cwd, stableAdditionalDirectories]);
 
   const detectMention = (value: string, cursorPos: number) => {
     const before = value.slice(0, cursorPos);
@@ -894,7 +946,13 @@ export function Composer({
         setSlashDismissed(false);
         return;
       }
-      const clientMessageId = createClientMessageId();
+      const snippetDraftDirs = buildDraftDirsSignature(sessionId, cwd, additionalDirectories);
+      const snippetSignature = JSON.stringify([sessionId ?? '', cwd, snippetDraftDirs, snippet.content, []]);
+      const clientMessageId =
+        pendingSubmitRef.current && pendingSubmitRef.current.signature === snippetSignature
+          ? pendingSubmitRef.current.clientMessageId
+          : createClientMessageId();
+      pendingSubmitRef.current = { signature: snippetSignature, clientMessageId };
       const snippetDraftRev = draftRevisionRef.current;
       setSendingSync(true);
       setSendStage({ phase: 'sending' });
@@ -910,10 +968,18 @@ export function Composer({
           setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
           setSlashDismissed(false);
         } else {
-          // Preserve snippet text and idempotency key on failure so retrying never duplicates messages
+          // Preserve snippet text and idempotency key on failure so retrying with the same
+          // session & draft directories never duplicates messages, while changing draft directories
+          // invalidates the signature and issues a fresh request ID.
           const latestSessionId = sessionIdRef.current;
           pendingSubmitRef.current = {
-            signature: JSON.stringify([latestSessionId ?? '', cwd, snippet.content, []]),
+            signature: JSON.stringify([
+              latestSessionId ?? '',
+              cwd,
+              latestSessionId ? [] : snippetDraftDirs,
+              snippet.content,
+              [],
+            ]),
             clientMessageId,
           };
           draftRevisionRef.current += 1;
@@ -942,11 +1008,15 @@ export function Composer({
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const applyFileMention = (relPath: string) => {
+  const applyFileMention = (entry: WorkspaceSearchEntry) => {
     if (!activeMention) return;
     const el = textareaRef.current;
     const cursorPos = el?.selectionStart ?? text.length;
-    const next = `${text.slice(0, activeMention.start)}@${relPath} ${text.slice(cursorPos)}`;
+    const isExtraDir = Boolean(entry.cwd && cwd && !isSameWorkspacePath(entry.cwd, cwd));
+    const insertedPath = isExtraDir && entry.cwd
+      ? `${entry.cwd.replace(/\\/g, '/').replace(/\/+$/, '')}/${entry.path}`
+      : entry.path;
+    const next = `${text.slice(0, activeMention.start)}@${insertedPath} ${text.slice(cursorPos)}`;
     setText(next);
     setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
     setSlashDismissed(false);
@@ -997,7 +1067,14 @@ export function Composer({
     const payloadItems = attachments;
     const payloadIds = new Set(payloadItems.map((a) => a.id));
     const payloadFiles = payloadItems.map((a) => a.file);
-    const submitSignature = JSON.stringify([sessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]);
+    const submitDraftDirs = buildDraftDirsSignature(sessionId, cwd, additionalDirectories);
+    const submitSignature = JSON.stringify([
+      sessionId ?? '',
+      cwd,
+      submitDraftDirs,
+      payloadText,
+      payloadItems.map((a) => a.id),
+    ]);
     const clientMessageId =
       pendingSubmitRef.current && pendingSubmitRef.current.signature === submitSignature
         ? pendingSubmitRef.current.clientMessageId
@@ -1033,7 +1110,8 @@ export function Composer({
         setHistoryStateSync(INITIAL_COMPOSER_HISTORY_STATE);
         setSlashDismissed(false);
       } else {
-        // Rebind signature to current sessionId in case a draft submit created a new session before timing out
+        // Rebind signature to current sessionId in case a draft submit created a new session before timing out;
+        // if still in draft mode, keep the exact submitted draft directories so editing dirs mints a new ID.
         const latestSessionId = sessionIdRef.current;
         if (boundTargetAtSend && latestSessionId !== boundTargetAtSend) {
           boundForkFollowUpRef.current = null;
@@ -1047,7 +1125,13 @@ export function Composer({
           pendingSubmitRef.current = null;
         } else {
           pendingSubmitRef.current = {
-            signature: JSON.stringify([latestSessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]),
+            signature: JSON.stringify([
+              latestSessionId ?? '',
+              cwd,
+              latestSessionId ? [] : submitDraftDirs,
+              payloadText,
+              payloadItems.map((a) => a.id),
+            ]),
             clientMessageId,
           };
         }
@@ -1674,23 +1758,42 @@ export function Composer({
           >
             <div className="flex shrink-0 items-center gap-1.5 px-3.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               <FileCode2 className="h-3 w-3" />
-              引用工作区文件
+              {additionalDirectories.length > 0 ? '引用工作区与附加目录文件' : '引用工作区文件'}
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5">
-              {fileSuggestions.map((file, idx) => (
-                <button
-                  key={file}
-                  type="button"
-                  onClick={() => applyFileMention(file)}
-                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition ${
-                    idx === selectedIndex
-                      ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
-                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <span className="truncate">{file}</span>
-                </button>
-              ))}
+              {fileSuggestions.map((entry, idx) => {
+                const isExtra = Boolean(entry.cwd && cwd && !isSameWorkspacePath(entry.cwd, cwd));
+                const extraWs = isExtra && entry.cwd
+                  ? workspaces.find((w) => isSameWorkspacePath(w.path, entry.cwd!))
+                  : undefined;
+                const extraLabel = isExtra
+                  ? extraWs
+                    ? formatWorkspaceAccentDisplay(extraWs, workspaces).label
+                    : entry.workspaceName || entry.cwd?.replace(/\\/g, '/').split('/').pop() || ''
+                  : '';
+                return (
+                  <button
+                    key={`${entry.cwd || ''}\0${entry.path}`}
+                    type="button"
+                    onClick={() => applyFileMention(entry)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition ${
+                      idx === selectedIndex
+                        ? 'bg-indigo-600/15 text-indigo-700 dark:text-indigo-200'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="min-w-0 truncate">{entry.path}</span>
+                    {extraLabel && (
+                      <span
+                        className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 font-sans text-[10px] font-medium text-indigo-600 dark:bg-sky-500/18 dark:text-sky-300"
+                        title={entry.cwd}
+                      >
+                        {extraLabel}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

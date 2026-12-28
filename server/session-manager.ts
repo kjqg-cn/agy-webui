@@ -10,6 +10,7 @@ import {
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
+  type AcpSessionCapabilities,
   type AcpSlashCommand,
   type ChatBlock,
   type ChatMessage,
@@ -54,6 +55,7 @@ import {
   extractCliPermissionRules,
   mapApprovalModeToAcpModeId,
 } from './permission-policy.js';
+import type { SessionDirsStore } from './session-dirs-store.js';
 import {
   hashPromptText,
   TurnMetricsStore,
@@ -232,6 +234,13 @@ export interface TranscriptTailCursor {
 export interface ManagedSessionState {
   sessionId: string;
   cwd: string;
+  additionalDirectories?: string[];
+  /** Directories confirmed mounted by the currently loaded ACP process (null when unloaded/restarted). */
+  acpConfirmedAdditionalDirectories?: string[] | null;
+  /** Mode ID explicitly confirmed by the currently loaded ACP process (null when unloaded/unconfirmed). */
+  acpConfirmedModeId?: string | null;
+  /** Monotonic per-session version incremented on every directory list change. */
+  additionalDirectoriesVersion?: number;
   title: string;
   isRunning: boolean;
   turnStartedAt?: string | null;
@@ -280,6 +289,7 @@ export interface SessionManagerOptions {
   applyCliPermissions?: boolean;
   attachments?: AttachmentStore;
   turnMetrics?: TurnMetricsStore;
+  sessionDirs?: SessionDirsStore;
   brainRoots?: string[];
   bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
@@ -1081,6 +1091,7 @@ export function applyAcpSessionUpdate(
 
   if (updateType === 'current_mode_update') {
     if (typeof update.currentModeId === 'string') {
+      state.acpConfirmedModeId = update.currentModeId;
       state.modes = state.modes
         ? { ...state.modes, currentModeId: update.currentModeId }
         : { currentModeId: update.currentModeId, availableModes: [] };
@@ -1111,6 +1122,7 @@ export class SessionManager {
   private readonly applyCliPermissions: boolean;
   private readonly attachments?: AttachmentStore;
   private readonly turnMetrics?: TurnMetricsStore;
+  private readonly sessionDirs?: SessionDirsStore;
   private readonly brainRoots: string[];
   private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
@@ -1121,6 +1133,10 @@ export class SessionManager {
   private readonly loadingPromises = new Map<string, Promise<ManagedSessionState>>();
   private readonly rehydratePromises = new Map<string, Promise<void>>();
   private readonly closingPromises = new Map<string, Promise<void>>();
+  private readonly sessionControlChains = new Map<string, Promise<void>>();
+  private readonly lastSessionDirsVersion = new Map<string, number>();
+  private activeDirUpdateCount = 0;
+  private activePromptStartCount = 0;
   private readonly alignPromises = new Map<string, Promise<void>>();
   private readonly textFinalizeTimers = new Map<string, { timer: NodeJS.Timeout; key: string }>();
   private activeCreateSessionCount = 0;
@@ -1181,6 +1197,7 @@ export class SessionManager {
         status: 'fork_created';
         sessionId: string;
         cwd: string;
+        additionalDirectories: string[];
         forkedFromSessionId: string;
         forkedAtMessageId?: string;
         sourceTitle: string;
@@ -1228,6 +1245,7 @@ export class SessionManager {
     this.applyCliPermissions = options.applyCliPermissions ?? Boolean(options.agySettingsPath);
     this.attachments = options.attachments;
     this.turnMetrics = options.turnMetrics;
+    this.sessionDirs = options.sessionDirs;
     this.brainRoots = options.brainRoots ?? [
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
       path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
@@ -1247,16 +1265,29 @@ export class SessionManager {
       this.handleServerRequest(evt);
     });
 
-    this.acp.on('status', (status: { connected: boolean; version: string; error?: string }) => {
-      this.broadcastGlobal({
-        type: 'acp_status',
-        connected: status.connected,
-        version: status.version,
-        error: status.error,
-      });
-      if (!status.connected) {
-        this.loadedInCurrentAcp.clear();
-        for (const s of this.sessions.values()) {
+    this.acp.on(
+      'status',
+      (status: {
+        connected: boolean;
+        version: string;
+        capabilities?: AcpSessionCapabilities;
+        error?: string;
+      }) => {
+        const capabilities =
+          status.capabilities ??
+          (status.connected && typeof this.acp.getSessionCapabilities === 'function'
+            ? this.acp.getSessionCapabilities()
+            : undefined);
+        this.broadcastGlobal({
+          type: 'acp_status',
+          connected: status.connected,
+          version: status.version,
+          ...(capabilities ? { capabilities } : {}),
+          error: status.error,
+        });
+        if (!status.connected) {
+          this.clearAllLoadedInAcp();
+          for (const s of this.sessions.values()) {
           for (const [reqId] of s.pendingPermissions) {
             s.pendingPermissions.delete(reqId);
             this.broadcastGlobal({ type: 'permission_resolved', sessionId: s.sessionId, requestId: reqId });
@@ -1457,6 +1488,257 @@ export class SessionManager {
     }
   }
 
+  private supportsAcpAdditionalDirectories(): boolean {
+    if (typeof this.acp.getSessionCapabilities !== 'function') return true;
+    return this.acp.getSessionCapabilities().additionalDirectories;
+  }
+
+  private supportsAcpResume(): boolean {
+    if (typeof this.acp.getSessionCapabilities !== 'function') return true;
+    return this.acp.getSessionCapabilities().resume;
+  }
+
+  private getEffectiveAdditionalDirs(
+    state: Pick<ManagedSessionState, 'cwd' | 'additionalDirectories'>
+  ): string[] {
+    if (typeof this.workspaces.filterTrustedAdditionalDirs !== 'function') {
+      return [...(state.additionalDirectories || [])];
+    }
+    return this.workspaces.filterTrustedAdditionalDirs(state.cwd, state.additionalDirectories);
+  }
+
+  private getStoredTrustedAdditionalDirs(sessionId: string, cwd: string): string[] {
+    const stored = this.sessionDirs?.get(sessionId) ?? [];
+    if (stored.length === 0) return [];
+    if (typeof this.workspaces.filterTrustedAdditionalDirs !== 'function') {
+      return stored;
+    }
+    return this.workspaces.filterTrustedAdditionalDirs(cwd, stored);
+  }
+
+  private areSameDirLists(a: readonly string[], b: readonly string[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (normalizeWorkspacePath(a[i]) !== normalizeWorkspacePath(b[i])) return false;
+    }
+    return true;
+  }
+
+  private markSessionUnloadedInAcp(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId);
+    if (state) {
+      state.acpConfirmedAdditionalDirectories = null;
+      state.acpConfirmedModeId = null;
+    }
+    return this.loadedInCurrentAcp.delete(sessionId);
+  }
+
+  private clearAllLoadedInAcp(): void {
+    this.loadedInCurrentAcp.clear();
+    for (const s of this.sessions.values()) {
+      s.acpConfirmedAdditionalDirectories = null;
+      s.acpConfirmedModeId = null;
+    }
+  }
+
+  private bumpAdditionalDirsVersion(state: ManagedSessionState): number {
+    const prev = Math.max(
+      state.additionalDirectoriesVersion ?? 0,
+      this.lastSessionDirsVersion.get(state.sessionId) ?? 0
+    );
+    const next = prev + 1;
+    state.additionalDirectoriesVersion = next;
+    this.lastSessionDirsVersion.set(state.sessionId, next);
+    return next;
+  }
+
+  private runSessionControlSerialized<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionControlChains.get(sessionId);
+    const task = (async (): Promise<T> => {
+      if (prev) {
+        await prev.catch(() => {});
+      }
+      return await fn();
+    })();
+    const settled = task.then(
+      () => undefined,
+      () => undefined
+    );
+    this.sessionControlChains.set(sessionId, settled);
+    void settled.finally(() => {
+      if (this.sessionControlChains.get(sessionId) === settled) {
+        this.sessionControlChains.delete(sessionId);
+      }
+    });
+    return task;
+  }
+
+  private async reconcileAcpMetaAfterResume(
+    state: ManagedSessionState,
+    resp: { modes?: AcpModesState; configOptions?: unknown[] } | undefined,
+    prevModel: string | undefined,
+    prevThought: string | undefined,
+    prevModeId: string | undefined,
+    assertStillAlive: () => void
+  ): Promise<{ modesChanged: boolean; configChanged: boolean }> {
+    const beforeModeId = state.modes?.currentModeId;
+    const beforeConfigSig = state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|');
+
+    if (resp?.modes) {
+      state.modes = { ...resp.modes, availableModes: [...resp.modes.availableModes] };
+      state.acpConfirmedModeId = resp.modes.currentModeId;
+    }
+    if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
+      state.configOptions = normalizeConfigOptions(resp.configOptions);
+    }
+
+    if (prevModel || prevThought) {
+      const currModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+      const currThought = state.configOptions.find(
+        (o) => o.id === 'thought_level' || o.category === 'thought_level'
+      )?.currentValue;
+      if ((prevModel && currModel !== prevModel) || (prevThought && currThought !== prevThought)) {
+        await this.applyPreferredConfigOptions(
+          state,
+          { model: prevModel, thoughtLevel: prevThought },
+          true
+        );
+        assertStillAlive();
+      }
+    }
+
+    if (
+      prevModeId &&
+      state.modes &&
+      (state.modes.currentModeId !== prevModeId ||
+        (state.acpConfirmedModeId !== prevModeId && state.modes.availableModes.length > 1)) &&
+      state.modes.availableModes.some((m) => m.id === prevModeId)
+    ) {
+      try {
+        await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId: prevModeId });
+        assertStillAlive();
+        state.modes = { ...state.modes, currentModeId: prevModeId };
+        state.acpConfirmedModeId = prevModeId;
+      } catch (err) {
+        if (err instanceof SessionOperationError) throw err;
+        assertStillAlive();
+        // Keep ACP's authoritative returned mode (or unconfirmed null) so strict callers fail closed
+      }
+    }
+
+    const afterModeId = state.modes?.currentModeId;
+    const afterConfigSig = state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|');
+    return {
+      modesChanged: Boolean(resp?.modes && afterModeId !== beforeModeId),
+      configChanged: afterConfigSig !== beforeConfigSig,
+    };
+  }
+
+  private async syncLiveAdditionalDirsBeforePrompt(
+    state: ManagedSessionState,
+    assertStillAlive?: () => void
+  ): Promise<void> {
+    const supportsDirs = this.supportsAcpAdditionalDirectories();
+    const prev = state.additionalDirectories || [];
+    const desiredLive = supportsDirs ? this.getEffectiveAdditionalDirs(state) : [];
+
+    if (!this.areSameDirLists(prev, desiredLive)) {
+      state.additionalDirectories = desiredLive;
+      const dirsVer = this.bumpAdditionalDirsVersion(state);
+      // Preserve stored user preferences when connected to a legacy ACP lacking additionalDirectories support
+      if (supportsDirs) {
+        this.sessionDirs?.set(state.sessionId, desiredLive);
+      }
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId: state.sessionId,
+        patch: {
+          kind: 'metadata_update',
+          additionalDirectories: desiredLive,
+          additionalDirectoriesVersion: dirsVer,
+        },
+      });
+    }
+
+    if (!this.loadedInCurrentAcp.has(state.sessionId)) {
+      return;
+    }
+
+    const confirmed = state.acpConfirmedAdditionalDirectories;
+    if (
+      confirmed !== undefined &&
+      confirmed !== null &&
+      this.areSameDirLists(confirmed, desiredLive)
+    ) {
+      return;
+    }
+
+    // ACP still holds a stale/revoked directory set. Never allow a steering prompt to enter a turn
+    // with revoked directories; keep `acpConfirmedAdditionalDirectories` untouched until idle sync succeeds.
+    if (state.isRunning || (state.activePromptTokens?.size ?? state.activePromptCount) > 0) {
+      throw new SessionOperationError(
+        '当前会话已挂载的附加目录已从受信任工作空间移除，无法在运行中向旧目录集合继续发送消息；请等待本轮结束或先中止后再试',
+        409
+      );
+    }
+
+    if (supportsDirs && this.supportsAcpResume()) {
+      const prevModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+      const prevThought = state.configOptions.find(
+        (o) => o.id === 'thought_level' || o.category === 'thought_level'
+      )?.currentValue;
+      const prevModeId = state.modes?.currentModeId;
+      try {
+        const resumeResp = await this.acp.request<{
+          modes?: AcpModesState;
+          configOptions?: unknown[];
+        }>(
+          'session/resume',
+          {
+            sessionId: state.sessionId,
+            cwd: state.cwd,
+            additionalDirectories: desiredLive,
+            mcpServers: [],
+          },
+          60_000
+        );
+        assertStillAlive?.();
+        state.acpConfirmedAdditionalDirectories = [...desiredLive];
+        const metaDelta = await this.reconcileAcpMetaAfterResume(
+          state,
+          resumeResp,
+          prevModel,
+          prevThought,
+          prevModeId,
+          () => assertStillAlive?.()
+        );
+        if (metaDelta.modesChanged || metaDelta.configChanged) {
+          this.broadcastSession(state, {
+            type: 'session_delta',
+            sessionId: state.sessionId,
+            patch: {
+              kind: 'metadata_update',
+              ...(metaDelta.modesChanged && state.modes ? { modes: state.modes } : {}),
+              ...(metaDelta.configChanged ? { configOptions: state.configOptions } : {}),
+            },
+          });
+        }
+        return;
+      } catch (err) {
+        if (err instanceof SessionOperationError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Only fall back to close + full reload when ACP explicitly lacks `session/resume`;
+        // transient/sync failures stay fail-closed so the next retry re-attempts tightening.
+        if (!/\(-32601\)|method not found/i.test(msg)) {
+          throw err;
+        }
+      }
+    }
+
+    await this.closeAcpSessionTracked(state.sessionId, 5_000);
+    this.markSessionUnloadedInAcp(state.sessionId);
+  }
+
   async listSessions(workspaceFilter?: string, includeUntrusted = false): Promise<SessionSummary[]> {
     const trustedList = this.workspaces.listTrusted();
     const trustedMap = new Map(trustedList.map((w) => [w.normalizedPath, w]));
@@ -1640,14 +1922,38 @@ export class SessionManager {
 
   async createSession(
     rawCwd: string,
-    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string },
+    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string; additionalDirectories?: unknown },
     clientRequestId?: string
   ): Promise<SessionSnapshot> {
     const ws = this.workspaces.assertTrusted(rawCwd);
+    const extraWorkspaces =
+      initialPrefs?.additionalDirectories !== undefined &&
+      typeof this.workspaces.assertTrustedAdditionalDirs === 'function'
+        ? this.workspaces.assertTrustedAdditionalDirs(ws.path, initialPrefs.additionalDirectories)
+        : [];
+    const extraPaths = extraWorkspaces.map((w) => w.path);
+    if (extraPaths.length > 0 && !this.supportsAcpAdditionalDirectories()) {
+      throw new SessionOperationError(
+        '当前本机 agy CLI 版本暂不支持多目录工作区（additionalDirectories），请先升级 agy CLI 后重试',
+        501
+      );
+    }
+    const normalizedPrefs = initialPrefs
+      ? {
+          model: initialPrefs.model,
+          thoughtLevel: initialPrefs.thoughtLevel,
+          mode: initialPrefs.mode,
+          additionalDirectories: extraPaths,
+        }
+      : undefined;
     const cleanReqId = clientRequestId?.trim() || undefined;
     if (cleanReqId) {
       this.pruneCreateSessionIdempotency(Date.now());
-      const idemKey = `${ws.normalizedPath}:${cleanReqId}`;
+      const extraDirsSig = extraPaths
+        .map((p) => normalizeWorkspacePath(p))
+        .sort()
+        .join('\0');
+      const idemKey = `${ws.normalizedPath}:${extraDirsSig}:${cleanReqId}`;
       const existing = this.createSessionIdempotency.get(idemKey);
       if (existing) {
         if (existing.status === 'pending') {
@@ -1661,7 +1967,7 @@ export class SessionManager {
         return { ...existing.snapshot, messages: existing.snapshot.messages.map((m) => cloneMessage(m, true)) };
       }
 
-      const task = this.executeCreateSession(ws.path, initialPrefs).then(
+      const task = this.executeCreateSession(ws.path, normalizedPrefs).then(
         (snapshot) => {
           this.createSessionIdempotency.set(idemKey, {
             status: 'created',
@@ -1683,32 +1989,42 @@ export class SessionManager {
       return task;
     }
 
-    return this.executeCreateSession(ws.path, initialPrefs);
+    return this.executeCreateSession(ws.path, normalizedPrefs);
   }
 
   private async executeCreateSession(
     wsPath: string,
-    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string }
+    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string; additionalDirectories?: string[] }
   ): Promise<SessionSnapshot> {
     this.activeCreateSessionCount += 1;
     try {
+      const extraDirs = initialPrefs?.additionalDirectories ?? [];
+      const newParams: Record<string, unknown> = {
+        cwd: wsPath,
+        mcpServers: [],
+      };
+      if (extraDirs.length > 0) {
+        newParams.additionalDirectories = extraDirs;
+      }
       const resp = await this.acp.request<{
         sessionId: string;
         modes?: AcpModesState;
         configOptions?: unknown[];
-      }>('session/new', {
-        cwd: wsPath,
-        mcpServers: [],
-      });
+      }>('session/new', newParams);
 
       const sessionId = resp.sessionId;
       const existing = this.sessions.get(sessionId);
       const prevHighest = this.lastSessionStateVersion.get(sessionId);
       const state = existing || this.createEmptyState(sessionId, wsPath, prevHighest !== undefined ? prevHighest + 1 : 0);
       state.cwd = wsPath;
+      state.additionalDirectories = [...extraDirs];
+      state.acpConfirmedAdditionalDirectories = [...extraDirs];
+      this.bumpAdditionalDirsVersion(state);
+      this.sessionDirs?.set(sessionId, extraDirs);
       this.knownSessionCwds.set(sessionId, wsPath);
       this.recordSessionStateVersion(sessionId, state.stateVersion);
       state.modes = resp.modes || state.modes;
+      state.acpConfirmedModeId = resp.modes?.currentModeId ?? null;
       state.configOptions = normalizeConfigOptions(resp.configOptions);
       if (state.configOptions.length > 0 && !this.lastKnownConfigOptions) {
         this.lastKnownConfigOptions = state.configOptions.map((o) => ({ ...o, options: [...o.options] }));
@@ -1769,10 +2085,268 @@ export class SessionManager {
     }
   }
 
+  async setSessionAdditionalDirectories(sessionId: string, rawDirs: unknown): Promise<SessionSnapshot> {
+    const cleanId = sessionId.trim();
+    if (!cleanId) {
+      throw new SessionOperationError('缺少会话 ID', 400);
+    }
+    if (!this.supportsAcpAdditionalDirectories() || !this.supportsAcpResume()) {
+      throw new SessionOperationError(
+        '当前本机 agy CLI 版本暂不支持运行时调整附加目录，请先升级 agy CLI 后重试',
+        501
+      );
+    }
+
+    // Capture close generation BEFORE queuing so a closeSession during queue wait never re-opens the session (R07 P2-01)
+    const enqueueCloseSeq = this.sessionCloseSeq.get(cleanId) ?? 0;
+
+    this.activeDirUpdateCount += 1;
+    try {
+      return await this.runSessionControlSerialized(cleanId, async () => {
+        if ((this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq) {
+          throw new SessionOperationError('Session was closed before directory update started', 409);
+        }
+        if (this.loadingPromises.has(cleanId) || !this.sessions.has(cleanId)) {
+          await this.loadOrGetSession(cleanId, undefined, false);
+        }
+        if ((this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq) {
+          throw new SessionOperationError('Session was closed while updating directories', 409);
+        }
+        const pendingRehydrate = this.rehydratePromises.get(cleanId);
+        if (pendingRehydrate) {
+          await pendingRehydrate;
+        }
+        const pendingClose = this.closingPromises.get(cleanId);
+        if (pendingClose) {
+          await pendingClose;
+        }
+
+        const state = this.sessions.get(cleanId);
+        if (!state || (this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq) {
+          throw new SessionOperationError(
+            (this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq
+              ? 'Session was closed while updating directories'
+              : `Session not found: ${cleanId}`,
+            (this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq ? 409 : 404
+          );
+        }
+        const assertIdleAndAlive = (startCloseSeq: number) => {
+          if (
+            (this.sessionCloseSeq.get(cleanId) ?? 0) !== startCloseSeq ||
+            this.sessions.get(cleanId) !== state
+          ) {
+            throw new SessionOperationError('Session was closed while updating directories', 409);
+          }
+        };
+        const assertNotBusy = () => {
+          const isBusy =
+            state.isRunning ||
+            (state.activePromptTokens?.size ?? state.activePromptCount) > 0 ||
+            state.pendingPermissions.size > 0 ||
+            state.pendingElicitations.size > 0 ||
+            state.isReplaying ||
+            state.silentRehydrate;
+          if (isBusy) {
+            throw new SessionOperationError('当前会话正在执行或存在待审批操作，请等待本轮结束后再调整附加目录', 409);
+          }
+        };
+
+        let ws = this.assertSessionTrusted(state);
+        assertNotBusy();
+
+        let validated = this.workspaces.assertTrustedAdditionalDirs(ws.path, rawDirs);
+        let nextDirs = validated.map((w) => w.path);
+        const startCloseSeq = enqueueCloseSeq;
+
+        // If the session is not yet loaded in the active ACP process (e.g. after ACP restart),
+        // run the full rehydrate flow first so saved model / thought_level / mode (such as `plan`)
+        // are properly restored before hot-updating directories via `session/resume`.
+        if (!this.loadedInCurrentAcp.has(cleanId)) {
+          await this.ensureSessionLoadedInAcp(state);
+          assertIdleAndAlive(startCloseSeq);
+          this.assertSessionTrusted(state);
+          assertNotBusy();
+          // Re-validate requested directories after cold rehydrate so dirs revoked during session/load are rejected (R06 P1-01)
+          validated = this.workspaces.assertTrustedAdditionalDirs(ws.path, rawDirs);
+          nextDirs = validated.map((w) => w.path);
+        }
+
+        const prevModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+        const prevThought = state.configOptions.find(
+          (o) => o.id === 'thought_level' || o.category === 'thought_level'
+        )?.currentValue;
+        const prevModeId = state.modes?.currentModeId;
+        const initialModeId = prevModeId;
+        const initialConfigSig = state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|');
+
+        let resumeResp: { modes?: AcpModesState; configOptions?: unknown[] } | undefined;
+        try {
+          resumeResp = await this.acp.request<{
+            modes?: AcpModesState;
+            configOptions?: unknown[];
+          }>(
+            'session/resume',
+            {
+              sessionId: cleanId,
+              cwd: ws.path,
+              additionalDirectories: nextDirs,
+              mcpServers: [],
+            },
+            60_000
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/\(-32601\)|method not found/i.test(msg)) {
+            throw new SessionOperationError(
+              '当前本机 agy CLI 版本暂不支持运行时调整附加目录，请先升级 agy CLI 后重试',
+              501
+            );
+          }
+          if (/\(-32602\)/.test(msg)) {
+            throw new SessionOperationError(`附加目录参数无效：${msg}`, 400);
+          }
+          if (/\(-32002\)/.test(msg)) {
+            throw new SessionOperationError(`Session not found: ${cleanId}`, 404);
+          }
+          throw err;
+        }
+
+        assertIdleAndAlive(startCloseSeq);
+
+        this.loadedInCurrentAcp.add(cleanId);
+        state.acpConfirmedAdditionalDirectories = [...nextDirs];
+        const metaDelta = await this.reconcileAcpMetaAfterResume(
+          state,
+          resumeResp,
+          prevModel,
+          prevThought,
+          prevModeId,
+          () => assertIdleAndAlive(startCloseSeq)
+        );
+
+        // Re-verify primary and requested additional directories AFTER `session/resume` returned
+        // so any directory revoked during the async resume wait is never saved or broadcast (R06 P1-01).
+        ws = this.assertSessionTrusted(state);
+        const liveAfterResume =
+          typeof this.workspaces.filterTrustedAdditionalDirs === 'function'
+            ? this.workspaces.filterTrustedAdditionalDirs(ws.path, nextDirs)
+            : nextDirs;
+        if (!this.areSameDirLists(nextDirs, liveAfterResume)) {
+          // Restore the pre-update trusted directories on ACP instead of wiping untouched original mounts (R08 P2-01),
+          // and reconcile any mode/config returned by the rollback resume (R08 P2-02).
+          const rollbackTargetDirs = this.getEffectiveAdditionalDirs(state);
+          let rollbackResp: { modes?: AcpModesState; configOptions?: unknown[] } | undefined;
+          let rollbackSucceeded = false;
+          try {
+            rollbackResp = await this.acp.request<{
+              modes?: AcpModesState;
+              configOptions?: unknown[];
+            }>(
+              'session/resume',
+              {
+                sessionId: cleanId,
+                cwd: ws.path,
+                additionalDirectories: rollbackTargetDirs,
+                mcpServers: [],
+              },
+              60_000
+            );
+            rollbackSucceeded = true;
+          } catch (err) {
+            if (err instanceof SessionOperationError) throw err;
+            // Rollback RPC failed: leave `acpConfirmedAdditionalDirectories` at `nextDirs` (pending shrink)
+            // and clear mode confirmation so strict callers fail closed until ACP state is re-confirmed.
+            state.acpConfirmedModeId = null;
+          }
+
+          // Check session liveness OUTSIDE the RPC catch so a concurrent `closeSession` immediately aborts 409
+          // without touching persisted `sessionDirs` or emitting broadcasts on a closed session (R08 P2-01).
+          assertIdleAndAlive(startCloseSeq);
+
+          if (rollbackSucceeded) {
+            state.acpConfirmedAdditionalDirectories = [...rollbackTargetDirs];
+            // If rollback resume omitted optional `modes`, clear prior mode confirmation so
+            // `reconcileAcpMetaAfterResume` re-confirms multi-mode sessions and strict callers never assume stale mode.
+            if (!rollbackResp?.modes) {
+              state.acpConfirmedModeId = null;
+            }
+            await this.reconcileAcpMetaAfterResume(
+              state,
+              rollbackResp,
+              prevModel,
+              prevThought,
+              prevModeId,
+              () => assertIdleAndAlive(startCloseSeq)
+            );
+          }
+
+          assertIdleAndAlive(startCloseSeq);
+          this.assertSessionTrusted(state);
+
+          // Re-verify live trusted pre-update directories AFTER rollback resume completed so any directory
+          // revoked during the second resume is never persisted or broadcast (R08 P2-01).
+          const finalLivePreUpdateDirs = this.getEffectiveAdditionalDirs(state);
+          const dirsChangedVsBefore = !this.areSameDirLists(
+            state.additionalDirectories || [],
+            finalLivePreUpdateDirs
+          );
+          const modesChangedVsBefore = state.modes?.currentModeId !== initialModeId;
+          const configChangedVsBefore =
+            state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|') !== initialConfigSig;
+
+          let dirsVer: number | undefined;
+          if (dirsChangedVsBefore) {
+            state.additionalDirectories = finalLivePreUpdateDirs;
+            dirsVer = this.bumpAdditionalDirsVersion(state);
+            this.sessionDirs?.set(cleanId, finalLivePreUpdateDirs);
+          }
+          if (dirsChangedVsBefore || modesChangedVsBefore || configChangedVsBefore) {
+            this.broadcastSession(state, {
+              type: 'session_delta',
+              sessionId: cleanId,
+              patch: {
+                kind: 'metadata_update',
+                ...(dirsChangedVsBefore
+                  ? {
+                      additionalDirectories: finalLivePreUpdateDirs,
+                      additionalDirectoriesVersion: dirsVer,
+                    }
+                  : {}),
+                ...(modesChangedVsBefore && state.modes ? { modes: state.modes } : {}),
+                ...(configChangedVsBefore ? { configOptions: state.configOptions } : {}),
+              },
+            });
+          }
+          throw new WorkspaceError('请求的附加工作区目录已从受信任工作空间移除，目录更新已取消', 403);
+        }
+
+        state.additionalDirectories = nextDirs;
+        const dirsVer = this.bumpAdditionalDirsVersion(state);
+        state.lastActiveAt = Date.now();
+        this.sessionDirs?.set(cleanId, nextDirs);
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId: cleanId,
+          patch: {
+            kind: 'metadata_update',
+            additionalDirectories: nextDirs,
+            additionalDirectoriesVersion: dirsVer,
+            ...(metaDelta.modesChanged && state.modes ? { modes: state.modes } : {}),
+            ...(metaDelta.configChanged ? { configOptions: state.configOptions } : {}),
+          },
+        });
+        return this.buildSnapshot(state);
+      });
+    } finally {
+      this.activeDirUpdateCount = Math.max(0, this.activeDirUpdateCount - 1);
+    }
+  }
+
   async forkSession(
     sourceSessionId: string,
     opts?: {
       cwd?: string;
+      additionalDirectories?: unknown;
       messageId?: string;
       anchor?: 'latest-completed';
       clientRequestId?: string;
@@ -1810,6 +2384,7 @@ export class SessionManager {
         }
         this.workspaces.assertTrusted(existing.cwd);
         if (existing.status === 'fork_created') {
+          this.sessionDirs?.set(existing.sessionId, existing.additionalDirectories);
           const retryTask = this.hydrateForkedSession({
             newSessionId: existing.sessionId,
             sourceSessionId: existing.forkedFromSessionId,
@@ -1874,6 +2449,7 @@ export class SessionManager {
             status: 'fork_created';
             sessionId: string;
             cwd: string;
+            additionalDirectories: string[];
             forkedFromSessionId: string;
             forkedAtMessageId?: string;
             sourceTitle: string;
@@ -1994,7 +2570,7 @@ export class SessionManager {
     try {
       newState = await loadTask;
     } catch (err) {
-      this.loadedInCurrentAcp.delete(newSessionId);
+      this.markSessionUnloadedInAcp(newSessionId);
       void this.closeAcpSessionTracked(newSessionId, 5_000);
       throw err;
     }
@@ -2063,6 +2639,7 @@ export class SessionManager {
     targetMessageId: string | undefined,
     opts?: {
       cwd?: string;
+      additionalDirectories?: unknown;
       anchor?: 'latest-completed';
       model?: string;
       thoughtLevel?: string;
@@ -2072,6 +2649,7 @@ export class SessionManager {
     onForkCreated?: (info: {
       sessionId: string;
       cwd: string;
+      additionalDirectories: string[];
       forkedFromSessionId: string;
       forkedAtMessageId?: string;
       sourceTitle: string;
@@ -2186,12 +2764,33 @@ export class SessionManager {
       const strictPreservedMode = Boolean(opts?.mode?.trim());
       const inheritedPrefs: PreferredSessionConfig | undefined =
         inheritedModel || inheritedThought ? { model: inheritedModel, thoughtLevel: inheritedThought } : undefined;
+      const supportsAdditionalDirs = this.supportsAcpAdditionalDirectories();
+      const forkAdditionalDirs =
+        opts?.additionalDirectories !== undefined &&
+        typeof this.workspaces.assertTrustedAdditionalDirs === 'function'
+          ? this.workspaces.assertTrustedAdditionalDirs(sourceState.cwd, opts.additionalDirectories).map((w) => w.path)
+          : supportsAdditionalDirs
+            ? this.getEffectiveAdditionalDirs(sourceState)
+            : [];
+      if (
+        opts?.additionalDirectories !== undefined &&
+        forkAdditionalDirs.length > 0 &&
+        !supportsAdditionalDirs
+      ) {
+        throw new SessionOperationError(
+          '当前本机 agy CLI 版本暂不支持多目录工作区（additionalDirectories），请先升级 agy CLI 后重试',
+          501
+        );
+      }
 
       const forkParams: Record<string, unknown> = {
         sessionId: sourceState.sessionId,
         cwd: sourceState.cwd,
         mcpServers: [],
       };
+      if (forkAdditionalDirs.length > 0 && supportsAdditionalDirs) {
+        forkParams.additionalDirectories = forkAdditionalDirs;
+      }
       if (resolvedAcpMessageId) {
         forkParams._meta = {
           jetbrains: {
@@ -2243,9 +2842,12 @@ export class SessionManager {
             }
           : undefined;
 
+      this.sessionDirs?.set(newSessionId, forkAdditionalDirs);
+
       onForkCreated?.({
         sessionId: newSessionId,
         cwd: sourceState.cwd,
+        additionalDirectories: forkAdditionalDirs,
         forkedFromSessionId: sourceState.sessionId,
         forkedAtMessageId: resolvedAcpMessageId,
         sourceTitle: sourceState.title,
@@ -2275,7 +2877,14 @@ export class SessionManager {
   }
 
   hasAnyActiveWork(excludeSessionId?: string): boolean {
-    if (this.activeCreateSessionCount > 0 || this.rehydratePromises.size > 0) return true;
+    if (
+      this.activeCreateSessionCount > 0 ||
+      this.rehydratePromises.size > 0 ||
+      this.activeDirUpdateCount > 0 ||
+      this.activePromptStartCount > 0
+    ) {
+      return true;
+    }
     for (const id of this.loadingPromises.keys()) {
       if (id !== excludeSessionId) return true;
     }
@@ -2691,7 +3300,7 @@ export class SessionManager {
       // `agy acp` process and all other sessions are idle, recycle `agy acp` to pick up external CLI turns
       // without losing other idle sessions' WebSocket subscribers (they auto-rehydrate on next action).
       if (forceReload && this.loadedInCurrentAcp.has(sessionId) && !this.hasAnyActiveWork(sessionId)) {
-        this.loadedInCurrentAcp.clear();
+        this.clearAllLoadedInAcp();
         await this.acp.recycle();
       } else if (previousState && preservedSubscribers) {
         try {
@@ -2700,7 +3309,7 @@ export class SessionManager {
           // Best-effort close before re-loading
         } finally {
           // Always clear registration after attempting close so a failed reload still rehydrates on next op (R01-07)
-          this.loadedInCurrentAcp.delete(sessionId);
+          this.markSessionUnloadedInAcp(sessionId);
         }
       }
 
@@ -2761,35 +3370,60 @@ export class SessionManager {
           this.sessions.get(state.sessionId) !== state ||
           (this.sessionCloseSeq.get(state.sessionId) ?? 0) !== startCloseSeq
         ) {
-          this.loadedInCurrentAcp.delete(state.sessionId);
+          this.markSessionUnloadedInAcp(state.sessionId);
           void this.closeAcpSessionTracked(state.sessionId, 5_000);
           throw new SessionOperationError(`Session was closed while rehydrating: ${state.sessionId}`, 409);
         }
       };
 
+      const prevDirs = state.additionalDirectories || [];
+      const prevConfigSig = state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|');
+
       state.silentRehydrate = true;
       try {
+        const supportsAdditionalDirs = this.supportsAcpAdditionalDirectories();
+        const storedDirs = this.sessionDirs ? this.getStoredTrustedAdditionalDirs(state.sessionId, ws.path) : [];
+        const memDirs = this.getEffectiveAdditionalDirs(state);
+        const mountedDirs = supportsAdditionalDirs
+          ? (storedDirs.length > 0 ? storedDirs : memDirs)
+          : [];
+        const loadParams: Record<string, unknown> = {
+          sessionId: state.sessionId,
+          cwd: ws.path,
+          mcpServers: [],
+        };
+        if (mountedDirs.length > 0 && supportsAdditionalDirs) {
+          loadParams.additionalDirectories = mountedDirs;
+        }
         const resp = await this.acp.request<{
           sessionId?: string;
           modes?: AcpModesState;
           configOptions?: unknown[];
-        }>(
-          'session/load',
-          {
-            sessionId: state.sessionId,
-            cwd: ws.path,
-            mcpServers: [],
-          },
-          60_000
-        );
+        }>('session/load', loadParams, 60_000);
         assertRehydrateStillAlive();
-        if (resp?.modes) state.modes = resp.modes;
+        if (resp?.modes) {
+          state.modes = { ...resp.modes, availableModes: [...resp.modes.availableModes] };
+          state.acpConfirmedModeId = resp.modes.currentModeId;
+        }
         if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
           state.configOptions = normalizeConfigOptions(resp.configOptions);
         }
         this.loadedInCurrentAcp.add(state.sessionId);
+        state.acpConfirmedAdditionalDirectories = [...mountedDirs];
 
-        // Re-apply the session's previous model / thought_level / mode after ACP process rehydrate
+        let dirsChanged = false;
+        let nextDirsVer: number | undefined;
+        if (!this.areSameDirLists(prevDirs, mountedDirs)) {
+          state.additionalDirectories = mountedDirs;
+          nextDirsVer = this.bumpAdditionalDirsVersion(state);
+          dirsChanged = true;
+        } else {
+          state.additionalDirectories = mountedDirs;
+        }
+
+        // Re-apply the session's previous model / thought_level / mode after ACP process rehydrate.
+        // Note: when `session/load` omits optional `modes`, `acpConfirmedModeId` stays `null` so we
+        // still explicitly confirm `prevModeId` on the new ACP process via `session/set_mode` (R06 P2-02).
         if (prevModel || prevThought) {
           await this.applyPreferredConfigOptions(
             state,
@@ -2801,20 +3435,43 @@ export class SessionManager {
         if (
           prevModeId &&
           state.modes &&
-          state.modes.currentModeId !== prevModeId &&
+          (state.modes.currentModeId !== prevModeId ||
+            (state.acpConfirmedModeId !== prevModeId && state.modes.availableModes.length > 1)) &&
           state.modes.availableModes.some((m) => m.id === prevModeId)
         ) {
           try {
             await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId: prevModeId });
             assertRehydrateStillAlive();
             state.modes = { ...state.modes, currentModeId: prevModeId };
+            state.acpConfirmedModeId = prevModeId;
           } catch (err) {
             if (err instanceof SessionOperationError) throw err;
             assertRehydrateStillAlive();
-            // Best-effort mode restore
+            // Keep ACP's authoritative returned mode (or unconfirmed null) so strict callers fail closed
           }
         }
         assertRehydrateStillAlive();
+
+        const modesChanged = Boolean(resp?.modes && state.modes?.currentModeId !== prevModeId);
+        const configChanged =
+          state.configOptions.map((o) => `${o.id}=${o.currentValue}`).join('|') !== prevConfigSig;
+        if (dirsChanged || modesChanged || configChanged) {
+          this.broadcastSession(state, {
+            type: 'session_delta',
+            sessionId: state.sessionId,
+            patch: {
+              kind: 'metadata_update',
+              ...(dirsChanged
+                ? {
+                    additionalDirectories: mountedDirs,
+                    additionalDirectoriesVersion: nextDirsVer,
+                  }
+                : {}),
+              ...(modesChanged && state.modes ? { modes: state.modes } : {}),
+              ...(configChanged ? { configOptions: state.configOptions } : {}),
+            },
+          });
+        }
       } finally {
         state.silentRehydrate = false;
       }
@@ -2881,6 +3538,11 @@ export class SessionManager {
     const prevHighest = this.lastSessionStateVersion.get(sessionId);
     const monotonicInitVer = Math.max(initialStateVersion, prevHighest !== undefined ? prevHighest + 1 : 0);
     const state = this.createEmptyState(sessionId, ws.path, monotonicInitVer);
+    const supportsAdditionalDirs = this.supportsAcpAdditionalDirectories();
+    const storedAdditionalDirs = this.getStoredTrustedAdditionalDirs(sessionId, ws.path);
+    const mountedAdditionalDirs = supportsAdditionalDirs ? storedAdditionalDirs : [];
+    state.additionalDirectories = mountedAdditionalDirs;
+    this.bumpAdditionalDirsVersion(state);
     this.recordSessionStateVersion(sessionId, state.stateVersion);
     state.title = knownTitle;
     if (preservedSubscribers) {
@@ -2902,7 +3564,7 @@ export class SessionManager {
         (this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq ||
         this.sessions.get(sessionId) !== state
       ) {
-        this.loadedInCurrentAcp.delete(sessionId);
+        this.markSessionUnloadedInAcp(sessionId);
         if (acpLoaded) {
           void this.closeAcpSessionTracked(sessionId, 5_000);
         }
@@ -2911,22 +3573,25 @@ export class SessionManager {
     };
 
     try {
+      const loadParams: Record<string, unknown> = {
+        sessionId,
+        cwd: ws.path,
+        mcpServers: [],
+      };
+      if (mountedAdditionalDirs.length > 0 && supportsAdditionalDirs) {
+        loadParams.additionalDirectories = mountedAdditionalDirs;
+      }
       const resp = await this.acp.request<{
         sessionId?: string;
         modes?: AcpModesState;
         configOptions?: unknown[];
-      }>(
-        'session/load',
-        {
-          sessionId,
-          cwd: ws.path,
-          mcpServers: [],
-        },
-        60_000
-      );
+      }>('session/load', loadParams, 60_000);
       assertStillAlive(true);
 
-      state.modes = resp?.modes || state.modes;
+      if (resp?.modes) {
+        state.modes = resp.modes;
+        state.acpConfirmedModeId = resp.modes.currentModeId;
+      }
       if (Array.isArray(resp?.configOptions)) {
         state.configOptions = normalizeConfigOptions(resp.configOptions);
       }
@@ -2943,6 +3608,7 @@ export class SessionManager {
         this.lastKnownModes = { ...state.modes, availableModes: [...state.modes.availableModes] };
       }
       this.loadedInCurrentAcp.add(sessionId);
+      state.acpConfirmedAdditionalDirectories = [...mountedAdditionalDirs];
       state.isReplaying = false;
       state.lastActiveAt = Date.now();
       const [, , timingResult] = await Promise.all([
@@ -2961,7 +3627,7 @@ export class SessionManager {
       assertStillAlive(true);
       if (preservedModeId) {
         if (state.modes && state.modes.availableModes.some((m) => m.id === preservedModeId)) {
-          if (state.modes.currentModeId !== preservedModeId) {
+          if (state.modes.currentModeId !== preservedModeId || state.acpConfirmedModeId !== preservedModeId) {
             if (strictPreservedMode) {
               await this.applyModeOnAcp(state, preservedModeId, false);
             } else {
@@ -3053,7 +3719,7 @@ export class SessionManager {
       this.clearTextIdleTimer(st.sessionId);
       this.recordSessionStateVersion(st.sessionId, st.stateVersion);
       this.sessions.delete(st.sessionId);
-      const wasLoadedInAcp = this.loadedInCurrentAcp.delete(st.sessionId);
+      const wasLoadedInAcp = this.markSessionUnloadedInAcp(st.sessionId);
       if (wasLoadedInAcp) {
         const closeTask = this.acp
           .request('session/close', { sessionId: st.sessionId }, 5_000)
@@ -3164,7 +3830,7 @@ export class SessionManager {
       return;
     }
 
-    const wasLoaded = this.loadedInCurrentAcp.delete(sessionId);
+    const wasLoaded = this.markSessionUnloadedInAcp(sessionId);
     if (!state && !wasLoaded) return;
 
     const closeTask = this.acp
@@ -3640,6 +4306,12 @@ export class SessionManager {
       }
     };
 
+    // Capture close generation AND register prompt-startup busy state BEFORE any async I/O
+    // (including disk attachment reads) so `closeSession` during attachment reading invalidates
+    // this request and maintenance/UpdateService busy checks never misclassify it as idle (R07 P2-01/02, R08 P2-03).
+    const enqueueCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
+    this.activePromptStartCount += 1;
+
     try {
       if (attachmentIds.length > 0) {
         if (!this.attachments) {
@@ -3661,6 +4333,9 @@ export class SessionManager {
             pinnedAttachmentIds.push(found.attachmentId);
           }
           const buf = await this.attachments.readBuffer(found.attachmentId);
+          if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
+            throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
+          }
           if (!buf) {
             missingItems.push(`${found.name} (${found.attachmentId})`);
             continue;
@@ -3679,451 +4354,530 @@ export class SessionManager {
         throw new Error('Prompt cannot be empty');
       }
 
-      // Share the same cold-load barrier with concurrent GET / subscribe so we never issue a duplicate session/load
-      const waitedInFlightLoad = await this.waitForInFlightLoad(sessionId);
-
-      // Auto-load session when not yet in memory (e.g. after server restart or idle eviction)
-      let reloaded = waitedInFlightLoad;
-      let state = this.sessions.get(sessionId);
-      if (!state) {
-        reloaded = true;
-        await this.loadOrGetSession(sessionId, rawCwd, false, preferredConfig);
-        state = this.sessions.get(sessionId);
-        if (!state) {
-          throw new Error(`Session not loaded: ${sessionId}`);
-        }
-      } else {
-        this.assertSessionTrusted(state);
+      if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
+        throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
       }
 
-      const promptStartCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
-      const assertPromptSessionAlive = () => {
-        if (
-          this.sessions.get(sessionId) !== state ||
-          (this.sessionCloseSeq.get(sessionId) ?? 0) !== promptStartCloseSeq
-        ) {
-          throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
-        }
-      };
-
-      // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
-      await this.ensureSessionLoadedInAcp(state);
-      assertPromptSessionAlive();
-
-      // Re-enforce caller-requested mode (e.g. unpromoted side chat's read-only `plan` mode)
-      // before starting a turn, strictly failing closed if metadata is missing, unsupported,
-      // already running in another mode, or ACP rejects the mode transition.
-      if (preferredMode) {
-        if (!state.modes) {
-          throw new SessionOperationError(`当前会话模式元数据不可用，无法切换到安全模式：${preferredMode}`, 409);
-        }
-        if (state.modes.currentModeId !== preferredMode) {
-          if (state.isRunning) {
-            throw new SessionOperationError(
-              `当前会话正在以 ${state.modes.currentModeId} 模式运行，无法切换回安全模式：${preferredMode}`,
-              409
-            );
+      // Coordinate session load, directory updates/shrinks, mode enforcement, and running-state
+      // registration per session so concurrent PUT /directories and prompt starts never overlap,
+      // while releasing the critical section immediately after dispatching `session/prompt` so
+      // mid-turn steering remains unblocked when directories have not changed.
+      const started = await this.runSessionControlSerialized(sessionId, async () => {
+          if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
+            throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
           }
-          if (!state.modes.availableModes.some((m) => m.id === preferredMode)) {
-            throw new SessionOperationError(`当前会话不支持请求的安全模式：${preferredMode}`, 400);
-          }
-          await this.applyModeOnAcp(state, preferredMode, true);
-          assertPromptSessionAlive();
-        }
-      }
 
-      // Bind every consumed attachment to this session & trusted workspace before building ACP blocks
-      // so trust revocation or session closure revokes access and prevents cross-workspace reuse.
-      if (this.attachments && loadedAttachments.length > 0) {
-        for (const { meta: att } of loadedAttachments) {
-          this.attachments.bindOwner(att.attachmentId, {
+          // Share the same cold-load barrier with concurrent GET / subscribe so we never issue a duplicate session/load
+          const waitedInFlightLoad = await this.waitForInFlightLoad(sessionId);
+          if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
+            throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
+          }
+
+          // Auto-load session when not yet in memory (e.g. after server restart or idle eviction)
+          let reloaded = waitedInFlightLoad;
+          let state = this.sessions.get(sessionId);
+          if (!state) {
+            reloaded = true;
+            await this.loadOrGetSession(sessionId, rawCwd, false, preferredConfig);
+            state = this.sessions.get(sessionId);
+            if (!state || (this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
+              throw new SessionOperationError(
+                (this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq
+                  ? `Session was closed before prompt started: ${sessionId}`
+                  : `Session not loaded: ${sessionId}`,
+                (this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq ? 409 : 404
+              );
+            }
+          } else {
+            this.assertSessionTrusted(state);
+          }
+
+          const promptStartCloseSeq = enqueueCloseSeq;
+          const assertPromptSessionAlive = () => {
+            if (
+              this.sessions.get(sessionId) !== state ||
+              (this.sessionCloseSeq.get(sessionId) ?? 0) !== promptStartCloseSeq
+            ) {
+              throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
+            }
+          };
+
+          // Converge directory tightening, cold ACP rehydration, and strict preferredMode confirmation
+          // BEFORE writing any local user message or dispatching `session/prompt` so revocations occurring
+          // mid-load / mid-resume / mid-set_mode can never leak a prompt onto a stale directory set (R06 P1-01, P2-02).
+          const MAX_PRE_PROMPT_SYNC_ROUNDS = 3;
+          for (let syncRound = 0; ; syncRound += 1) {
+            await this.syncLiveAdditionalDirsBeforePrompt(state, assertPromptSessionAlive);
+            assertPromptSessionAlive();
+
+            await this.ensureSessionLoadedInAcp(state);
+            assertPromptSessionAlive();
+
+            if (preferredMode) {
+              if (!state.modes) {
+                throw new SessionOperationError(`当前会话模式元数据不可用，无法切换到安全模式：${preferredMode}`, 409);
+              }
+              const modeConfirmedInCurrentAcp =
+                state.modes.currentModeId === preferredMode &&
+                state.acpConfirmedModeId === preferredMode;
+              if (!modeConfirmedInCurrentAcp) {
+                if (state.isRunning) {
+                  throw new SessionOperationError(
+                    `当前会话正在以 ${state.modes.currentModeId} 模式运行，无法切换回安全模式：${preferredMode}`,
+                    409
+                  );
+                }
+                if (!state.modes.availableModes.some((m) => m.id === preferredMode)) {
+                  throw new SessionOperationError(`当前会话不支持请求的安全模式：${preferredMode}`, 400);
+                }
+                await this.applyModeOnAcp(state, preferredMode, true);
+                assertPromptSessionAlive();
+              }
+            }
+
+            this.assertSessionTrusted(state);
+            const supportsDirsNow = this.supportsAcpAdditionalDirectories();
+            const liveDesiredNow = supportsDirsNow ? this.getEffectiveAdditionalDirs(state) : [];
+            const confirmedNow = state.acpConfirmedAdditionalDirectories;
+            const dirsConverged =
+              this.loadedInCurrentAcp.has(sessionId) &&
+              confirmedNow !== undefined &&
+              confirmedNow !== null &&
+              this.areSameDirLists(confirmedNow, liveDesiredNow) &&
+              this.areSameDirLists(state.additionalDirectories || [], liveDesiredNow);
+            const modeConverged =
+              !preferredMode ||
+              (state.modes?.currentModeId === preferredMode &&
+                state.acpConfirmedModeId === preferredMode);
+
+            if (dirsConverged && modeConverged) {
+              break;
+            }
+            if (syncRound >= MAX_PRE_PROMPT_SYNC_ROUNDS) {
+              if (!this.areSameDirLists(state.additionalDirectories || [], liveDesiredNow)) {
+                state.additionalDirectories = liveDesiredNow;
+                const dirsVer = this.bumpAdditionalDirsVersion(state);
+                if (supportsDirsNow) {
+                  this.sessionDirs?.set(state.sessionId, liveDesiredNow);
+                }
+                this.broadcastSession(state, {
+                  type: 'session_delta',
+                  sessionId: state.sessionId,
+                  patch: {
+                    kind: 'metadata_update',
+                    additionalDirectories: liveDesiredNow,
+                    additionalDirectoriesVersion: dirsVer,
+                  },
+                });
+              }
+              throw new SessionOperationError(
+                '会话附加目录或安全模式在发送前持续变更，未能完成同步，请稍后重试',
+                409
+              );
+            }
+          }
+
+        // Bind every consumed attachment to this session & trusted workspace before building ACP blocks
+        // so trust revocation or session closure revokes access and prevents cross-workspace reuse.
+        if (this.attachments && loadedAttachments.length > 0) {
+          for (const { meta: att } of loadedAttachments) {
+            this.attachments.bindOwner(att.attachmentId, {
+              workspacePath: state.cwd,
+              sessionId: state.sessionId,
+            });
+          }
+        }
+
+        // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
+        // so future changes to global settings.json won't silently alter this session's configuration.
+        if (!this.sessionPreferredConfig.has(sessionId) && state.configOptions.length > 0) {
+          const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+          const t = state.configOptions.find(
+            (o) => o.id === 'thought_level' || o.category === 'thought_level'
+          )?.currentValue;
+          if (m || t) {
+            this.recordSessionPref(sessionId, { model: m, thoughtLevel: t });
+          }
+        }
+
+        // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
+        const promptBlocks: Array<Record<string, unknown>> = [];
+        const uiBlocks: ChatBlock[] = [];
+        const localTextsToSuppress: string[] = [];
+
+        if (trimmed) {
+          promptBlocks.push({ type: 'text', text: trimmed });
+          uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
+          localTextsToSuppress.push(trimmed);
+        }
+
+        for (const img of images) {
+          if (!img.data || !img.mimeType) continue;
+          promptBlocks.push({
+            type: 'image',
+            data: img.data,
+            mimeType: img.mimeType,
+          });
+          const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType, {
             workspacePath: state.cwd,
             sessionId: state.sessionId,
           });
+          if (stored) {
+            uiBlocks.push({
+              id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+              kind: 'image',
+              mimeType: stored.mimeType,
+              attachmentId: stored.attachmentId,
+              name: stored.name,
+              size: stored.size,
+            });
+          } else {
+            uiBlocks.push({
+              id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+              kind: 'image',
+              mimeType: img.mimeType,
+              data: img.data,
+              name: img.name,
+            });
+          }
         }
-      }
 
-      // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
-      // so future changes to global settings.json won't silently alter this session's configuration.
-      if (!this.sessionPreferredConfig.has(sessionId) && state.configOptions.length > 0) {
-        const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-        const t = state.configOptions.find(
-          (o) => o.id === 'thought_level' || o.category === 'thought_level'
-        )?.currentValue;
-        if (m || t) {
-          this.recordSessionPref(sessionId, { model: m, thoughtLevel: t });
-        }
-      }
+        const promptCaps =
+          typeof this.acp.getPromptCapabilities === 'function'
+            ? this.acp.getPromptCapabilities()
+            : { image: true, audio: false, embeddedContext: true };
+        let hasInlineMediaBlock = false;
 
-      // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
-      const promptBlocks: Array<Record<string, unknown>> = [];
-      const uiBlocks: ChatBlock[] = [];
-      const localTextsToSuppress: string[] = [];
-
-      if (trimmed) {
-        promptBlocks.push({ type: 'text', text: trimmed });
-        uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
-        localTextsToSuppress.push(trimmed);
-      }
-
-      for (const img of images) {
-        if (!img.data || !img.mimeType) continue;
-        promptBlocks.push({
-          type: 'image',
-          data: img.data,
-          mimeType: img.mimeType,
-        });
-        const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType, {
-          workspacePath: state.cwd,
-          sessionId: state.sessionId,
-        });
-        if (stored) {
-          uiBlocks.push({
-            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-            kind: 'image',
-            mimeType: stored.mimeType,
-            attachmentId: stored.attachmentId,
-            name: stored.name,
-            size: stored.size,
-          });
-        } else {
-          uiBlocks.push({
-            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-            kind: 'image',
-            mimeType: img.mimeType,
-            data: img.data,
-            name: img.name,
-          });
-        }
-      }
-
-      const promptCaps =
-        typeof this.acp.getPromptCapabilities === 'function'
-          ? this.acp.getPromptCapabilities()
-          : { image: true, audio: false, embeddedContext: true };
-      let hasInlineMediaBlock = false;
-
-      for (const { meta: att, buf } of loadedAttachments) {
-        if (att.kind === 'image') {
-          promptBlocks.push({
-            type: 'image',
-            data: buf.toString('base64'),
-            mimeType: att.mimeType,
-          });
-          uiBlocks.push({
-            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-            kind: 'image',
-            mimeType: att.mimeType,
-            attachmentId: att.attachmentId,
-            name: att.name,
-            size: att.size,
-          });
-        } else {
-          const mediaKind = classifyMediaKind(att.mimeType, att.name);
-          const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
-          if (mediaKind === 'audio' && promptCaps.audio && att.size <= INLINE_MEDIA_MAX_BYTES) {
+        for (const { meta: att, buf } of loadedAttachments) {
+          if (att.kind === 'image') {
             promptBlocks.push({
-              type: 'audio',
+              type: 'image',
               data: buf.toString('base64'),
               mimeType: att.mimeType,
             });
-            hasInlineMediaBlock = true;
-          } else if (
-            (mediaKind === 'video' || mediaKind === 'pdf') &&
-            promptCaps.audio &&
-            promptCaps.embeddedContext &&
-            att.size <= INLINE_MEDIA_MAX_BYTES
-          ) {
-            promptBlocks.push({
-              type: 'resource',
-              resource: {
-                uri: fileUri,
-                mimeType: att.mimeType,
-                blob: buf.toString('base64'),
-              },
-            });
-            hasInlineMediaBlock = true;
-          } else if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
-            const fileText = buf.toString('utf8');
-            promptBlocks.push({
-              type: 'resource',
-              resource: {
-                uri: fileUri,
-                mimeType: att.mimeType,
-                text: fileText,
-              },
+            uiBlocks.push({
+              id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+              kind: 'image',
+              mimeType: att.mimeType,
+              attachmentId: att.attachmentId,
+              name: att.name,
+              size: att.size,
             });
           } else {
-            const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
-            promptBlocks.push({ type: 'text', text: refNote });
-            localTextsToSuppress.push(refNote);
-          }
-          uiBlocks.push({
-            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-            kind: 'file',
-            attachmentId: att.attachmentId,
-            name: att.name,
-            mimeType: att.mimeType,
-            size: att.size,
-            isText: att.isText,
-          });
-        }
-      }
-
-      if (promptBlocks.length === 0) {
-        throw new Error('Prompt cannot be empty');
-      }
-
-      // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
-      const promptStartMs = Date.now();
-      const promptStartIso = new Date(promptStartMs).toISOString();
-      if (state.activeTurn) {
-        this.clearTextIdleTimer(sessionId);
-        const preSteerPatches: SessionDeltaPatch[] = [];
-        finalizeOpenTextBlock(state, preSteerPatches);
-        finalizeOpenThoughtBlock(state, preSteerPatches, promptStartMs);
-        for (const patch of preSteerPatches) {
-          this.broadcastSession(state, {
-            type: 'session_delta',
-            sessionId,
-            patch,
-          });
-        }
-      }
-      const userTurnIndex = state.messages.filter((m) => m.role === 'user').length;
-      const userMsg: ChatMessage = {
-        id: `msg_${crypto.randomBytes(6).toString('hex')}`,
-        role: 'user',
-        ...(clientMessageId ? { clientMessageId } : {}),
-        timestamp: promptStartIso,
-        timingSource: 'live',
-        blocks: uiBlocks,
-      };
-      const userTextHash = hashPromptText(getUserMessageText(userMsg));
-      const hasAttachments = images.length > 0 || loadedAttachments.length > 0;
-      const isCompactPrompt = isCompactCommandText(trimmed);
-      const isPureCompactPrompt = !hasAttachments && isPureCompactCommandText(trimmed);
-      state.messages.push(userMsg);
-      if (!state.activeTurn) {
-        state.activeTurn = {
-          startedAtMs: promptStartMs,
-          startedAtIso: promptStartIso,
-          userMessageIds: [userMsg.id],
-          userTurnIndices: [userTurnIndex],
-          userTextHashes: [userTextHash],
-          userSentAts: [promptStartIso],
-          assistantMessageIds: [],
-          waitMsAccumulated: 0,
-          waitingSinceMs: null,
-          wasCancelled: false,
-          hadError: false,
-          lastStopReason: null,
-          reasoningStartedAtMs: promptStartMs,
-          runningToolIds: new Set(),
-          lastOpenTextBlock: null,
-          lastOpenThoughtBlock: null,
-          hadUsageUpdate: false,
-          hadUsageUpdateSinceCompact: false,
-          compactUserMessageId: isCompactPrompt ? userMsg.id : null,
-          compactStartedAtMs: isCompactPrompt ? promptStartMs : undefined,
-          compactIsOpeningPrompt: isCompactPrompt,
-          isPureManualCompact: isPureCompactPrompt,
-        };
-        // Advance turnEpoch on every fresh logical turn so any previous turn still awaiting
-        // post-turn compaction scan short-circuits its `finally` & stale-usage broadcast.
-        state.turnEpoch = (state.turnEpoch ?? 0) + 1;
-        state.turnStartedAt = promptStartIso;
-      } else {
-        state.activeTurn.userMessageIds.push(userMsg.id);
-        state.activeTurn.userTurnIndices.push(userTurnIndex);
-        state.activeTurn.userTextHashes.push(userTextHash);
-        state.activeTurn.userSentAts.push(promptStartIso);
-        state.activeTurn.isPureManualCompact = false;
-        if (!state.activeTurn.compactUserMessageId && isCompactPrompt) {
-          state.activeTurn.compactUserMessageId = userMsg.id;
-          state.activeTurn.compactStartedAtMs = promptStartMs;
-          state.activeTurn.hadUsageUpdateSinceCompact = false;
-        }
-        if (state.activeTurn.runningToolIds.size === 0 && !state.activeTurn.lastOpenThoughtBlock) {
-          state.activeTurn.reasoningStartedAtMs = promptStartMs;
-        }
-      }
-      for (const localText of localTextsToSuppress) {
-        state.pendingLocalPromptTexts.push(localText);
-      }
-      if (!state.activePromptTokens) {
-        state.activePromptTokens = new Set<symbol>();
-      }
-      const promptToken = Symbol('prompt');
-      const startEpoch = state.turnEpoch ?? 0;
-      const wasRunningBeforeStart = state.isRunning;
-      state.lastActiveAt = promptStartMs;
-      state.lastError = null;
-      state.activePromptTokens.add(promptToken);
-      state.activePromptCount = state.activePromptTokens.size;
-      state.isRunning = true;
-      state.stateVersion += 1;
-      this.recordSessionStateVersion(sessionId, state.stateVersion);
-      const acceptedStateVersion = state.stateVersion;
-
-      const acceptedMessage = cloneMessage(userMsg);
-      this.broadcastSession(state, {
-        type: 'session_delta',
-        sessionId,
-        patch: { kind: 'message_append', message: acceptedMessage },
-      });
-      this.broadcastSession(state, {
-        type: 'session_delta',
-        sessionId,
-        patch: {
-          kind: 'running_state',
-          isRunning: true,
-          lastError: null,
-          stateVersion: acceptedStateVersion,
-          turnStartedAt: state.turnStartedAt ?? promptStartIso,
-          activeTurnStartMessageId: state.activeTurn?.userMessageIds[0] ?? userMsg.id,
-          serverNow: promptStartIso,
-        },
-      });
-      if (!wasRunningBeforeStart) {
-        this.broadcastSessionRunState(state, true, undefined, promptStartIso);
-      }
-
-      const completion = (async () => {
-        let claimedToken = false;
-        let finishedStatus: TurnFinishStatus | null = null;
-        try {
-          // No timeout: long-running agent tasks can run for tens of minutes
-          const promptRes = await this.acp.request<{ stopReason?: unknown } | undefined>(
-            'session/prompt',
-            { sessionId, prompt: promptBlocks },
-            0
-          );
-          if (
-            this.sessions.get(sessionId) !== state ||
-            (state.turnEpoch ?? 0) !== startEpoch ||
-            !state.activePromptTokens?.has(promptToken)
-          ) {
-            return;
-          }
-          claimedToken = true;
-          state.activePromptTokens.delete(promptToken);
-          state.activePromptCount = state.activePromptTokens.size;
-
-          if (state.activeTurn) {
-            const rawStopReason =
-              promptRes && typeof promptRes === 'object' && typeof promptRes.stopReason === 'string'
-                ? promptRes.stopReason.trim().toLowerCase()
-                : '';
-            state.activeTurn.lastStopReason = rawStopReason || null;
-          }
-          if (state.activePromptTokens.size === 0) {
-            const endedTurn = state.activeTurn;
-            const frozenDurationMs = endedTurn
-              ? Math.max(0, Date.now() - endedTurn.startedAtMs)
-              : undefined;
-            const cancelled = Boolean(
-              endedTurn?.wasCancelled || endedTurn?.lastStopReason === 'cancelled'
-            );
-            const hadError = Boolean(endedTurn?.hadError);
-            const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
-            state.pendingLocalPromptTexts.length = 0;
-            finishedStatus = this.finalizeActiveTurn(state);
-            state.turnStartedAt = null;
-            await this.detectAndEmitPostTurnCompaction(state, {
-              fallbackUserMsgId: userMsg.id,
-              turnDurationMs: frozenDurationMs,
-              cancelledOrErrored: cancelled || hadError,
-              turnSnapshot,
-              turnRef: endedTurn,
-              expectedEpoch: startEpoch,
+            const mediaKind = classifyMediaKind(att.mimeType, att.name);
+            const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+            if (mediaKind === 'audio' && promptCaps.audio && att.size <= INLINE_MEDIA_MAX_BYTES) {
+              promptBlocks.push({
+                type: 'audio',
+                data: buf.toString('base64'),
+                mimeType: att.mimeType,
+              });
+              hasInlineMediaBlock = true;
+            } else if (
+              (mediaKind === 'video' || mediaKind === 'pdf') &&
+              promptCaps.audio &&
+              promptCaps.embeddedContext &&
+              att.size <= INLINE_MEDIA_MAX_BYTES
+            ) {
+              promptBlocks.push({
+                type: 'resource',
+                resource: {
+                  uri: fileUri,
+                  mimeType: att.mimeType,
+                  blob: buf.toString('base64'),
+                },
+              });
+              hasInlineMediaBlock = true;
+            } else if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
+              const fileText = buf.toString('utf8');
+              promptBlocks.push({
+                type: 'resource',
+                resource: {
+                  uri: fileUri,
+                  mimeType: att.mimeType,
+                  text: fileText,
+                },
+              });
+            } else {
+              const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
+              promptBlocks.push({ type: 'text', text: refNote });
+              localTextsToSuppress.push(refNote);
+            }
+            uiBlocks.push({
+              id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+              kind: 'file',
+              attachmentId: att.attachmentId,
+              name: att.name,
+              mimeType: att.mimeType,
+              size: att.size,
+              isText: att.isText,
             });
           }
-        } catch (err) {
-          if (
-            this.sessions.get(sessionId) !== state ||
-            (state.turnEpoch ?? 0) !== startEpoch ||
-            !state.activePromptTokens?.has(promptToken)
-          ) {
-            return;
-          }
-          claimedToken = true;
-          state.activePromptTokens.delete(promptToken);
-          state.activePromptCount = state.activePromptTokens.size;
+        }
 
-          const rawMsg = err instanceof Error ? err.message : String(err);
-          const msg =
-            hasInlineMediaBlock && rawMsg.includes('(-32602)')
-              ? `媒体附件被 CLI 拒绝（格式不受支持或体积超限）：${rawMsg}`
-              : rawMsg;
-          state.lastError = msg;
-          if (state.activeTurn) {
-            state.activeTurn.hadError = true;
-          }
-          this.broadcastSession(state, { type: 'error', sessionId, message: msg });
-          if (state.activePromptTokens.size === 0) {
-            const endedTurn = state.activeTurn;
-            const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
-            state.pendingLocalPromptTexts.length = 0;
-            finishedStatus = this.finalizeActiveTurn(state);
-            state.turnStartedAt = null;
-            await this.detectAndEmitPostTurnCompaction(state, {
-              fallbackUserMsgId: userMsg.id,
-              turnDurationMs: undefined,
-              cancelledOrErrored: true,
-              turnSnapshot,
-              turnRef: endedTurn,
-              expectedEpoch: startEpoch,
-            }).catch(() => {});
-          }
-        } finally {
-          unpinAttachments();
-          if (
-            claimedToken &&
-            this.sessions.get(sessionId) === state &&
-            (state.turnEpoch ?? 0) === startEpoch
-          ) {
-            const wasRunningBeforeFinish = state.isRunning;
-            const remainingPrompts = state.activePromptTokens?.size ?? 0;
-            state.activePromptCount = remainingPrompts;
-            state.isRunning = remainingPrompts > 0;
-            state.lastActiveAt = Date.now();
-            const finishedAtIso = new Date().toISOString();
-            state.stateVersion += 1;
-            this.recordSessionStateVersion(sessionId, state.stateVersion);
+        if (promptBlocks.length === 0) {
+          throw new Error('Prompt cannot be empty');
+        }
+
+        // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
+        const promptStartMs = Date.now();
+        const promptStartIso = new Date(promptStartMs).toISOString();
+        if (state.activeTurn) {
+          this.clearTextIdleTimer(sessionId);
+          const preSteerPatches: SessionDeltaPatch[] = [];
+          finalizeOpenTextBlock(state, preSteerPatches);
+          finalizeOpenThoughtBlock(state, preSteerPatches, promptStartMs);
+          for (const patch of preSteerPatches) {
             this.broadcastSession(state, {
               type: 'session_delta',
               sessionId,
-              patch: {
-                kind: 'running_state',
-                isRunning: state.isRunning,
-                lastError: state.lastError,
-                stateVersion: state.stateVersion,
-                turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
-                activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
-                serverNow: finishedAtIso,
-              },
+              patch,
             });
-            const shouldNotifyTurnFinished =
-              !state.isRunning && !state.lastError && this.sessions.get(sessionId) === state;
-            if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
-              const effectiveStatus: TurnFinishStatus =
-                finishedStatus ?? (state.lastError ? 'failed' : 'completed');
-              this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso, {
-                skipRunningChangeHook: shouldNotifyTurnFinished,
-              });
-            }
-            if (shouldNotifyTurnFinished) {
-              this.onTurnFinished?.(sessionId);
-            }
           }
         }
-      })();
+        const userTurnIndex = state.messages.filter((m) => m.role === 'user').length;
+        const userMsg: ChatMessage = {
+          id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+          role: 'user',
+          ...(clientMessageId ? { clientMessageId } : {}),
+          timestamp: promptStartIso,
+          timingSource: 'live',
+          blocks: uiBlocks,
+        };
+        const userTextHash = hashPromptText(getUserMessageText(userMsg));
+        const hasAttachments = images.length > 0 || loadedAttachments.length > 0;
+        const isCompactPrompt = isCompactCommandText(trimmed);
+        const isPureCompactPrompt = !hasAttachments && isPureCompactCommandText(trimmed);
+        state.messages.push(userMsg);
+        if (!state.activeTurn) {
+          state.activeTurn = {
+            startedAtMs: promptStartMs,
+            startedAtIso: promptStartIso,
+            userMessageIds: [userMsg.id],
+            userTurnIndices: [userTurnIndex],
+            userTextHashes: [userTextHash],
+            userSentAts: [promptStartIso],
+            assistantMessageIds: [],
+            waitMsAccumulated: 0,
+            waitingSinceMs: null,
+            wasCancelled: false,
+            hadError: false,
+            lastStopReason: null,
+            reasoningStartedAtMs: promptStartMs,
+            runningToolIds: new Set(),
+            lastOpenTextBlock: null,
+            lastOpenThoughtBlock: null,
+            hadUsageUpdate: false,
+            hadUsageUpdateSinceCompact: false,
+            compactUserMessageId: isCompactPrompt ? userMsg.id : null,
+            compactStartedAtMs: isCompactPrompt ? promptStartMs : undefined,
+            compactIsOpeningPrompt: isCompactPrompt,
+            isPureManualCompact: isPureCompactPrompt,
+          };
+          // Advance turnEpoch on every fresh logical turn so any previous turn still awaiting
+          // post-turn compaction scan short-circuits its `finally` & stale-usage broadcast.
+          state.turnEpoch = (state.turnEpoch ?? 0) + 1;
+          state.turnStartedAt = promptStartIso;
+        } else {
+          state.activeTurn.userMessageIds.push(userMsg.id);
+          state.activeTurn.userTurnIndices.push(userTurnIndex);
+          state.activeTurn.userTextHashes.push(userTextHash);
+          state.activeTurn.userSentAts.push(promptStartIso);
+          state.activeTurn.isPureManualCompact = false;
+          if (!state.activeTurn.compactUserMessageId && isCompactPrompt) {
+            state.activeTurn.compactUserMessageId = userMsg.id;
+            state.activeTurn.compactStartedAtMs = promptStartMs;
+            state.activeTurn.hadUsageUpdateSinceCompact = false;
+          }
+          if (state.activeTurn.runningToolIds.size === 0 && !state.activeTurn.lastOpenThoughtBlock) {
+            state.activeTurn.reasoningStartedAtMs = promptStartMs;
+          }
+        }
+        for (const localText of localTextsToSuppress) {
+          state.pendingLocalPromptTexts.push(localText);
+        }
+        if (!state.activePromptTokens) {
+          state.activePromptTokens = new Set<symbol>();
+        }
+        const promptToken = Symbol('prompt');
+        const startEpoch = state.turnEpoch ?? 0;
+        const wasRunningBeforeStart = state.isRunning;
+        state.lastActiveAt = promptStartMs;
+        state.lastError = null;
+        state.activePromptTokens.add(promptToken);
+        state.activePromptCount = state.activePromptTokens.size;
+        state.isRunning = true;
+        state.stateVersion += 1;
+        this.recordSessionStateVersion(sessionId, state.stateVersion);
+        const acceptedStateVersion = state.stateVersion;
 
-      return { message: acceptedMessage, reloaded, stateVersion: acceptedStateVersion, completion };
+        const acceptedMessage = cloneMessage(userMsg);
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId,
+          patch: { kind: 'message_append', message: acceptedMessage },
+        });
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId,
+          patch: {
+            kind: 'running_state',
+            isRunning: true,
+            lastError: null,
+            stateVersion: acceptedStateVersion,
+            turnStartedAt: state.turnStartedAt ?? promptStartIso,
+            activeTurnStartMessageId: state.activeTurn?.userMessageIds[0] ?? userMsg.id,
+            serverNow: promptStartIso,
+          },
+        });
+        if (!wasRunningBeforeStart) {
+          this.broadcastSessionRunState(state, true, undefined, promptStartIso);
+        }
+
+        // Dispatch `session/prompt` synchronously before releasing the startup lock so queued
+        // prompts preserve strict FIFO wire ordering and queued PUTs immediately see `isRunning === true`.
+        // No timeout: long-running agent tasks can run for tens of minutes.
+        const promptRpcPromise = this.acp.request<{ stopReason?: unknown } | undefined>(
+          'session/prompt',
+          { sessionId, prompt: promptBlocks },
+          0
+        );
+
+        const completion = (async () => {
+          let claimedToken = false;
+          let finishedStatus: TurnFinishStatus | null = null;
+          try {
+            const promptRes = await promptRpcPromise;
+            if (
+              this.sessions.get(sessionId) !== state ||
+              (state.turnEpoch ?? 0) !== startEpoch ||
+              !state.activePromptTokens?.has(promptToken)
+            ) {
+              return;
+            }
+            claimedToken = true;
+            state.activePromptTokens.delete(promptToken);
+            state.activePromptCount = state.activePromptTokens.size;
+
+            if (state.activeTurn) {
+              const rawStopReason =
+                promptRes && typeof promptRes === 'object' && typeof promptRes.stopReason === 'string'
+                  ? promptRes.stopReason.trim().toLowerCase()
+                  : '';
+              state.activeTurn.lastStopReason = rawStopReason || null;
+            }
+            if (state.activePromptTokens.size === 0) {
+              const endedTurn = state.activeTurn;
+              const frozenDurationMs = endedTurn
+                ? Math.max(0, Date.now() - endedTurn.startedAtMs)
+                : undefined;
+              const cancelled = Boolean(
+                endedTurn?.wasCancelled || endedTurn?.lastStopReason === 'cancelled'
+              );
+              const hadError = Boolean(endedTurn?.hadError);
+              const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
+              state.pendingLocalPromptTexts.length = 0;
+              finishedStatus = this.finalizeActiveTurn(state);
+              state.turnStartedAt = null;
+              await this.detectAndEmitPostTurnCompaction(state, {
+                fallbackUserMsgId: userMsg.id,
+                turnDurationMs: frozenDurationMs,
+                cancelledOrErrored: cancelled || hadError,
+                turnSnapshot,
+                turnRef: endedTurn,
+                expectedEpoch: startEpoch,
+              });
+            }
+          } catch (err) {
+            if (
+              this.sessions.get(sessionId) !== state ||
+              (state.turnEpoch ?? 0) !== startEpoch ||
+              !state.activePromptTokens?.has(promptToken)
+            ) {
+              return;
+            }
+            claimedToken = true;
+            state.activePromptTokens.delete(promptToken);
+            state.activePromptCount = state.activePromptTokens.size;
+
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const msg =
+              hasInlineMediaBlock && rawMsg.includes('(-32602)')
+                ? `媒体附件被 CLI 拒绝（格式不受支持或体积超限）：${rawMsg}`
+                : rawMsg;
+            state.lastError = msg;
+            if (state.activeTurn) {
+              state.activeTurn.hadError = true;
+            }
+            this.broadcastSession(state, { type: 'error', sessionId, message: msg });
+            if (state.activePromptTokens.size === 0) {
+              const endedTurn = state.activeTurn;
+              const turnSnapshot = this.buildCompactionTurnSnapshot(state, endedTurn);
+              state.pendingLocalPromptTexts.length = 0;
+              finishedStatus = this.finalizeActiveTurn(state);
+              state.turnStartedAt = null;
+              await this.detectAndEmitPostTurnCompaction(state, {
+                fallbackUserMsgId: userMsg.id,
+                turnDurationMs: undefined,
+                cancelledOrErrored: true,
+                turnSnapshot,
+                turnRef: endedTurn,
+                expectedEpoch: startEpoch,
+              }).catch(() => {});
+            }
+          } finally {
+            unpinAttachments();
+            if (
+              claimedToken &&
+              this.sessions.get(sessionId) === state &&
+              (state.turnEpoch ?? 0) === startEpoch
+            ) {
+              const wasRunningBeforeFinish = state.isRunning;
+              const remainingPrompts = state.activePromptTokens?.size ?? 0;
+              state.activePromptCount = remainingPrompts;
+              state.isRunning = remainingPrompts > 0;
+              state.lastActiveAt = Date.now();
+              const finishedAtIso = new Date().toISOString();
+              state.stateVersion += 1;
+              this.recordSessionStateVersion(sessionId, state.stateVersion);
+              this.broadcastSession(state, {
+                type: 'session_delta',
+                sessionId,
+                patch: {
+                  kind: 'running_state',
+                  isRunning: state.isRunning,
+                  lastError: state.lastError,
+                  stateVersion: state.stateVersion,
+                  turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+                  activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
+                  serverNow: finishedAtIso,
+                },
+              });
+              const shouldNotifyTurnFinished =
+                !state.isRunning && !state.lastError && this.sessions.get(sessionId) === state;
+              if (wasRunningBeforeFinish && !state.isRunning && this.sessions.get(sessionId) === state) {
+                const effectiveStatus: TurnFinishStatus =
+                  finishedStatus ?? (state.lastError ? 'failed' : 'completed');
+                this.broadcastSessionRunState(state, false, effectiveStatus, finishedAtIso, {
+                  skipRunningChangeHook: shouldNotifyTurnFinished,
+                });
+              }
+              if (shouldNotifyTurnFinished) {
+                this.onTurnFinished?.(sessionId);
+              }
+            }
+          }
+        })();
+
+        return { message: acceptedMessage, reloaded, stateVersion: acceptedStateVersion, completion };
+      });
+
+      return started;
     } catch (err) {
       unpinAttachments();
       throw err;
+    } finally {
+      this.activePromptStartCount = Math.max(0, this.activePromptStartCount - 1);
     }
   }
 
@@ -4316,6 +5070,7 @@ export class SessionManager {
   private async applyModeOnAcp(state: ManagedSessionState, modeId: string, broadcast = true): Promise<void> {
     await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId });
     state.lastActiveAt = Date.now();
+    state.acpConfirmedModeId = modeId;
     if (state.modes) {
       state.modes = { ...state.modes, currentModeId: modeId };
       if (broadcast) {
@@ -4587,6 +5342,7 @@ export class SessionManager {
       const decision = evaluateCliPermission(
         {
           sessionCwd: state.cwd,
+          additionalDirectories: this.getEffectiveAdditionalDirs(state),
           toolName: resolvedName,
           kind: resolvedKind,
           title: resolvedTitle,
@@ -6086,6 +6842,10 @@ export class SessionManager {
     return {
       sessionId,
       cwd,
+      additionalDirectories: [],
+      acpConfirmedAdditionalDirectories: null,
+      acpConfirmedModeId: null,
+      additionalDirectoriesVersion: 0,
       title: '',
       isRunning: false,
       turnStartedAt: null,
@@ -6128,9 +6888,14 @@ export class SessionManager {
       sliced = state.messages;
     }
     const hasMoreMessages = sliced.length < totalMessages;
+    const effectiveAdditionalDirs = this.getEffectiveAdditionalDirs(state);
     return {
       sessionId: state.sessionId,
       cwd: state.cwd,
+      ...(effectiveAdditionalDirs.length > 0 ? { additionalDirectories: effectiveAdditionalDirs } : {}),
+      ...(typeof state.additionalDirectoriesVersion === 'number'
+        ? { additionalDirectoriesVersion: state.additionalDirectoriesVersion }
+        : {}),
       title: state.title,
       isRunning: state.isRunning,
       turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,

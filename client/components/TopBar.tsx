@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   FolderGit2,
+  FolderPlus,
   GitBranch,
   GitFork,
   Loader2,
@@ -22,14 +23,16 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type {
-  ColorModePreference,
-  ContextUsage,
-  GitStatusSummary,
-  SystemStatus,
-  ThemeAccentId,
-  ThemePresetId,
-  UsageSummary,
+import {
+  MAX_SESSION_ADDITIONAL_DIRECTORIES,
+  type ColorModePreference,
+  type ContextUsage,
+  type GitStatusSummary,
+  type SystemStatus,
+  type ThemeAccentId,
+  type ThemePresetId,
+  type UsageSummary,
+  type WorkspaceInfo,
 } from '@shared/protocol';
 import { useChatOverlayGuard, useThemeColorOverlay } from '../hooks/useChatOverlayGuard';
 import { copyText } from '../lib/clipboard';
@@ -41,7 +44,8 @@ import {
   quotaColorClass,
   type NotificationVolume,
 } from '../lib/format';
-import { lockChromeEnterPace, THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
+import { formatWorkspaceAccentDisplay, lockChromeEnterPace, THEME_ACCENTS, THEME_PRESETS } from '../lib/theme';
+import { isSameWorkspacePath } from '../lib/sessionActivity';
 import type { WorkspacePanelTab } from '../lib/workspacePanel';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 
@@ -83,6 +87,11 @@ interface TopBarProps {
   gitStatus: GitStatusSummary | null;
   selectedWorkspaceName: string;
   selectedWorkspacePath: string;
+  workspaces?: WorkspaceInfo[];
+  additionalDirectories?: string[];
+  canManageAdditionalDirectories?: boolean;
+  updatingDirectories?: boolean;
+  openInfoPopoverSeq?: number;
   sessionId: string | null;
   sessionTitle: string;
   wsConnected: boolean;
@@ -112,6 +121,7 @@ interface TopBarProps {
   onRefreshUsage: () => void;
   onSyncSession: () => void;
   onForkSession?: () => void;
+  onUpdateAdditionalDirectories?: (dirs: string[]) => Promise<{ ok: boolean; error?: string }> | void;
   onLogout: (
     scope: 'current' | 'all',
     signal?: AbortSignal
@@ -129,6 +139,11 @@ export function TopBar({
   gitStatus,
   selectedWorkspaceName,
   selectedWorkspacePath,
+  workspaces = [],
+  additionalDirectories = [],
+  canManageAdditionalDirectories = false,
+  updatingDirectories = false,
+  openInfoPopoverSeq = 0,
   sessionId,
   sessionTitle,
   wsConnected,
@@ -158,10 +173,12 @@ export function TopBar({
   onRefreshUsage,
   onSyncSession,
   onForkSession,
+  onUpdateAdditionalDirectories,
   onLogout,
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const [addDirPickerOpen, setAddDirPickerOpen] = useState(false);
   const [soundPopoverOpen, setSoundPopoverOpen] = useState(false);
   const [ctxPopoverOpen, setCtxPopoverOpen] = useState(false);
   const [themePopoverOpen, setThemePopoverOpen] = useState(false);
@@ -262,6 +279,7 @@ export function TopBar({
 
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
+    setAddDirPickerOpen(false);
     setPopoverPos(null);
   }, []);
 
@@ -368,6 +386,24 @@ export function TopBar({
       setCtxPopoverPos(null);
     }
   }, [hasContextUsage, ctxPopoverOpen]);
+
+  const lastOpenInfoSeqRef = useRef(openInfoPopoverSeq);
+  useEffect(() => {
+    if (openInfoPopoverSeq === lastOpenInfoSeqRef.current) return;
+    lastOpenInfoSeqRef.current = openInfoPopoverSeq;
+    closeSoundPopover();
+    closeCtxPopover();
+    closeThemePopover();
+    setPopoverPos(computePopoverPos());
+    setInfoPopoverOpen(true);
+    setAddDirPickerOpen(true);
+  }, [
+    openInfoPopoverSeq,
+    closeSoundPopover,
+    closeCtxPopover,
+    closeThemePopover,
+    computePopoverPos,
+  ]);
 
   const lastOpenCtxSeqRef = useRef(openContextPopoverSeq);
   useEffect(() => {
@@ -564,14 +600,28 @@ export function TopBar({
                   ? 'bg-indigo-500/15 text-indigo-700 dark:bg-sky-500/20 dark:text-sky-200'
                   : 'text-slate-900 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800'
               }`}
-              title="点击查看完整会话名称、ID 与工作空间路径"
+              title={
+                additionalDirectories.length > 0
+                  ? `点击查看会话与工作空间详情（已挂载 ${additionalDirectories.length} 个附加目录）`
+                  : '点击查看完整会话名称、ID 与工作空间路径'
+              }
             >
-              <span
-                key={sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
-                ref={lockChromeEnterPace}
-                className="agy-chrome-in block truncate"
-              >
-                {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  key={sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+                  ref={lockChromeEnterPace}
+                  className="agy-chrome-in block truncate"
+                >
+                  {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+                </span>
+                {additionalDirectories.length > 0 && (
+                  <span
+                    className="hidden shrink-0 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-600 dark:bg-sky-500/18 dark:text-sky-300 sm:inline-flex"
+                    title={`已挂载 ${additionalDirectories.length} 个附加目录`}
+                  >
+                    +{additionalDirectories.length}
+                  </span>
+                )}
               </span>
             </button>
           </div>
@@ -808,6 +858,11 @@ export function TopBar({
           >
             {selectedWorkspaceName}
           </span>
+          {additionalDirectories.length > 0 && (
+            <span className="shrink-0 rounded bg-indigo-500/12 px-1 font-mono text-[10px] font-semibold text-indigo-600 dark:bg-sky-500/18 dark:text-sky-300">
+              +{additionalDirectories.length}
+            </span>
+          )}
         </button>
         <div className="flex shrink-0 items-center gap-2">
           {contextUsage && contextUsage.size > 0 && (
@@ -900,7 +955,7 @@ export function TopBar({
               {selectedWorkspacePath && (
                 <div>
                   <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    <span>工作空间（{selectedWorkspaceName}）</span>
+                    <span>主工作空间（{selectedWorkspaceName}）</span>
                     <button
                       type="button"
                       onClick={() => copyValue('path', selectedWorkspacePath)}
@@ -915,6 +970,141 @@ export function TopBar({
                   </div>
                 </div>
               )}
+
+              {(additionalDirectories.length > 0 || canManageAdditionalDirectories) && (() => {
+                const candidateWorkspaces = workspaces.filter(
+                  (w) =>
+                    w.exists &&
+                    (!selectedWorkspacePath || !isSameWorkspacePath(w.path, selectedWorkspacePath)) &&
+                    !additionalDirectories.some((d) => isSameWorkspacePath(d, w.path))
+                );
+                const dirEditLocked = Boolean(
+                  updatingDirectories || (sessionId && (sessionRunning || sessionLoading))
+                );
+                const canAddMore =
+                  canManageAdditionalDirectories &&
+                  Boolean(onUpdateAdditionalDirectories) &&
+                  candidateWorkspaces.length > 0 &&
+                  additionalDirectories.length < MAX_SESSION_ADDITIONAL_DIRECTORIES;
+                return (
+                  <div className="space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-700">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        <FolderPlus className="h-3.5 w-3.5 text-indigo-500 dark:text-sky-400" />
+                        <span>
+                          附加工作区目录
+                          {additionalDirectories.length > 0
+                            ? ` (${additionalDirectories.length}/${MAX_SESSION_ADDITIONAL_DIRECTORIES})`
+                            : ''}
+                        </span>
+                      </span>
+                      {canAddMore && (
+                        <button
+                          type="button"
+                          disabled={dirEditLocked}
+                          onClick={() => setAddDirPickerOpen((v) => !v)}
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:border-sky-400/30 dark:bg-sky-500/12 dark:text-sky-300"
+                        >
+                          <span>{addDirPickerOpen ? '收起列表' : '+ 添加目录'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {additionalDirectories.length > 0 ? (
+                      <div className="space-y-1">
+                        {additionalDirectories.map((dirPath) => {
+                          const matchedWs = workspaces.find((w) => isSameWorkspacePath(w.path, dirPath));
+                          const display = matchedWs
+                            ? formatWorkspaceAccentDisplay(matchedWs, workspaces)
+                            : { label: dirPath.replace(/\\/g, '/').split('/').pop() || dirPath, title: dirPath };
+                          return (
+                            <div
+                              key={dirPath}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-900/80"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium text-slate-800 dark:text-slate-100" title={display.title}>
+                                  {display.label}
+                                </div>
+                                <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500" title={dirPath}>
+                                  {dirPath}
+                                </div>
+                              </div>
+                              {canManageAdditionalDirectories && onUpdateAdditionalDirectories && (
+                                <button
+                                  type="button"
+                                  disabled={dirEditLocked}
+                                  onClick={() =>
+                                    void onUpdateAdditionalDirectories(
+                                      additionalDirectories.filter((d) => !isSameWorkspacePath(d, dirPath))
+                                    )
+                                  }
+                                  className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
+                                  title={`移除附加目录：${display.label}`}
+                                  aria-label={`移除附加目录 ${display.label}`}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                        未挂载附加目录；仅可从受信任工作空间添加
+                      </div>
+                    )}
+
+                    {addDirPickerOpen && canAddMore && (
+                      <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/90 p-1.5 dark:border-slate-700 dark:bg-slate-900/90">
+                        {candidateWorkspaces.map((ws) => {
+                          const display = formatWorkspaceAccentDisplay(ws, workspaces);
+                          return (
+                            <button
+                              key={ws.id}
+                              type="button"
+                              disabled={dirEditLocked}
+                              onClick={() =>
+                                void onUpdateAdditionalDirectories?.([...additionalDirectories, ws.path])
+                              }
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-indigo-500/10 hover:text-indigo-700 disabled:opacity-45 dark:hover:bg-sky-500/15 dark:hover:text-sky-200"
+                              title={ws.path}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[11px] font-medium text-slate-800 dark:text-slate-100">
+                                  {display.label}
+                                </div>
+                                <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                  {ws.path}
+                                </div>
+                              </div>
+                              <span className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:bg-sky-500/15 dark:text-sky-300">
+                                添加
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {updatingDirectories ? (
+                      <div className="flex items-center gap-1.5 text-[11px] text-indigo-600 dark:text-sky-300">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>正在同步附加目录...</span>
+                      </div>
+                    ) : sessionId && !status?.capabilities?.resume && additionalDirectories.length > 0 ? (
+                      <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                        当前 CLI 暂不支持在已有会话中热调整附加目录（可在新建会话时配置）
+                      </div>
+                    ) : sessionId && sessionRunning ? (
+                      <div className="text-[10px] text-amber-600 dark:text-amber-300">
+                        会话运行中，等待本轮结束后可调整附加目录
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()}
 
               {sessionId && (
                 <>

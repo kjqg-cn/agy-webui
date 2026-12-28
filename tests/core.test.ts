@@ -297,6 +297,7 @@ import {
   splitInlineCodeSegments,
 } from '../client/lib/infoParsers.js';
 import { createApiRouter, parseSingleByteRange, sanitizeSettingsForDisplay } from '../server/routes.js';
+import { SESSION_DIRS_FILE_NAME, SessionDirsStore } from '../server/session-dirs-store.js';
 import { applyAcpSessionUpdate, SessionManager } from '../server/session-manager.js';
 import {
   SNIPPETS_FILE_NAME,
@@ -11164,4 +11165,550 @@ test('REVIEW_20261227_05 P3-01: File tree search preserves loaded and server tar
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('P3-4: permission-policy multi-directory sandbox covers additionalDirectories without widening outside roots', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-perm-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const extraDir = path.join(tmpDir, 'shared-lib');
+  const unmountedDir = path.join(tmpDir, 'unmounted-other');
+  await fs.mkdir(path.join(primaryDir, 'src'), { recursive: true });
+  await fs.mkdir(path.join(extraDir, 'src'), { recursive: true });
+  await fs.mkdir(path.join(extraDir, 'secrets'), { recursive: true });
+  await fs.mkdir(path.join(unmountedDir, 'src'), { recursive: true });
+  await fs.writeFile(path.join(extraDir, 'src', 'lib.ts'), 'export const x = 1;\n', 'utf8');
+  await fs.writeFile(path.join(extraDir, '.env'), 'SECRET=1\n', 'utf8');
+  await fs.writeFile(path.join(extraDir, 'secrets', 'key.txt'), 'secret\n', 'utf8');
+  await fs.writeFile(path.join(unmountedDir, 'src', 'other.ts'), 'export const y = 2;\n', 'utf8');
+
+  const rules: CliPermissionRules = {
+    deny: ['read_file(*.env*)', 'read_file(secrets/*)'],
+    ask: ['read_file(../*)', 'write_file(../*)'],
+    allow: ['read_file(*)', 'write_file(src/**)', 'command(npm test*)'],
+  };
+
+  try {
+    // 1. Reading & writing inside attached additional directory is allowed (not flagged as ../*)
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'read_file',
+          kind: 'read',
+          rawInput: { Path: path.join(extraDir, 'src', 'lib.ts') },
+        },
+        rules
+      ).action,
+      'allow'
+    );
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'write_file',
+          kind: 'edit',
+          rawInput: { Path: path.join(extraDir, 'src', 'lib.ts') },
+        },
+        rules
+      ).action,
+      'allow'
+    );
+
+    // 2. Deny rules still block sensitive files & relative-pattern secrets inside additionalDirectories
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'read_file',
+          kind: 'read',
+          rawInput: { Path: path.join(extraDir, '.env') },
+        },
+        rules
+      ).action,
+      'deny'
+    );
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'read_file',
+          kind: 'read',
+          rawInput: { Path: path.join(extraDir, 'secrets', 'key.txt') },
+        },
+        rules
+      ).action,
+      'deny'
+    );
+
+    // 3. Unmounted sibling directory is STILL outside all attached roots -> ask
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'read_file',
+          kind: 'read',
+          rawInput: { Path: path.join(unmountedDir, 'src', 'other.ts') },
+        },
+        rules
+      ).action,
+      'ask'
+    );
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'write_file',
+          kind: 'edit',
+          rawInput: { Path: path.join(unmountedDir, 'src', 'other.ts') },
+        },
+        rules
+      ).action,
+      'ask'
+    );
+
+    // 4. Shell command Cwd allowed in primary and attached additionalDirectory, but blocked in unmounted dir
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'run_command',
+          kind: 'execute',
+          rawInput: { CommandLine: 'npm test', Cwd: extraDir },
+        },
+        rules
+      ).action,
+      'allow'
+    );
+    assert.equal(
+      evaluateCliPermission(
+        {
+          sessionCwd: primaryDir,
+          additionalDirectories: [extraDir],
+          toolName: 'run_command',
+          kind: 'execute',
+          rawInput: { CommandLine: 'npm test', Cwd: unmountedDir },
+        },
+        rules
+      ).action,
+      'ask'
+    );
+
+    // 5. Symlink inside attached additionalDirectory escaping into unmounted sibling MUST fail closed to ask
+    const escapeLink = path.join(extraDir, 'src', 'escape-link.ts');
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(path.join(unmountedDir, 'src', 'other.ts'), escapeLink);
+      symlinkCreated = true;
+    } catch {
+      // Skip symlink sub-assertion on Windows environments without symlink privileges
+    }
+    if (symlinkCreated) {
+      assert.equal(
+        evaluateCliPermission(
+          {
+            sessionCwd: primaryDir,
+            additionalDirectories: [extraDir],
+            toolName: 'read_file',
+            kind: 'read',
+            rawInput: { Path: escapeLink },
+          },
+          rules
+        ).action,
+        'ask'
+      );
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4: SessionDirsStore atomic persistence, LRU cap, clearing, and corrupt-file degradation', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-dirstore-'));
+  const filePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  try {
+    const store1 = new SessionDirsStore({ filePath, maxEntries: 2 });
+    store1.set('s1', ['/dir/a', '/dir/a', '/dir/b']);
+    assert.deepEqual(store1.get('s1'), ['/dir/a', '/dir/b']);
+
+    // Reload from disk verifies atomic persistence
+    const store2 = new SessionDirsStore({ filePath, maxEntries: 2 });
+    assert.deepEqual(store2.get('s1'), ['/dir/a', '/dir/b']);
+
+    // LRU cap evicts oldest entry
+    store2.set('s2', ['/dir/c']);
+    await new Promise((r) => setTimeout(r, 15));
+    store2.set('s3', ['/dir/d']);
+    assert.equal(store2.size(), 2);
+    assert.deepEqual(store2.get('s3'), ['/dir/d']);
+
+    // Clearing to [] removes entry cleanly
+    store2.set('s3', []);
+    assert.deepEqual(store2.get('s3'), []);
+    const store3 = new SessionDirsStore({ filePath, maxEntries: 2 });
+    assert.deepEqual(store3.get('s3'), []);
+
+    // Corrupt file degrades gracefully without throwing
+    await fs.writeFile(filePath, '{not valid json', 'utf8');
+    const store4 = new SessionDirsStore({ filePath, maxEntries: 2 });
+    assert.equal(store4.size(), 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4: WorkspaceService multi-dir trust validation, multi-root file search, and frontend path/turn helpers', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-ws-'));
+  const primaryDir = path.join(tmpDir, 'app');
+  const extraDir = path.join(tmpDir, 'shared');
+  const untrustedDir = path.join(tmpDir, 'untrusted');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.mkdir(path.join(primaryDir, 'src'), { recursive: true });
+  await fs.mkdir(path.join(extraDir, 'pkg'), { recursive: true });
+  await fs.mkdir(untrustedDir, { recursive: true });
+  await fs.writeFile(path.join(primaryDir, 'src', 'index.ts'), 'export {};\n', 'utf8');
+  await fs.writeFile(path.join(extraDir, 'pkg', 'helper.ts'), 'export {};\n', 'utf8');
+  await fs.writeFile(path.join(extraDir, 'pkg', '.env'), 'SECRET=1\n', 'utf8');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, extraDir] }), 'utf8');
+
+  try {
+    const svc = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+
+    // Deduplicates and excludes primary cwd
+    const validated = svc.assertTrustedAdditionalDirs(primaryDir, [primaryDir, extraDir, extraDir]);
+    assert.deepEqual(validated.map((w) => w.path), [extraDir]);
+
+    // Rejects untrusted directory (403) and non-array (400)
+    assert.throws(
+      () => svc.assertTrustedAdditionalDirs(primaryDir, [untrustedDir]),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+    assert.throws(
+      () => svc.assertTrustedAdditionalDirs(primaryDir, 'not-an-array'),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 400
+    );
+
+    // Multi-workspace file search aggregates primary + extra, excludes sensitive files, and tags cwd/workspaceName
+    const entries = await svc.searchMultiWorkspaceFileEntries(primaryDir, [extraDir], '', 20);
+    assert.ok(entries.some((e) => e.path === 'src/index.ts' && e.cwd === primaryDir));
+    assert.ok(entries.some((e) => e.path === 'pkg/helper.ts' && e.cwd === extraDir && e.workspaceName === 'shared'));
+    assert.ok(!entries.some((e) => e.path.includes('.env')));
+
+    await assert.rejects(
+      () => svc.searchMultiWorkspaceFileEntries(primaryDir, [untrustedDir], '', 20),
+      (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403
+    );
+
+    // Live filter drops revoked directory after settings.json changes
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir] }), 'utf8');
+    assert.deepEqual(svc.filterTrustedAdditionalDirs(primaryDir, [extraDir]), []);
+
+    // Frontend helpers: toDisplayRelativePath, formatToolCardTitle, extractTurnChangedFiles, /add-dir
+    assert.equal(
+      toDisplayRelativePath(path.join(extraDir, 'pkg', 'helper.ts'), primaryDir, [extraDir]),
+      '[shared]/pkg/helper.ts'
+    );
+    assert.equal(
+      formatToolCardTitle(
+        `File ${path.join(extraDir, 'pkg', 'helper.ts')}`,
+        primaryDir,
+        'read_file',
+        'read',
+        [extraDir]
+      ),
+      '[shared]/pkg/helper.ts'
+    );
+    const turnFiles = extractTurnChangedFiles(
+      [
+        {
+          id: 'b1',
+          kind: 'tool',
+          tool: {
+            toolCallId: 't1',
+            name: 'edit_file',
+            kind: 'edit',
+            title: `Edit ${path.join(extraDir, 'pkg', 'helper.ts')}`,
+            status: 'completed',
+            rawInput: { Path: path.join(extraDir, 'pkg', 'helper.ts') },
+          },
+        },
+      ],
+      primaryDir,
+      [extraDir]
+    );
+    assert.equal(turnFiles.length, 1);
+    assert.equal(turnFiles[0].inWorkspace, true);
+    assert.equal(turnFiles[0].displayPath, '[shared]/pkg/helper.ts');
+    assert.equal(turnFiles[0].workspaceCwd, extraDir);
+    assert.equal(turnFiles[0].workspaceRelativePath, 'pkg/helper.ts');
+    assert.deepEqual(parseLocalPanelSlashCommand('/add-dir'), { kind: 'add_dir' });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (P2-06): nested additional repository takes longest-prefix precedence in titles, turn changes, and real Git diff', async () => {
+  const execFileAsync = promisify(execFile);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-nested-'));
+  const parentDir = path.join(tmpDir, 'review');
+  const childRepoDir = path.join(parentDir, 'sub');
+  const siblingDir = path.join(parentDir, 'sub2');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+
+  await fs.mkdir(childRepoDir, { recursive: true });
+  await fs.mkdir(siblingDir, { recursive: true });
+  await fs.writeFile(path.join(parentDir, 'root.ts'), 'export const root = 1;\n', 'utf8');
+  await fs.writeFile(path.join(childRepoDir, 'lib.ts'), 'export const v = 1;\n', 'utf8');
+  await fs.writeFile(path.join(siblingDir, 'x.ts'), 'export const s = 2;\n', 'utf8');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [parentDir, childRepoDir] }), 'utf8');
+
+  try {
+    const childFile = path.join(childRepoDir, 'lib.ts');
+    const parentFile = path.join(parentDir, 'root.ts');
+    const siblingFile = path.join(siblingDir, 'x.ts');
+
+    // 1. Pure path formatting, tool title shortening, and turn change attribution use longest full prefix
+    assert.equal(toDisplayRelativePath(childFile, parentDir, [childRepoDir]), '[sub]/lib.ts');
+    assert.equal(toDisplayRelativePath(childRepoDir, parentDir, [childRepoDir]), '[sub]');
+    assert.equal(toDisplayRelativePath(parentFile, parentDir, [childRepoDir]), 'root.ts');
+    assert.equal(toDisplayRelativePath(siblingFile, parentDir, [childRepoDir]), 'sub2/x.ts');
+
+    assert.equal(
+      formatToolCardTitle(`Edit ${childFile}`, parentDir, 'edit_file', 'edit', [childRepoDir]),
+      'Edit [sub]/lib.ts'
+    );
+    assert.equal(
+      formatToolCardTitle(`Move ${parentFile} -> ${childFile}`, parentDir, 'move_file', 'move', [childRepoDir]),
+      'Move root.ts -> [sub]/lib.ts'
+    );
+
+    const turnFiles = extractTurnChangedFiles(
+      [
+        {
+          id: 'b1',
+          kind: 'tool',
+          tool: {
+            toolCallId: 't-child-abs',
+            name: 'edit_file',
+            kind: 'edit',
+            title: `Edit ${childFile}`,
+            status: 'completed',
+            rawInput: { Path: childFile },
+          },
+        },
+        {
+          id: 'b2',
+          kind: 'tool',
+          tool: {
+            toolCallId: 't-child-rel',
+            name: 'edit_file',
+            kind: 'edit',
+            title: 'Edit sub/lib.ts',
+            status: 'completed',
+            rawInput: { Path: 'sub/lib.ts' },
+          },
+        },
+        {
+          id: 'b3',
+          kind: 'tool',
+          tool: {
+            toolCallId: 't-parent',
+            name: 'edit_file',
+            kind: 'edit',
+            title: `Edit ${parentFile}`,
+            status: 'completed',
+            rawInput: { Path: parentFile },
+          },
+        },
+        {
+          id: 'b4',
+          kind: 'tool',
+          tool: {
+            toolCallId: 't-sibling',
+            name: 'edit_file',
+            kind: 'edit',
+            title: `Edit ${siblingFile}`,
+            status: 'completed',
+            rawInput: { Path: siblingFile },
+          },
+        },
+      ],
+      parentDir,
+      [childRepoDir]
+    );
+
+    const byDisplay = new Map(turnFiles.map((f) => [f.displayPath, f]));
+    const childEntry = byDisplay.get('[sub]/lib.ts');
+    assert.ok(childEntry, 'nested child repo file must attribute to [sub]/lib.ts');
+    assert.equal(childEntry.editCount, 2, 'absolute and parent-relative paths to child repo must deduplicate');
+    assert.equal(childEntry.workspaceCwd, childRepoDir);
+    assert.equal(childEntry.workspaceRelativePath, 'lib.ts');
+
+    const parentEntry = byDisplay.get('root.ts');
+    assert.ok(parentEntry);
+    assert.equal(parentEntry.workspaceCwd, parentDir);
+    assert.equal(parentEntry.workspaceRelativePath, 'root.ts');
+
+    const siblingEntry = byDisplay.get('sub2/x.ts');
+    assert.ok(siblingEntry, 'sub2 must not false-match sub prefix');
+    assert.equal(siblingEntry.workspaceCwd, parentDir);
+    assert.equal(siblingEntry.workspaceRelativePath, 'sub2/x.ts');
+
+    // 2. Real nested Git repos: parent = plain folder first, then parent = git repo as well
+    const runGit = async (cwd: string, args: string[]) => {
+      await execFileAsync('git', args, { cwd, windowsHide: true });
+    };
+    await runGit(childRepoDir, ['init']);
+    await runGit(childRepoDir, ['config', 'user.email', 'test@example.com']);
+    await runGit(childRepoDir, ['config', 'user.name', 'Test']);
+    await runGit(childRepoDir, ['add', 'lib.ts']);
+    await runGit(childRepoDir, ['commit', '-m', 'init child']);
+    await fs.writeFile(path.join(childRepoDir, 'lib.ts'), 'export const v = 2;\n', 'utf8');
+    await runGit(childRepoDir, ['add', 'lib.ts']);
+
+    const svc = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+
+    // Case A: parent is a plain folder, child is a git repo
+    const plainParentChildDiff = await svc.getGitDiff(
+      childEntry.workspaceCwd!,
+      childEntry.workspaceRelativePath!
+    );
+    assert.match(plainParentChildDiff.stagedDiff, /export const v = 2;/);
+
+    // Case B: parent is ALSO a git repo (nested git repos)
+    await runGit(parentDir, ['init']);
+    await runGit(parentDir, ['config', 'user.email', 'test@example.com']);
+    await runGit(parentDir, ['config', 'user.name', 'Test']);
+    await runGit(parentDir, ['add', 'root.ts']);
+    await runGit(parentDir, ['commit', '-m', 'init parent']);
+
+    const nestedBothChildDiff = await svc.getGitDiff(
+      childEntry.workspaceCwd!,
+      childEntry.workspaceRelativePath!
+    );
+    assert.match(nestedBothChildDiff.stagedDiff, /export const v = 2;/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (P2-05): client sessionWindow rejects stale additionalDirectoriesVersion on delta and snapshot merges', () => {
+  const base: ClientSessionSnapshot = {
+    sessionId: 'sess-dir-ver',
+    cwd: 'D:\\ws\\main',
+    additionalDirectories: ['D:\\ws\\alpha'],
+    additionalDirectoriesVersion: 2,
+    title: 'Dir Version Test',
+    isRunning: false,
+    bootId: 'boot-1',
+    usage: null,
+    configOptions: [],
+    modes: null,
+    availableCommands: [],
+    messages: [],
+    pendingPermissions: [],
+    pendingElicitations: [],
+  };
+
+  // Newer WS metadata_update advances version to 3
+  const v3 = applySessionDelta(base, {
+    kind: 'metadata_update',
+    additionalDirectories: ['D:\\ws\\beta'],
+    additionalDirectoriesVersion: 3,
+  });
+  assert.deepEqual(v3.additionalDirectories, ['D:\\ws\\beta']);
+  assert.equal(v3.additionalDirectoriesVersion, 3);
+
+  // Older out-of-order metadata_update (v2) MUST NOT roll back [beta] -> [alpha]
+  const afterStaleDelta = applySessionDelta(v3, {
+    kind: 'metadata_update',
+    additionalDirectories: ['D:\\ws\\alpha'],
+    additionalDirectoriesVersion: 2,
+  });
+  assert.deepEqual(afterStaleDelta.additionalDirectories, ['D:\\ws\\beta']);
+  assert.equal(afterStaleDelta.additionalDirectoriesVersion, 3);
+
+  // Clearing to [] with newer version (v4) succeeds
+  const v4 = applySessionDelta(afterStaleDelta, {
+    kind: 'metadata_update',
+    additionalDirectories: [],
+    additionalDirectoriesVersion: 4,
+  });
+  assert.deepEqual(v4.additionalDirectories, []);
+  assert.equal(v4.additionalDirectoriesVersion, 4);
+
+  // Stale snapshot (same bootId, older v2) preserves cleared [] & v4
+  const mergedStale = mergeIncomingSessionSnapshot(v4, {
+    ...base,
+    additionalDirectories: ['D:\\ws\\alpha'],
+    additionalDirectoriesVersion: 2,
+  });
+  assert.deepEqual(mergedStale.additionalDirectories, []);
+  assert.equal(mergedStale.additionalDirectoriesVersion, 4);
+
+  // New server generation (different bootId) accepts reset version
+  const mergedNewBoot = mergeIncomingSessionSnapshot(v4, {
+    ...base,
+    bootId: 'boot-2',
+    additionalDirectories: ['D:\\ws\\alpha'],
+    additionalDirectoriesVersion: 1,
+  });
+  assert.deepEqual(mergedNewBoot.additionalDirectories, ['D:\\ws\\alpha']);
+  assert.equal(mergedNewBoot.additionalDirectoriesVersion, 1);
+
+  // R07 P2-05: mergeReturnToLatestSnapshot also enforces additionalDirectoriesVersion & unversioned WS guard
+  const detachedV2: ClientSessionSnapshot = {
+    ...v4,
+    additionalDirectories: [],
+    additionalDirectoriesVersion: 2,
+    hasNewerMessages: true,
+    tailObservationSeq: 3,
+  };
+  const returnedStaleV1 = mergeReturnToLatestSnapshot(
+    detachedV2,
+    {
+      ...base,
+      bootId: 'boot-1',
+      additionalDirectories: ['D:\\ws\\alpha'],
+      additionalDirectoriesVersion: 1,
+    },
+    3
+  );
+  assert.deepEqual(returnedStaleV1.additionalDirectories, []);
+  assert.equal(returnedStaleV1.additionalDirectoriesVersion, 2);
+
+  // Unversioned delayed return-to-latest GET preserves newer WS dirs when preservePrevDirsIfUnversioned is set
+  const returnedUnversioned = mergeReturnToLatestSnapshot(
+    { ...detachedV2, additionalDirectoriesVersion: undefined },
+    {
+      ...base,
+      bootId: 'boot-1',
+      additionalDirectories: ['D:\\ws\\alpha'],
+      additionalDirectoriesVersion: undefined,
+    },
+    3,
+    true
+  );
+  assert.deepEqual(returnedUnversioned.additionalDirectories, []);
+
+  // R07 P2-05: SessionStateVersionTracker generation checks reject retired server bootIds
+  const tracker = new SessionStateVersionTracker();
+  tracker.syncBootId('boot-A');
+  assert.equal(tracker.isActiveGeneration('boot-A'), true);
+  tracker.syncBootId('boot-B');
+  assert.equal(tracker.isActiveGeneration('boot-A'), false);
+  assert.equal(tracker.isRetiredBootId('boot-A'), true);
+  assert.equal(tracker.isActiveGeneration('boot-B'), true);
 });

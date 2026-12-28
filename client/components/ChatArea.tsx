@@ -15,6 +15,7 @@ import {
   FileDiff,
   FileText,
   FileVideo,
+  FolderPlus,
   GitFork,
   Image as ImageIcon,
   ListChecks,
@@ -22,10 +23,12 @@ import {
   MessageSquarePlus,
   Sparkles,
   Terminal,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
   classifyMediaKind,
+  MAX_SESSION_ADDITIONAL_DIRECTORIES,
   type ChatBlock,
   type ChatMessage,
   type CompactionInfo,
@@ -36,6 +39,7 @@ import {
   type TimingSource,
   type ToolCallItem,
   type TurnFinishStatus,
+  type WorkspaceInfo,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { useChatOverlayGuard } from '../hooks/useChatOverlayGuard';
@@ -48,8 +52,9 @@ import {
 } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
+import { isSameWorkspacePath } from '../lib/sessionActivity';
 import { resolveActiveTurnStartIndex } from '../lib/sessionWindow';
-import { lockItemEnterPace } from '../lib/theme';
+import { formatWorkspaceAccentDisplay, lockItemEnterPace } from '../lib/theme';
 import {
   extractTurnChangedFiles,
   resolveAssistantTurnChangeBuckets,
@@ -373,6 +378,10 @@ interface ChatAreaProps {
   clockOffsetMs: number;
   selectedWorkspaceName: string;
   selectedWorkspacePath?: string;
+  workspaces?: WorkspaceInfo[];
+  additionalDirectories?: string[];
+  canManageAdditionalDirectories?: boolean;
+  onUpdateAdditionalDirectories?: (dirs: string[]) => Promise<{ ok: boolean; error?: string }> | void;
   recentSessions: SessionSummary[];
   sideChatBadgeIds?: ReadonlySet<string>;
   draftEnteredViaVt?: boolean;
@@ -386,7 +395,7 @@ interface ChatAreaProps {
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   isGitRepo?: boolean;
-  onOpenGitDiff?: (filePath: string) => void;
+  onOpenGitDiff?: (filePath: string, targetCwd?: string) => void;
   forkingSession?: boolean;
   onForkFromMessage?: (acpMessageId: string) => void;
 }
@@ -402,6 +411,10 @@ export function ChatArea({
   clockOffsetMs,
   selectedWorkspaceName,
   selectedWorkspacePath = '',
+  workspaces = [],
+  additionalDirectories = [],
+  canManageAdditionalDirectories = false,
+  onUpdateAdditionalDirectories,
   recentSessions,
   sideChatBadgeIds,
   draftEnteredViaVt = false,
@@ -421,6 +434,7 @@ export function ChatArea({
 }: ChatAreaProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [draftDirPickerOpen, setDraftDirPickerOpen] = useState(false);
   const pinnedToBottomRef = useRef(true);
   const prevClientHeightRef = useRef(0);
   const prevClientWidthRef = useRef(0);
@@ -1198,6 +1212,102 @@ export function ChatArea({
                 在 {selectedWorkspaceName || '当前目录'} 开始对话
               </button>
             </div>
+
+            {canManageAdditionalDirectories && onUpdateAdditionalDirectories && (() => {
+              const candidateDirs = workspaces.filter(
+                (w) =>
+                  w.exists &&
+                  (!selectedWorkspacePath || !isSameWorkspacePath(w.path, selectedWorkspacePath)) &&
+                  !additionalDirectories.some((d) => isSameWorkspacePath(d, w.path))
+              );
+              const canAddMore =
+                candidateDirs.length > 0 &&
+                additionalDirectories.length < MAX_SESSION_ADDITIONAL_DIRECTORIES;
+              return (
+                <div className="mx-auto max-w-md space-y-2 text-left">
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    {additionalDirectories.map((dirPath) => {
+                      const matched = workspaces.find((w) => isSameWorkspacePath(w.path, dirPath));
+                      const display = matched
+                        ? formatWorkspaceAccentDisplay(matched, workspaces)
+                        : { label: dirPath.replace(/\\/g, '/').split('/').pop() || dirPath, title: dirPath };
+                      return (
+                        <span
+                          key={dirPath}
+                          title={display.title}
+                          className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 py-0.5 pr-1 pl-2 text-[11px] font-medium text-indigo-700 dark:border-sky-400/30 dark:bg-sky-500/12 dark:text-sky-200"
+                        >
+                          <span className="max-w-36 truncate">+ {display.label}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateAdditionalDirectories(
+                                additionalDirectories.filter((d) => !isSameWorkspacePath(d, dirPath))
+                              )
+                            }
+                            className="rounded-full p-0.5 transition hover:bg-indigo-500/20 dark:hover:bg-sky-500/25"
+                            aria-label={`移除草稿附加目录 ${display.label}`}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                    {canAddMore && (
+                      <button
+                        type="button"
+                        onClick={() => setDraftDirPickerOpen((v) => !v)}
+                        aria-expanded={draftDirPickerOpen}
+                        className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:border-sky-400 dark:hover:text-sky-300"
+                      >
+                        <FolderPlus className="h-3 w-3" />
+                        <span>
+                          {draftDirPickerOpen
+                            ? '收起附加目录'
+                            : additionalDirectories.length > 0
+                              ? '继续添加目录'
+                              : '添加附加目录'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {draftDirPickerOpen && canAddMore && (
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-200/90 bg-white/95 p-1.5 shadow-sm dark:border-slate-800 dark:bg-slate-900/90">
+                      <div className="px-2 py-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                        选择其他受信任工作空间一并挂载到本次新会话（最多 {MAX_SESSION_ADDITIONAL_DIRECTORIES} 个）
+                      </div>
+                      {candidateDirs.map((ws) => {
+                        const display = formatWorkspaceAccentDisplay(ws, workspaces);
+                        return (
+                          <button
+                            key={ws.id}
+                            type="button"
+                            onClick={() =>
+                              void onUpdateAdditionalDirectories([...additionalDirectories, ws.path])
+                            }
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-indigo-500/10 dark:hover:bg-sky-500/15"
+                            title={ws.path}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
+                                {display.label}
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                {ws.path}
+                              </div>
+                            </div>
+                            <span className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:bg-sky-500/15 dark:text-sky-300">
+                              + 挂载
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div
@@ -1385,6 +1495,7 @@ export function ChatArea({
                   sessionId={session.sessionId}
                   message={msg}
                   cwd={session.cwd}
+                  additionalDirectories={session.additionalDirectories}
                   clockOffsetMs={clockOffsetMs}
                   isGitRepo={isGitRepo}
                   canRunLiveThoughts={isLiveTrailingTurn}
@@ -1521,6 +1632,7 @@ const MessageBubble = React.memo(function MessageBubble({
   sessionId,
   message,
   cwd,
+  additionalDirectories,
   clockOffsetMs,
   isGitRepo,
   canRunLiveThoughts,
@@ -1535,13 +1647,14 @@ const MessageBubble = React.memo(function MessageBubble({
   sessionId: string;
   message: ChatMessage;
   cwd: string;
+  additionalDirectories?: readonly string[];
   clockOffsetMs: number;
   isGitRepo: boolean;
   canRunLiveThoughts: boolean;
   suppressTurnChanges?: boolean;
   priorTurnBlocks?: readonly ChatBlock[];
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onOpenGitDiff?: (filePath: string) => void;
+  onOpenGitDiff?: (filePath: string, targetCwd?: string) => void;
   onPreviewImage: (img: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
   forkDisabled?: boolean;
   onForkFromMessage?: (acpMessageId: string) => void;
@@ -1549,10 +1662,10 @@ const MessageBubble = React.memo(function MessageBubble({
   const changedFiles = useMemo(() => {
     if (message.role !== 'assistant' || suppressTurnChanges) return [];
     if (!priorTurnBlocks || priorTurnBlocks.length === 0) {
-      return extractTurnChangedFiles(message.blocks, cwd);
+      return extractTurnChangedFiles(message.blocks, cwd, additionalDirectories);
     }
-    return extractTurnChangedFiles([...priorTurnBlocks, ...message.blocks], cwd);
-  }, [message.role, message.blocks, cwd, suppressTurnChanges, priorTurnBlocks]);
+    return extractTurnChangedFiles([...priorTurnBlocks, ...message.blocks], cwd, additionalDirectories);
+  }, [message.role, message.blocks, cwd, additionalDirectories, suppressTurnChanges, priorTurnBlocks]);
 
   if (message.role === 'system') {
     const compactionBlocks = message.blocks.filter(
@@ -1832,6 +1945,7 @@ const MessageBubble = React.memo(function MessageBubble({
               sessionId={sessionId}
               tool={block.tool}
               cwd={cwd}
+              additionalDirectories={additionalDirectories}
               clockOffsetMs={clockOffsetMs}
               onOpenFile={onOpenFile}
             />
@@ -2084,12 +2198,14 @@ const ToolCard = React.memo(function ToolCard({
   sessionId,
   tool,
   cwd,
+  additionalDirectories,
   clockOffsetMs,
   onOpenFile,
 }: {
   sessionId: string;
   tool: ToolCallItem;
   cwd: string;
+  additionalDirectories?: readonly string[];
   clockOffsetMs: number;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
@@ -2158,7 +2274,7 @@ const ToolCard = React.memo(function ToolCard({
     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
   );
 
-  const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind);
+  const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind, additionalDirectories);
 
   return (
     <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/60">
@@ -2330,7 +2446,7 @@ const TurnChangesBar = React.memo(function TurnChangesBar({
   cwd: string;
   isGitRepo: boolean;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
-  onOpenGitDiff?: (filePath: string) => void;
+  onOpenGitDiff?: (filePath: string, targetCwd?: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
 
@@ -2393,7 +2509,8 @@ const TurnChangesBar = React.memo(function TurnChangesBar({
           {files.map((item) => {
             const meta = CHANGE_KIND_META[item.changeKind];
             const canPreview = item.changeKind !== 'deleted';
-            const canDiff = isGitRepo && item.inWorkspace && Boolean(onOpenGitDiff);
+            const isExtraRoot = Boolean(item.workspaceCwd && !isSameWorkspacePath(item.workspaceCwd, cwd));
+            const canDiff = (isGitRepo || isExtraRoot) && item.inWorkspace && Boolean(onOpenGitDiff);
             return (
               <div
                 key={item.path}
@@ -2437,7 +2554,7 @@ const TurnChangesBar = React.memo(function TurnChangesBar({
                           onOpenFile(
                             {
                               path: item.path,
-                              cwd,
+                              cwd: item.workspaceCwd || cwd,
                               ...(item.startLine ? { startLine: item.startLine, endLine: item.startLine } : {}),
                             },
                             e.currentTarget
@@ -2451,7 +2568,9 @@ const TurnChangesBar = React.memo(function TurnChangesBar({
                     {canDiff && (
                       <button
                         type="button"
-                        onClick={() => onOpenGitDiff?.(item.displayPath)}
+                        onClick={() =>
+                          onOpenGitDiff?.(item.workspaceRelativePath || item.displayPath, item.workspaceCwd || cwd)
+                        }
                         className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/20 active:scale-95 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
                       >
                         查看 Diff

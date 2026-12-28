@@ -502,6 +502,7 @@ export function createApiRouter(deps: RouteDeps): Router {
         defaultConfigOptions: learned.configOptions || fallback.configOptions,
         defaultModes: learned.modes || fallback.modes,
         cachedUsage: typeof cli.getCachedUsage === 'function' ? cli.getCachedUsage() : null,
+        capabilities: typeof acp.getSessionCapabilities === 'function' ? acp.getSessionCapabilities() : undefined,
       };
       res.json(payload);
     } catch (err) {
@@ -689,9 +690,25 @@ export function createApiRouter(deps: RouteDeps): Router {
         model: typeof body.model === 'string' ? body.model : undefined,
         thoughtLevel: typeof body.thoughtLevel === 'string' ? body.thoughtLevel : undefined,
         mode: typeof body.mode === 'string' ? body.mode : undefined,
+        ...('additionalDirectories' in body ? { additionalDirectories: body.additionalDirectories } : {}),
       };
       const snapshot = await sessions.createSession(cwd, initialPrefs, clientRequestId);
       res.status(201).json({ ...snapshot, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.put('/sessions/:id/directories', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+      if (!body || !('additionalDirectories' in body)) {
+        res.status(400).json({ error: '缺少 additionalDirectories 字段' });
+        return;
+      }
+      const snapshot = await sessions.setSessionAdditionalDirectories(req.params.id, body.additionalDirectories);
+      res.json({ ...snapshot, bootId });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -756,6 +773,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       const forked = await sessions.forkSession(req.params.id, {
         cwd,
+        ...('additionalDirectories' in body ? { additionalDirectories: body.additionalDirectories } : {}),
         messageId,
         anchor,
         clientRequestId,
@@ -1175,7 +1193,16 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
       const q = typeof req.query.q === 'string' ? req.query.q : '';
-      const entries = await workspaces.searchFileEntries(cwd, q, 30);
+      const rawExtra = req.query.extraCwd;
+      const extraCwds: string[] = Array.isArray(rawExtra)
+        ? rawExtra.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        : typeof rawExtra === 'string' && rawExtra.trim().length > 0
+          ? [rawExtra]
+          : [];
+      const entries =
+        extraCwds.length > 0
+          ? await workspaces.searchMultiWorkspaceFileEntries(cwd, extraCwds, q, 30)
+          : await workspaces.searchFileEntries(cwd, q, 30);
       res.json({ files: entries.map((e) => e.path), entries });
     } catch (err) {
       handleRouteError(res, err);

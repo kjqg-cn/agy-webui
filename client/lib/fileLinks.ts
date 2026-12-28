@@ -135,70 +135,99 @@ function normalizePathForCompare(raw: string): string {
   return cleaned;
 }
 
+function getPathBasename(normPath: string): string {
+  const trimmed = normPath.replace(/\/+$/, '');
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
+}
+
+interface DisplayRootSpec {
+  norm: string;
+  isWin: boolean;
+  label: string;
+  isPrimary: boolean;
+}
+
+function buildSortedDisplayRoots(
+  cwd?: string,
+  additionalDirectories?: readonly string[]
+): DisplayRootSpec[] {
+  const roots: DisplayRootSpec[] = [];
+  const seen = new Set<string>();
+
+  if (cwd) {
+    const normCwd = normalizePathForCompare(cwd);
+    if (normCwd) {
+      const isWin = /^[A-Za-z]:\//.test(normCwd);
+      seen.add(isWin ? normCwd.toLowerCase() : normCwd);
+      roots.push({
+        norm: normCwd,
+        isWin,
+        label: getPathBasename(normCwd),
+        isPrimary: true,
+      });
+    }
+  }
+
+  for (const dir of additionalDirectories || []) {
+    const normDir = normalizePathForCompare(dir);
+    if (!normDir) continue;
+    const isWin = /^[A-Za-z]:\//.test(normDir);
+    const key = isWin ? normDir.toLowerCase() : normDir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    roots.push({
+      norm: normDir,
+      isWin,
+      label: getPathBasename(normDir),
+      isPrimary: false,
+    });
+  }
+
+  // Match longest full path prefix first so nested additional repos take precedence over parent cwd
+  roots.sort((a, b) => {
+    if (b.norm.length !== a.norm.length) return b.norm.length - a.norm.length;
+    if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+    return 0;
+  });
+
+  return roots;
+}
+
 /**
  * Formats a file path relative to the current workspace `cwd` when inside `cwd`,
+ * or `[dirName]/relPath` when inside one of `additionalDirectories` (matching longest root prefix first
+ * so nested additional repositories take precedence over an enclosing primary `cwd`),
  * handling Windows backslashes, case-insensitivity, root `cwd` (`/` or `D:\`), and ACP's leading `/D:/...` quirk.
- * Paths outside `cwd` keep their full normalized path (with `/D:/` cleaned to `D:/`).
+ * Paths outside all roots keep their full normalized path (with `/D:/` cleaned to `D:/`).
  */
-export function toDisplayRelativePath(rawPath: string, cwd?: string): string {
+export function toDisplayRelativePath(
+  rawPath: string,
+  cwd?: string,
+  additionalDirectories?: readonly string[]
+): string {
   if (!rawPath) return '';
   const cleanPath = normalizePathForCompare(rawPath);
-  if (!cwd) return cleanPath;
-  const normCwd = normalizePathForCompare(cwd);
-  if (!normCwd) return cleanPath;
-
-  const isWin = /^[A-Za-z]:\//.test(normCwd);
-  const cmpPath = isWin ? cleanPath.toLowerCase() : cleanPath;
-  const cmpCwd = isWin ? normCwd.toLowerCase() : normCwd;
-
-  if (cmpPath === cmpCwd) return '.';
-  const cmpPrefix = cmpCwd.endsWith('/') ? cmpCwd : `${cmpCwd}/`;
-  if (cmpPath.startsWith(cmpPrefix)) {
-    return cleanPath.slice(cmpPrefix.length);
+  const roots = buildSortedDisplayRoots(cwd, additionalDirectories);
+  for (const root of roots) {
+    const cmpPath = root.isWin ? cleanPath.toLowerCase() : cleanPath;
+    const cmpRoot = root.isWin ? root.norm.toLowerCase() : root.norm;
+    if (cmpPath === cmpRoot) {
+      return root.isPrimary ? '.' : `[${root.label}]`;
+    }
+    const cmpPrefix = cmpRoot.endsWith('/') ? cmpRoot : `${cmpRoot}/`;
+    if (cmpPath.startsWith(cmpPrefix)) {
+      const rel = cleanPath.slice(cmpPrefix.length);
+      return root.isPrimary ? rel : `[${root.label}]/${rel}`;
+    }
   }
   return cleanPath;
 }
 
-/**
- * Shortens file-operation ToolCard titles by stripping redundant leading `File ` prefixes
- * and converting paths inside the active workspace `cwd` into compact relative paths.
- * Shell/execute tools and regex escapes inside search titles are preserved untouched.
- */
-export function formatToolCardTitle(
-  title: string,
-  cwd?: string,
-  toolName?: string,
-  toolKind?: string
-): string {
-  if (!title) return '';
-  const kindLower = (toolKind || '').toLowerCase();
-  // Never alter shell/command tool titles (e.g. UNIX `file /path/to/bin`)
-  if (kindLower === 'execute' || (toolName && SHELL_TOOL_NAME_RE.test(toolName))) {
-    return title;
-  }
-
-  const trimmed = title.trim();
-  const hasFilePrefix = /^File\s+(?=\/|[A-Za-z]:[\\/])/.test(trimmed);
-  const isFileTool =
-    hasFilePrefix ||
-    Boolean(kindLower && FILE_TOOL_KINDS.has(kindLower)) ||
-    Boolean(toolName && FILE_TOOL_NAME_RE.test(toolName));
-  if (!isFileTool) return title;
-
-  const text = hasFilePrefix ? trimmed.replace(/^File\s+/, '') : trimmed;
-  const normCwd = cwd ? normalizePathForCompare(cwd) : '';
-  if (!normCwd) {
-    return text.replace(/(^|[\s"'`([{:;,])\/([A-Za-z]:[\\/])/g, '$1$2');
-  }
-
-  // Exact match to workspace root itself (e.g. list_dir on project root)
-  if (toDisplayRelativePath(text, normCwd) === '.') {
-    return '.';
-  }
-
-  const isWin = /^[A-Za-z]:\//.test(normCwd);
-  const cmpCwd = isWin ? normCwd.toLowerCase() : normCwd;
-  const needle = cmpCwd.endsWith('/') ? cmpCwd : `${cmpCwd}/`;
+function replaceRootPrefixInTitle(text: string, normRoot: string, replacementPrefix: string): string {
+  const isWin = /^[A-Za-z]:\//.test(normRoot);
+  const cmpRoot = isWin ? normRoot.toLowerCase() : normRoot;
+  const needle = cmpRoot.endsWith('/') ? cmpRoot : `${cmpRoot}/`;
   const slashText = text.replace(/\\/g, '/');
   const cmpText = isWin ? slashText.toLowerCase() : slashText;
 
@@ -234,8 +263,55 @@ export function formatToolCardTitle(
     while (relEnd < text.length && !/[\s"'`)\]}:;,]/.test(text[relEnd])) {
       relEnd += 1;
     }
-    result += text.slice(relStart, relEnd).replace(/\\/g, '/');
+    result += `${replacementPrefix}${text.slice(relStart, relEnd).replace(/\\/g, '/')}`;
     cursor = relEnd;
+  }
+  return result;
+}
+
+/**
+ * Shortens file-operation ToolCard titles by stripping redundant leading `File ` prefixes
+ * and converting paths inside the active workspace `cwd` (or `additionalDirectories`) into compact relative paths.
+ * Shell/execute tools and regex escapes inside search titles are preserved untouched.
+ */
+export function formatToolCardTitle(
+  title: string,
+  cwd?: string,
+  toolName?: string,
+  toolKind?: string,
+  additionalDirectories?: readonly string[]
+): string {
+  if (!title) return '';
+  const kindLower = (toolKind || '').toLowerCase();
+  // Never alter shell/command tool titles (e.g. UNIX `file /path/to/bin`)
+  if (kindLower === 'execute' || (toolName && SHELL_TOOL_NAME_RE.test(toolName))) {
+    return title;
+  }
+
+  const trimmed = title.trim();
+  const hasFilePrefix = /^File\s+(?=\/|[A-Za-z]:[\\/])/.test(trimmed);
+  const isFileTool =
+    hasFilePrefix ||
+    Boolean(kindLower && FILE_TOOL_KINDS.has(kindLower)) ||
+    Boolean(toolName && FILE_TOOL_NAME_RE.test(toolName));
+  if (!isFileTool) return title;
+
+  const text = hasFilePrefix ? trimmed.replace(/^File\s+/, '') : trimmed;
+  const roots = buildSortedDisplayRoots(cwd, additionalDirectories);
+
+  if (roots.length === 0) {
+    return text.replace(/(^|[\s"'`([{:;,])\/([A-Za-z]:[\\/])/g, '$1$2');
+  }
+
+  // Exact match to workspace root or an additional root itself (e.g. list_dir on project root)
+  const exactDisplay = toDisplayRelativePath(text, cwd, additionalDirectories);
+  if (exactDisplay === '.' || (/^\[[^\]]+\]$/.test(exactDisplay) && !text.includes(' '))) {
+    return exactDisplay;
+  }
+
+  let result = text;
+  for (const root of roots) {
+    result = replaceRootPrefixInTitle(result, root.norm, root.isPrimary ? '' : `[${root.label}]/`);
   }
 
   return result.replace(/(^|[\s"'`([{:;,])\/([A-Za-z]:[\\/])/g, '$1$2');

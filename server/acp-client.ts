@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
+import type { AcpSessionCapabilities } from '../shared/protocol.js';
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -49,6 +50,11 @@ export class AcpClient extends EventEmitter {
     audio: false,
     embeddedContext: true,
   };
+  private sessionCapabilities: AcpSessionCapabilities = {
+    additionalDirectories: false,
+    resume: false,
+    fork: false,
+  };
   private restartAttempt = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private startPromise: Promise<void> | null = null;
@@ -70,6 +76,10 @@ export class AcpClient extends EventEmitter {
 
   getPromptCapabilities(): AcpPromptCapabilities {
     return { ...this.promptCapabilities };
+  }
+
+  getSessionCapabilities(): AcpSessionCapabilities {
+    return { ...this.sessionCapabilities };
   }
 
   async ensureStarted(): Promise<void> {
@@ -363,6 +373,16 @@ export class AcpClient extends EventEmitter {
             audio?: boolean;
             embeddedContext?: boolean;
           };
+          sessionCapabilities?: {
+            additionalDirectories?: unknown;
+            resume?: unknown;
+            fork?: unknown;
+          };
+          session_capabilities?: {
+            additionalDirectories?: unknown;
+            resume?: unknown;
+            fork?: unknown;
+          };
         };
       };
 
@@ -377,6 +397,15 @@ export class AcpClient extends EventEmitter {
         image: typeof rawPromptCaps?.image === 'boolean' ? rawPromptCaps.image : true,
         audio: rawPromptCaps?.audio === true,
         embeddedContext: typeof rawPromptCaps?.embeddedContext === 'boolean' ? rawPromptCaps.embeddedContext : true,
+      };
+      const rawSessionCaps =
+        initResp?.agentCapabilities?.sessionCapabilities ??
+        initResp?.agentCapabilities?.session_capabilities;
+      const hasCap = (v: unknown): boolean => v !== undefined && v !== null && v !== false;
+      this.sessionCapabilities = {
+        additionalDirectories: hasCap(rawSessionCaps?.additionalDirectories),
+        resume: hasCap(rawSessionCaps?.resume),
+        fork: hasCap(rawSessionCaps?.fork),
       };
       this.connected = true;
       this.restartAttempt = 0;
@@ -396,6 +425,7 @@ export class AcpClient extends EventEmitter {
       connected: this.connected,
       serverName: this.serverName,
       version: this.serverVersion,
+      capabilities: this.getSessionCapabilities(),
       error,
     });
   }

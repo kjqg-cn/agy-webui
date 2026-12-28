@@ -5,6 +5,7 @@ import {
   type AppearanceConfig,
   type ColorModePreference,
   type FilePreviewRequest,
+  type GitStatusSummary,
   type ThemeAccentId,
   type ThemePresetId,
 } from '@shared/protocol';
@@ -27,12 +28,15 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { useChatOverlayGuard, useThemeColorOverlay } from './hooks/useChatOverlayGuard';
+import { api } from './lib/api';
 import { copyText } from './lib/clipboard';
 import { mergeSessionUserHistory } from './lib/composerKeys';
 import { toDisplayRelativePath } from './lib/fileLinks';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
 import { hasCompletedTurnBeforeActiveTurn } from './lib/sessionWindow';
+
+const EMPTY_ADDITIONAL_DIRS: string[] = [];
 import {
   readStoredWorkspacePanelTab,
   readStoredWorkspacePanelWide,
@@ -134,6 +138,10 @@ export default function App() {
   const [sideChatPromptReq, setSideChatPromptReq] = useState<SideChatPromptRequest | null>(null);
   const sideChatPromptSeqRef = useRef(0);
   const [openContextPopoverSeq, setOpenContextPopoverSeq] = useState(0);
+  const [openInfoPopoverSeq, setOpenInfoPopoverSeq] = useState(0);
+  const [panelCwdOverride, setPanelCwdOverride] = useState<string | null>(null);
+  const [panelExtraGitStatusByCwd, setPanelExtraGitStatusByCwd] = useState<Record<string, GitStatusSummary>>({});
+  const panelGitReqIdRef = useRef(0);
   const [localNotice, setLocalNotice] = useState<{ id: number; message: string } | null>(null);
   const localNoticeTimerRef = useRef<number | null>(null);
   const showLocalNotice = React.useCallback((message: string, durationMs = 4500) => {
@@ -370,20 +378,43 @@ export default function App() {
     [refreshGitStatus, setWorkspacePanelSync]
   );
 
+  const refreshPanelExtraGitStatus = React.useCallback(async (targetCwd: string) => {
+    if (!targetCwd) return;
+    const reqId = ++panelGitReqIdRef.current;
+    try {
+      const st = await api.getGitStatus(targetCwd);
+      if (panelGitReqIdRef.current !== reqId) return;
+      setPanelExtraGitStatusByCwd((prev) => ({ ...prev, [targetCwd]: st }));
+    } catch {
+      // ignore transient git status failure for additional directory
+    }
+  }, []);
+
   const openGitDrawer = React.useCallback(
-    (filePath?: string) => {
-      const cwd = activeCwdRef.current;
+    (filePath?: string, targetCwd?: string) => {
+      const primaryCwd = activeCwdRef.current;
+      const isTargetingExtra = Boolean(
+        targetCwd && primaryCwd && !isSameWorkspacePath(targetCwd, primaryCwd)
+      );
       // Clicking the TopBar Git branch button while Git tab is already open toggles the panel closed
-      if (!filePath && workspacePanelStateRef.current.open && workspacePanelStateRef.current.tab === 'git') {
+      if (!filePath && !targetCwd && workspacePanelStateRef.current.open && workspacePanelStateRef.current.tab === 'git') {
         setWorkspacePanelSync(false);
         return;
       }
-      if (cwd) void refreshGitStatus(cwd);
+      if (isTargetingExtra && targetCwd) {
+        setPanelCwdOverride(targetCwd);
+        void refreshPanelExtraGitStatus(targetCwd);
+      } else if (targetCwd || !filePath) {
+        setPanelCwdOverride(null);
+        if (primaryCwd) void refreshGitStatus(primaryCwd);
+      } else if (primaryCwd) {
+        void refreshGitStatus(primaryCwd);
+      }
       gitTargetSeqRef.current += 1;
       setGitTargetFile({ path: filePath || null, seq: gitTargetSeqRef.current });
       setWorkspacePanelSync(true, 'git');
     },
-    [refreshGitStatus, setWorkspacePanelSync]
+    [refreshGitStatus, refreshPanelExtraGitStatus, setWorkspacePanelSync]
   );
 
   const toggleWorkspacePanel = React.useCallback(() => {
@@ -546,7 +577,52 @@ export default function App() {
   }, []);
 
   const workspaces = useMemo(() => ui.status?.workspaces || [], [ui.status?.workspaces]);
+  const hasActiveSession = Boolean(ui.activeSession);
+  const activeSessionAdditionalDirs = ui.activeSession?.additionalDirectories;
   const activeCwd = ui.activeSession?.cwd || ui.selectedWorkspace;
+  const effectiveAdditionalDirs = useMemo(() => {
+    if (!hasActiveSession) return ui.draftAdditionalDirectories;
+    return activeSessionAdditionalDirs && activeSessionAdditionalDirs.length > 0
+      ? activeSessionAdditionalDirs
+      : EMPTY_ADDITIONAL_DIRS;
+  }, [hasActiveSession, activeSessionAdditionalDirs, ui.draftAdditionalDirectories]);
+  const canManageAdditionalDirectories = useMemo(() => {
+    const caps = ui.status?.capabilities;
+    if (!caps?.additionalDirectories) return false;
+    if (hasActiveSession && !caps.resume) return false;
+    return workspaces.filter((w) => w.exists).length > 1;
+  }, [ui.status?.capabilities, hasActiveSession, workspaces]);
+  const effectivePanelCwd =
+    panelCwdOverride && effectiveAdditionalDirs.some((d) => isSameWorkspacePath(d, panelCwdOverride))
+      ? panelCwdOverride
+      : activeCwd;
+  const isViewingExtraPanelDir = Boolean(
+    effectivePanelCwd && activeCwd && !isSameWorkspacePath(effectivePanelCwd, activeCwd)
+  );
+  const panelExtraGitStatus = isViewingExtraPanelDir
+    ? (panelExtraGitStatusByCwd[effectivePanelCwd] ?? null)
+    : null;
+
+  useEffect(() => {
+    if (
+      !ui.authenticated ||
+      !workspacePanelOpen ||
+      (workspacePanelTab !== 'files' && workspacePanelTab !== 'git') ||
+      !isViewingExtraPanelDir ||
+      !effectivePanelCwd
+    ) {
+      return;
+    }
+    void refreshPanelExtraGitStatus(effectivePanelCwd);
+  }, [
+    ui.authenticated,
+    ui.turnFinishSeq,
+    workspacePanelOpen,
+    workspacePanelTab,
+    isViewingExtraPanelDir,
+    effectivePanelCwd,
+    refreshPanelExtraGitStatus,
+  ]);
   const activeWsInfo = useMemo(
     () =>
       workspaces.find((w) => w.path === activeCwd || w.normalizedPath === activeCwd) ||
@@ -1398,6 +1474,22 @@ export default function App() {
       }
       return;
     }
+    if (action.kind === 'add_dir') {
+      if (!ui.status?.capabilities?.additionalDirectories) {
+        showLocalNotice('当前本机 agy CLI 版本暂不支持多目录工作区（additionalDirectories）');
+        return;
+      }
+      if (ui.activeSession && !ui.status?.capabilities?.resume) {
+        showLocalNotice('当前本机 agy CLI 版本暂不支持在已有会话中热调整附加目录（请在新建会话时配置）');
+        return;
+      }
+      if (workspaces.filter((w) => w.exists).length <= 1) {
+        showLocalNotice('当前仅配置了 1 个受信任工作空间，请先在 settings.json 的 trustedWorkspaces 或 EXTRA_WORKSPACES 中添加更多目录');
+        return;
+      }
+      setOpenInfoPopoverSeq((n) => n + 1);
+      return;
+    }
     if (action.kind === 'copy') {
       const msgs = ui.activeSession?.messages || [];
       let latestText = '';
@@ -1538,6 +1630,11 @@ export default function App() {
           gitStatus={ui.gitStatus}
           selectedWorkspaceName={selectedWorkspaceName}
           selectedWorkspacePath={activeCwd}
+          workspaces={workspaces}
+          additionalDirectories={effectiveAdditionalDirs}
+          canManageAdditionalDirectories={canManageAdditionalDirectories}
+          updatingDirectories={ui.updatingDirectories}
+          openInfoPopoverSeq={openInfoPopoverSeq}
           sessionId={ui.activeSession?.sessionId || null}
           sessionTitle={ui.activeSession?.title || ''}
           wsConnected={ui.wsConnected}
@@ -1570,6 +1667,7 @@ export default function App() {
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
           onForkSession={() => handleForkSession()}
+          onUpdateAdditionalDirectories={ui.updateSessionDirectories}
           onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
 
@@ -1769,6 +1867,10 @@ export default function App() {
                 clockOffsetMs={ui.clockOffsetMs}
                 selectedWorkspaceName={selectedWorkspaceName}
                 selectedWorkspacePath={activeCwd}
+                workspaces={workspaces}
+                additionalDirectories={effectiveAdditionalDirs}
+                canManageAdditionalDirectories={canManageAdditionalDirectories}
+                onUpdateAdditionalDirectories={ui.updateSessionDirectories}
                 recentSessions={ui.sessions}
                 sideChatBadgeIds={ui.sideChatBadgeIds}
                 draftEnteredViaVt={draftEnteredViaVt}
@@ -1839,6 +1941,8 @@ export default function App() {
             <Composer
               sessionId={ui.activeSession?.sessionId || null}
               cwd={activeCwd}
+              additionalDirectories={effectiveAdditionalDirs}
+              workspaces={workspaces}
               isRunning={Boolean(ui.activeSession?.isRunning)}
               disabled={false}
               submitDisabled={ui.sessionLoading}
@@ -1879,6 +1983,18 @@ export default function App() {
             hasTopOverlay={hasTopOverlayOverPanel}
             cwd={activeCwd}
             workspaceName={selectedWorkspaceName}
+            additionalDirectories={effectiveAdditionalDirs}
+            workspaces={workspaces}
+            activePanelCwd={effectivePanelCwd}
+            onSelectPanelCwd={(nextCwd) => {
+              if (!nextCwd || isSameWorkspacePath(nextCwd, activeCwd)) {
+                setPanelCwdOverride(null);
+              } else {
+                setPanelCwdOverride(nextCwd);
+                void refreshPanelExtraGitStatus(nextCwd);
+              }
+            }}
+            panelGitStatus={panelExtraGitStatus}
             sessionId={activeSessionId}
             sessionTitle={ui.activeSession?.title || ''}
             sessionIsRunning={Boolean(ui.activeSession?.isRunning)}
@@ -1905,7 +2021,11 @@ export default function App() {
             onToggleWide={toggleWorkspacePanelWide}
             onJumpToMessage={(msgId) => void handleJumpToMessage(msgId)}
             onRefreshGitStatus={() => {
-              if (activeCwd) void ui.refreshGitStatus(activeCwd);
+              if (isViewingExtraPanelDir && effectivePanelCwd) {
+                void refreshPanelExtraGitStatus(effectivePanelCwd);
+              } else if (activeCwd) {
+                void ui.refreshGitStatus(activeCwd);
+              }
             }}
             onOpenFile={openFilePreview}
             onPreviewImage={openImagePreview}

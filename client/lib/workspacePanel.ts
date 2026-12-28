@@ -20,6 +20,7 @@ export type LocalPanelSlashAction =
   | { kind: 'theme' }
   | { kind: 'context' }
   | { kind: 'copy' }
+  | { kind: 'add_dir' }
   | { kind: 'plan_mode' }
   | { kind: 'config_select'; configKey: 'model' | 'thought_level'; value?: string }
   | { kind: 'fork'; prompt?: string }
@@ -50,6 +51,7 @@ export function parseLocalPanelSlashCommand(rawInput: string): LocalPanelSlashAc
   if (cmd === 'theme') return { kind: 'theme' };
   if (cmd === 'context') return { kind: 'context' };
   if (cmd === 'copy') return { kind: 'copy' };
+  if (cmd === 'add-dir') return { kind: 'add_dir' };
   if (cmd === 'plan' && !arg) return { kind: 'plan_mode' };
   if (cmd === 'model') return { kind: 'config_select', configKey: 'model', value: arg };
   if (cmd === 'effort') return { kind: 'config_select', configKey: 'thought_level', value: arg };

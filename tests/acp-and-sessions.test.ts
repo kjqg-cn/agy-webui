@@ -34,6 +34,7 @@ import { normalizeWorkspacePath, type ServerConfig } from '../server/config.js';
 import { evaluateCliPermission } from '../server/permission-policy.js';
 import { RunningQuotaRefresher } from '../server/running-quota-refresher.js';
 import { createApiRouter } from '../server/routes.js';
+import { SESSION_DIRS_FILE_NAME, SessionDirsStore } from '../server/session-dirs-store.js';
 import {
   applyAcpSessionUpdate,
   clampToolOutput,
@@ -44,6 +45,7 @@ import {
   readTranscriptTailCheckpoints,
   selectAdaptiveTailMessages,
   SessionManager,
+  SessionOperationError,
 } from '../server/session-manager.js';
 import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from '../server/turn-metrics-store.js';
 import { WorkspaceError, WorkspaceService } from '../server/workspace-service.js';
@@ -11378,6 +11380,1750 @@ test('REVIEW_20261228_04 P2-01: real CliBridge + RunningQuotaRefresher distingui
     }
   } finally {
     t.mock.timers.reset();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4: multi-directory session lifecycle (new/load/resume/fork/routes/trust-revocation/CSRF/capabilities)', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-sess-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const extraDirA = path.join(tmpDir, 'shared-a');
+  const extraDirB = path.join(tmpDir, 'shared-b');
+  const untrustedDir = path.join(tmpDir, 'untrusted');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const dirsStorePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  await fs.mkdir(primaryDir, { recursive: true });
+  await fs.mkdir(extraDirA, { recursive: true });
+  await fs.mkdir(extraDirB, { recursive: true });
+  await fs.mkdir(untrustedDir, { recursive: true });
+  await fs.writeFile(path.join(primaryDir, 'main.ts'), 'export const m = 1;\n', 'utf8');
+  await fs.writeFile(path.join(extraDirA, 'lib.ts'), 'export const l = 2;\n', 'utf8');
+  await fs.writeFile(
+    settingsPath,
+    JSON.stringify({
+      trustedWorkspaces: [primaryDir, extraDirA, extraDirB],
+      permissions: {
+        ask: ['read_file(../*)'],
+        allow: ['read_file(*)'],
+      },
+    }),
+    'utf8'
+  );
+
+  try {
+    const rpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let sessionCaps = { additionalDirectories: true, resume: true, fork: true };
+    let nextSid = 1;
+    let promptGate: (() => void) | null = null;
+    const knownSessions = new Map<string, string>();
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      getStatus: () => ({ connected: true, serverName: 'Fake ACP', version: '1.6.4', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: true, embeddedContext: true }),
+      getSessionCapabilities: () => ({ ...sessionCaps }),
+      async recycle() {},
+      notifyIfConnected() {
+        return true;
+      },
+      async request(method: string, params: Record<string, unknown> = {}) {
+        rpcLog.push({ method, params });
+        if (method === 'session/new') {
+          const sid = `sess-p34-${nextSid++}`;
+          knownSessions.set(sid, String(params.cwd || primaryDir));
+          return {
+            sessionId: sid,
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/list') {
+          return {
+            sessions: Array.from(knownSessions.entries()).map(([sessionId, cwd]) => ({
+              sessionId,
+              cwd,
+              title: 'Multi-dir test',
+              updatedAt: new Date().toISOString(),
+            })),
+          };
+        }
+        if (method === 'session/load') {
+          const sid = String(params.sessionId || '');
+          return {
+            sessionId: sid,
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/resume') {
+          return {
+            sessionId: String(params.sessionId || ''),
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/fork') {
+          const newSid = `sess-p34-fork-${nextSid++}`;
+          knownSessions.set(newSid, String(params.cwd || primaryDir));
+          return {
+            sessionId: newSid,
+            modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/prompt') {
+          await new Promise<void>((resolve) => {
+            promptGate = resolve;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+
+    const config = {
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      applyCliPermissions: true,
+      processPerSession: false,
+      projectRoot: tmpDir,
+    } as unknown as ServerConfig;
+    const workspaces = new WorkspaceService(config);
+    const sessionDirs = new SessionDirsStore({ filePath: dirsStorePath });
+    const manager = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+      sessionDirs,
+      initialMetaWaitMs: 0,
+    });
+
+    const auth = new AuthService('p34-test-token-1234567890', 'off');
+    const fakeCli = {
+      getVersion: async () => '1.6.4',
+      getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+      getCachedUsage: () => null,
+    };
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config,
+        auth,
+        acp: fakeAcp as never,
+        cli: fakeCli as never,
+        workspaces,
+        sessions: manager,
+        snippets: { getSnippets: () => ({ snippets: [], updatedAt: null, isDefault: true }), saveSnippets: () => ({ snippets: [], updatedAt: null, isDefault: false }) } as never,
+        appearance: { getAppearance: () => ({ config: {}, updatedAt: null, isDefault: true }), saveAppearance: () => ({ config: {}, updatedAt: null, isDefault: false }) } as never,
+        bootId: 'boot-p34',
+        webuiVersion: '0.3.4',
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const bearerHeaders = {
+      Authorization: 'Bearer p34-test-token-1234567890',
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      // 1. GET /api/status exposes session capabilities
+      const statusRes = await fetch(`${baseUrl}/api/status`, { headers: bearerHeaders });
+      assert.equal(statusRes.status, 200);
+      const statusBody = (await statusRes.json()) as { capabilities?: { additionalDirectories?: boolean; resume?: boolean; fork?: boolean } };
+      assert.deepEqual(statusBody.capabilities, { additionalDirectories: true, resume: true, fork: true });
+
+      // 2. POST /api/sessions with additionalDirectories passes deduplicated dirs to session/new & persists
+      const createRes = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: bearerHeaders,
+        body: JSON.stringify({ cwd: primaryDir, additionalDirectories: [primaryDir, extraDirA, extraDirA] }),
+      });
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()) as { sessionId: string; additionalDirectories?: string[] };
+      assert.deepEqual(created.additionalDirectories, [extraDirA]);
+      const newRpc = rpcLog.find((r) => r.method === 'session/new');
+      assert.deepEqual(newRpc?.params.additionalDirectories, [extraDirA]);
+      assert.deepEqual(sessionDirs.get(created.sessionId), [extraDirA]);
+
+      // 3. PUT /api/sessions/:id/directories updates live via session/resume and broadcasts delta
+      const wsEvents: ServerWsMessage[] = [];
+      const fakeWs = {
+        readyState: 1,
+        OPEN: 1,
+        send: (raw: string) => {
+          wsEvents.push(JSON.parse(raw) as ServerWsMessage);
+        },
+        on: () => {},
+      } as unknown as WebSocket;
+      manager.registerSocket(fakeWs);
+      await manager.subscribe(fakeWs, created.sessionId, true);
+
+      const updateRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/directories`, {
+        method: 'PUT',
+        headers: bearerHeaders,
+        body: JSON.stringify({ additionalDirectories: [extraDirA, extraDirB] }),
+      });
+      assert.equal(updateRes.status, 200);
+      const updated = (await updateRes.json()) as { additionalDirectories?: string[] };
+      assert.deepEqual(updated.additionalDirectories, [extraDirA, extraDirB]);
+      const resumeRpc = rpcLog.find((r) => r.method === 'session/resume');
+      assert.deepEqual(resumeRpc?.params.additionalDirectories, [extraDirA, extraDirB]);
+      assert.ok(
+        wsEvents.some(
+          (e) =>
+            e.type === 'session_delta' &&
+            e.patch.kind === 'metadata_update' &&
+            Array.isArray(e.patch.additionalDirectories) &&
+            e.patch.additionalDirectories.length === 2
+        )
+      );
+
+      // 4. PUT /api/sessions/:id/directories enforces Cookie CSRF (403 on evil Origin) & untrusted dir (403)
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'p34-test-token-1234567890' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const setCookie = loginRes.headers.get('set-cookie') || '';
+      const cookieHeader = setCookie.split(';')[0];
+      const csrfRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/directories`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookieHeader,
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ additionalDirectories: [] }),
+      });
+      assert.equal(csrfRes.status, 403);
+
+      const untrustedUpdateRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/directories`, {
+        method: 'PUT',
+        headers: bearerHeaders,
+        body: JSON.stringify({ additionalDirectories: [untrustedDir] }),
+      });
+      assert.equal(untrustedUpdateRes.status, 403);
+
+      // 5. GET /api/workspaces/files supports multi-directory search and rejects untrusted extraCwd
+      const searchUrl = new URL(`${baseUrl}/api/workspaces/files`);
+      searchUrl.searchParams.set('cwd', primaryDir);
+      searchUrl.searchParams.append('extraCwd', extraDirA);
+      const multiSearchRes = await fetch(searchUrl, { headers: bearerHeaders });
+      assert.equal(multiSearchRes.status, 200);
+      const multiSearchBody = (await multiSearchRes.json()) as {
+        entries?: Array<{ path: string; cwd?: string }>;
+      };
+      assert.ok(multiSearchBody.entries?.some((e) => e.path === 'main.ts' && e.cwd === primaryDir));
+      assert.ok(multiSearchBody.entries?.some((e) => e.path === 'lib.ts' && e.cwd === extraDirA));
+
+      const badSearchUrl = new URL(`${baseUrl}/api/workspaces/files`);
+      badSearchUrl.searchParams.set('cwd', primaryDir);
+      badSearchUrl.searchParams.append('extraCwd', untrustedDir);
+      const badSearchRes = await fetch(badSearchUrl, { headers: bearerHeaders });
+      assert.equal(badSearchRes.status, 403);
+
+      // 6. Fork inherits parent's additionalDirectories into session/fork & hydrated forked session
+      const forkRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/fork`, {
+        method: 'POST',
+        headers: bearerHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(forkRes.status, 201);
+      const forked = (await forkRes.json()) as { sessionId: string; additionalDirectories?: string[] };
+      assert.deepEqual(forked.additionalDirectories, [extraDirA, extraDirB]);
+      const forkRpc = rpcLog.find((r) => r.method === 'session/fork');
+      assert.deepEqual(forkRpc?.params.additionalDirectories, [extraDirA, extraDirB]);
+
+      // 7. Simulated server restart reloads stored additionalDirectories onto session/load
+      const reloadedStore = new SessionDirsStore({ filePath: dirsStorePath });
+      const manager2 = new SessionManager(fakeAcp as never, workspaces, {
+        agySettingsPath: settingsPath,
+        applyCliPermissions: true,
+        sessionDirs: reloadedStore,
+        initialMetaWaitMs: 0,
+      });
+      rpcLog.length = 0;
+      const reloadedSnap = await manager2.loadOrGetSession(created.sessionId, primaryDir, false);
+      assert.deepEqual(reloadedSnap.additionalDirectories, [extraDirA, extraDirB]);
+      const reloadRpc = rpcLog.find((r) => r.method === 'session/load');
+      assert.deepEqual(reloadRpc?.params.additionalDirectories, [extraDirA, extraDirB]);
+
+      // 8. Permission auto-allow covers attached extraDirA, and revoking extraDirA from trustedWorkspaces
+      // immediately fails closed on permission checks AND tightens ACP on next prompt
+      let permOutcome: unknown = null;
+      fakeAcp.emit('serverRequest', {
+        id: 'perm-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId: created.sessionId,
+          toolCall: {
+            toolCallId: 'tc-1',
+            name: 'read_file',
+            kind: 'read',
+            rawInput: { Path: path.join(extraDirA, 'lib.ts') },
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+        respond: (res: unknown) => {
+          permOutcome = res;
+        },
+        reject: () => {},
+      });
+      assert.deepEqual(permOutcome, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+      // Revoke extraDirA from trustedWorkspaces
+      await fs.writeFile(
+        settingsPath,
+        JSON.stringify({
+          trustedWorkspaces: [primaryDir, extraDirB],
+          permissions: {
+            ask: ['read_file(../*)'],
+            allow: ['read_file(*)'],
+          },
+        }),
+        'utf8'
+      );
+
+      let revokedPermOutcome: unknown = null;
+      fakeAcp.emit('serverRequest', {
+        id: 'perm-2',
+        method: 'session/request_permission',
+        params: {
+          sessionId: created.sessionId,
+          toolCall: {
+            toolCallId: 'tc-2',
+            name: 'read_file',
+            kind: 'read',
+            rawInput: { Path: path.join(extraDirA, 'lib.ts') },
+          },
+          options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+        },
+        respond: (res: unknown) => {
+          revokedPermOutcome = res;
+        },
+        reject: () => {},
+      });
+      // Must NOT auto-allow after revocation (queued for manual approval instead)
+      assert.equal(revokedPermOutcome, null);
+
+      // Running prompt rejects concurrent directory updates (409) and tightens revoked dirs via session/resume
+      rpcLog.length = 0;
+      const promptRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/prompt`, {
+        method: 'POST',
+        headers: bearerHeaders,
+        body: JSON.stringify({ text: 'hello' }),
+      });
+      assert.equal(promptRes.status, 202);
+      assert.ok(
+        rpcLog.some(
+          (r) =>
+            r.method === 'session/resume' &&
+            Array.isArray(r.params.additionalDirectories) &&
+            r.params.additionalDirectories.length === 1 &&
+            r.params.additionalDirectories[0] === extraDirB
+        ),
+        'Prompt start must tighten ACP additionalDirectories when a directory was revoked from trustedWorkspaces'
+      );
+
+      const busyRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/directories`, {
+        method: 'PUT',
+        headers: bearerHeaders,
+        body: JSON.stringify({ additionalDirectories: [] }),
+      });
+      assert.equal(busyRes.status, 409);
+
+      if (promptGate) (promptGate as () => void)();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // 9. Older CLI without additionalDirectories capability returns 501 cleanly
+      sessionCaps = { additionalDirectories: false, resume: true, fork: true };
+      const unsupportedRes = await fetch(`${baseUrl}/api/sessions/${created.sessionId}/directories`, {
+        method: 'PUT',
+        headers: bearerHeaders,
+        body: JSON.stringify({ additionalDirectories: [] }),
+      });
+      assert.equal(unsupportedRes.status, 501);
+
+      // 10. Client delta reducer updates and clears additionalDirectories cleanly
+      const baseSnap: ClientSessionSnapshot = {
+        sessionId: created.sessionId,
+        cwd: primaryDir,
+        additionalDirectories: [extraDirA],
+        title: 'Test',
+        isRunning: false,
+        usage: null,
+        configOptions: [],
+        modes: null,
+        availableCommands: [],
+        messages: [],
+        pendingPermissions: [],
+        pendingElicitations: [],
+      };
+      const deltaAdded = applySessionDelta(baseSnap, {
+        kind: 'metadata_update',
+        additionalDirectories: [extraDirA, extraDirB],
+      });
+      assert.deepEqual(deltaAdded.additionalDirectories, [extraDirA, extraDirB]);
+      const deltaCleared = applySessionDelta(deltaAdded, {
+        kind: 'metadata_update',
+        additionalDirectories: [],
+      });
+      assert.deepEqual(deltaCleared.additionalDirectories, []);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (P1-01, P1-02): mid-turn revocation blocks stale steering, syncs on next idle turn with retry, and createSession idempotency separates changed dirs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-p1-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const alphaDir = path.join(tmpDir, 'alpha');
+  const betaDir = path.join(tmpDir, 'beta');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const dirsStorePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  await fs.mkdir(primaryDir, { recursive: true });
+  await fs.mkdir(alphaDir, { recursive: true });
+  await fs.mkdir(betaDir, { recursive: true });
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }), 'utf8');
+
+  try {
+    const config = {
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig;
+    const workspaces = new WorkspaceService(config);
+    const sessionDirs = new SessionDirsStore({ filePath: dirsStorePath });
+
+    let nextSid = 1;
+    const rpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let failNextResume = false;
+    let promptGate: (() => void) | null = null;
+    let holdPrompts = false;
+    let sessionCaps = { additionalDirectories: true, resume: true, fork: true };
+
+    const emitter = new EventEmitter();
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.6.4', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: false, embeddedContext: true }),
+      getSessionCapabilities: () => ({ ...sessionCaps }),
+      async request(method: string, params: Record<string, unknown>) {
+        rpcLog.push({ method, params: structuredClone(params) });
+        if (method === 'session/new') {
+          const sid = `10000000-0000-4000-8000-00000000000${nextSid++}`;
+          return { sessionId: sid, configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+        }
+        if (method === 'session/resume') {
+          if (failNextResume) {
+            failNextResume = false;
+            throw new Error('ACP transient resume failure');
+          }
+          return { sessionId: params.sessionId };
+        }
+        if (method === 'session/load') {
+          return { sessionId: params.sessionId, configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+        }
+        if (method === 'session/prompt') {
+          if (holdPrompts) {
+            await new Promise<void>((resolve) => {
+              promptGate = resolve;
+            });
+          }
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      async notify() {},
+      notifyIfConnected: () => true,
+      async recycle() {},
+    });
+
+    const mgr = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      sessionDirs,
+      initialMetaWaitMs: 0,
+    });
+
+    // --- P1-02: createSession idempotency distinguishes unchanged vs cleared vs swapped dirs ---
+    const s1 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] }, 'req-idem-1');
+    const s1Retry = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] }, 'req-idem-1');
+    assert.equal(s1Retry.sessionId, s1.sessionId, 'same clientRequestId + same dirs must stay idempotent');
+    assert.equal(rpcLog.filter((r) => r.method === 'session/new').length, 1);
+
+    const s2Empty = await mgr.createSession(primaryDir, { additionalDirectories: [] }, 'req-idem-1');
+    assert.notEqual(s2Empty.sessionId, s1.sessionId, 'removing draft dirs must not reuse session mounted with alpha');
+    assert.equal(s2Empty.additionalDirectories, undefined);
+
+    const s3Beta = await mgr.createSession(primaryDir, { additionalDirectories: [betaDir] }, 'req-idem-1');
+    assert.notEqual(s3Beta.sessionId, s1.sessionId);
+    assert.notEqual(s3Beta.sessionId, s2Empty.sessionId);
+    assert.deepEqual(s3Beta.additionalDirectories, [betaDir]);
+
+    // --- P1-01: mid-turn revocation blocks steering, fails closed on resume error, syncs on retry ---
+    rpcLog.length = 0;
+    holdPrompts = true;
+    const turn1 = await mgr.acceptAndStartPrompt(s1.sessionId, 'turn-1');
+    assert.equal(rpcLog.filter((r) => r.method === 'session/prompt').length, 1);
+
+    // Revoke alpha from trustedWorkspaces while turn-1 is still running
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, betaDir] }), 'utf8');
+
+    // Attempt mid-turn steering -> MUST be rejected 409 without issuing session/prompt
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt(s1.sessionId, 'steer-while-revoked'),
+      (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409
+    );
+    assert.equal(rpcLog.filter((r) => r.method === 'session/prompt').length, 1);
+    assert.equal(mgr.getCachedSnapshot(s1.sessionId)?.additionalDirectories, undefined);
+    assert.deepEqual(sessionDirs.get(s1.sessionId), []);
+
+    // Finish turn-1 so session becomes idle
+    holdPrompts = false;
+    (promptGate as (() => void) | null)?.();
+    await turn1.completion;
+
+    // First idle turn after revocation: fail session/resume once -> MUST block prompt & keep pending sync
+    failNextResume = true;
+    await assert.rejects(() => mgr.acceptAndStartPrompt(s1.sessionId, 'turn-2-fail-sync'), /transient resume failure/);
+    assert.equal(
+      rpcLog.filter((r) => r.method === 'session/resume').length,
+      1,
+      'idle turn after mid-turn revocation must attempt session/resume([])'
+    );
+    assert.equal(
+      rpcLog.filter((r) => r.method === 'session/prompt').length,
+      1,
+      'failed directory shrink must block dispatching session/prompt'
+    );
+
+    // Retry idle turn: session/resume([]) now succeeds -> prompt proceeds AFTER resume([])
+    const turn2 = await mgr.acceptAndStartPrompt(s1.sessionId, 'turn-2-retry');
+    await turn2.completion;
+    const postRevokeMethods = rpcLog.map((r) => r.method);
+    assert.deepEqual(postRevokeMethods, ['session/prompt', 'session/resume', 'session/resume', 'session/prompt']);
+    assert.deepEqual(rpcLog[2].params.additionalDirectories, []);
+
+    // Fallback when ACP lacks `resume`: revoking beta triggers session/close + session/load without beta before prompt
+    rpcLog.length = 0;
+    sessionCaps = { additionalDirectories: true, resume: false, fork: true };
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir] }), 'utf8');
+    const turnBeta = await mgr.acceptAndStartPrompt(s3Beta.sessionId, 'turn-after-beta-revoke');
+    await turnBeta.completion;
+    const betaMethods = rpcLog.map((r) => r.method);
+    assert.deepEqual(betaMethods, ['session/close', 'session/load', 'session/prompt']);
+    assert.equal(rpcLog[1].params.additionalDirectories, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (P2-01, P2-02, P2-03, P2-05, P3-01): serialized dir/prompt ordering, ACP restart mode restore, legacy capability isolation, versioning, and acp_status capabilities', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-p2-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const alphaDir = path.join(tmpDir, 'alpha');
+  const betaDir = path.join(tmpDir, 'beta');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const dirsStorePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  await fs.mkdir(primaryDir, { recursive: true });
+  await fs.mkdir(alphaDir, { recursive: true });
+  await fs.mkdir(betaDir, { recursive: true });
+  await fs.writeFile(
+    settingsPath,
+    JSON.stringify({
+      trustedWorkspaces: [primaryDir, alphaDir, betaDir],
+      permissions: { ask: ['read_file(../*)'], allow: ['read_file(*)'] },
+    }),
+    'utf8'
+  );
+
+  try {
+    const config = {
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig;
+    const workspaces = new WorkspaceService(config);
+    const sessionDirs = new SessionDirsStore({ filePath: dirsStorePath });
+
+    let nextSid = 1;
+    let sessionCaps = { additionalDirectories: true, resume: true, fork: true };
+    const timeline: string[] = [];
+    const rpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let resumeGate: (() => void) | null = null;
+    let pauseNextResume = false;
+    let promptResolvers: Array<() => void> = [];
+    let holdPrompts = false;
+    let loadReturnsMode = 'default';
+    let resumeReturnsMode: string | null = null;
+    let rejectSetMode = false;
+
+    const availableModes = [
+      { id: 'default', name: 'Default' },
+      { id: 'plan', name: 'Plan' },
+    ];
+
+    const emitter = new EventEmitter();
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.6.4', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: false, embeddedContext: true }),
+      getSessionCapabilities: () => ({ ...sessionCaps }),
+      async request(method: string, params: Record<string, unknown>) {
+        rpcLog.push({ method, params: structuredClone(params) });
+        if (method === 'session/new') {
+          return {
+            sessionId: `20000000-0000-4000-8000-00000000000${nextSid++}`,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes },
+          };
+        }
+        if (method === 'session/fork') {
+          return {
+            sessionId: `20000000-0000-4000-8000-00000000000${nextSid++}`,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes },
+          };
+        }
+        if (method === 'session/load') {
+          timeline.push(`load:${JSON.stringify(params.additionalDirectories ?? null)}`);
+          return {
+            sessionId: params.sessionId,
+            configOptions: [],
+            modes: { currentModeId: loadReturnsMode, availableModes },
+          };
+        }
+        if (method === 'session/resume') {
+          const dirsTag = JSON.stringify(params.additionalDirectories ?? null);
+          timeline.push(`resume-start:${dirsTag}`);
+          if (pauseNextResume) {
+            pauseNextResume = false;
+            await new Promise<void>((resolve) => {
+              resumeGate = resolve;
+            });
+          }
+          timeline.push(`resume-end:${dirsTag}`);
+          return {
+            sessionId: params.sessionId,
+            ...(resumeReturnsMode ? { modes: { currentModeId: resumeReturnsMode, availableModes } } : {}),
+          };
+        }
+        if (method === 'session/set_mode') {
+          timeline.push(`set_mode:${String(params.modeId)}`);
+          if (rejectSetMode) {
+            throw new Error('ACP rejected mode change');
+          }
+          return {};
+        }
+        if (method === 'session/prompt') {
+          const text = ((params.prompt as Array<{ text?: string }>) || [])[0]?.text || '';
+          timeline.push(`prompt:${text}`);
+          if (holdPrompts) {
+            await new Promise<void>((resolve) => {
+              promptResolvers.push(resolve);
+            });
+          }
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      async notify() {},
+      notifyIfConnected: () => true,
+      async recycle() {},
+    });
+
+    const mgr = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+      sessionDirs,
+      initialMetaWaitMs: 0,
+    });
+
+    const wsEvents: ServerWsMessage[] = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send: (raw: string) => wsEvents.push(JSON.parse(raw) as ServerWsMessage),
+      on: () => {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(fakeWs);
+
+    // --- P3-01: acp_status broadcast includes capabilities ---
+    emitter.emit('status', {
+      connected: true,
+      version: '1.6.4',
+      capabilities: { additionalDirectories: true, resume: true, fork: true },
+    });
+    const statusEvt = wsEvents.find((e) => e.type === 'acp_status');
+    assert.ok(statusEvt && statusEvt.type === 'acp_status');
+    assert.deepEqual(statusEvt.capabilities, { additionalDirectories: true, resume: true, fork: true });
+
+    // --- P2-01 (Case A): concurrent prompts during paused auto-shrink wait until resume([]) finishes ---
+    const sA = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    await mgr.subscribe(fakeWs, sA.sessionId, true);
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({
+        trustedWorkspaces: [primaryDir, betaDir],
+        permissions: { ask: ['read_file(../*)'], allow: ['read_file(*)'] },
+      }),
+      'utf8'
+    );
+    timeline.length = 0;
+    pauseNextResume = true;
+    holdPrompts = true;
+    const p1Promise = mgr.acceptAndStartPrompt(sA.sessionId, 'p1');
+    const p2Promise = mgr.acceptAndStartPrompt(sA.sessionId, 'p2');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(
+      timeline,
+      ['resume-start:[]'],
+      'second concurrent prompt must NOT bypass paused auto-shrink session/resume([])'
+    );
+    (resumeGate as (() => void) | null)?.();
+    const [p1, p2] = await Promise.all([p1Promise, p2Promise]);
+    assert.deepEqual(timeline, ['resume-start:[]', 'resume-end:[]', 'prompt:p1', 'prompt:p2']);
+    for (const r of promptResolvers) r();
+    promptResolvers = [];
+    await Promise.all([p1.completion, p2.completion]);
+
+    // --- P2-01 (Case B): paused PUT1 -> queued prompt -> queued PUT2 must NOT overlap PUT2 with prompt ---
+    timeline.length = 0;
+    pauseNextResume = true;
+    holdPrompts = true;
+    const put1Promise = mgr.setSessionAdditionalDirectories(sA.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 15));
+    const promptAfterPut1Promise = mgr.acceptAndStartPrompt(sA.sessionId, 'after-put1');
+    const put2Promise = mgr.setSessionAdditionalDirectories(sA.sessionId, []);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(timeline, [`resume-start:${JSON.stringify([betaDir])}`]);
+
+    (resumeGate as (() => void) | null)?.();
+    const put1Snap = await put1Promise;
+    const startedAfterPut1 = await promptAfterPut1Promise;
+    await assert.rejects(
+      () => put2Promise,
+      (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409
+    );
+    assert.deepEqual(
+      timeline,
+      [
+        `resume-start:${JSON.stringify([betaDir])}`,
+        `resume-end:${JSON.stringify([betaDir])}`,
+        'prompt:after-put1',
+      ],
+      'PUT2 queued behind prompt must reject 409 instead of calling session/resume while prompt is running'
+    );
+
+    // Normal mid-turn steering when dirs are unchanged still dispatches while turn is running
+    const steerDuringRunning = await mgr.acceptAndStartPrompt(sA.sessionId, 'steer-ok');
+    assert.equal(timeline[timeline.length - 1], 'prompt:steer-ok');
+    for (const r of promptResolvers) r();
+    promptResolvers = [];
+    await Promise.all([startedAfterPut1.completion, steerDuringRunning.completion]);
+
+    // --- P2-05: monotonic additionalDirectoriesVersion across PUT add / clear ---
+    const putClearSnap = await mgr.setSessionAdditionalDirectories(sA.sessionId, []);
+    assert.equal(putClearSnap.additionalDirectories, undefined);
+    assert.ok(
+      typeof putClearSnap.additionalDirectoriesVersion === 'number' &&
+        typeof put1Snap.additionalDirectoriesVersion === 'number' &&
+        putClearSnap.additionalDirectoriesVersion > put1Snap.additionalDirectoriesVersion
+    );
+    const dirDeltas = wsEvents.filter(
+      (e): e is Extract<ServerWsMessage, { type: 'session_delta' }> =>
+        e.type === 'session_delta' &&
+        e.sessionId === sA.sessionId &&
+        e.patch.kind === 'metadata_update' &&
+        e.patch.additionalDirectories !== undefined
+    );
+    assert.ok(dirDeltas.length >= 2);
+    const lastDirPatch = dirDeltas[dirDeltas.length - 1].patch;
+    const lastDeltaVer =
+      lastDirPatch.kind === 'metadata_update'
+        ? lastDirPatch.additionalDirectoriesVersion
+        : undefined;
+    assert.equal(lastDeltaVer, putClearSnap.additionalDirectoriesVersion);
+
+    // --- P2-02: ACP restart + PUT /directories runs ensureSessionLoadedInAcp & reconciles resume mode ---
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({
+        trustedWorkspaces: [primaryDir, alphaDir, betaDir],
+        permissions: { ask: ['read_file(../*)'], allow: ['read_file(*)'] },
+      }),
+      'utf8'
+    );
+    holdPrompts = false;
+    await mgr.setMode(sA.sessionId, 'plan');
+    assert.equal(mgr.getCachedSnapshot(sA.sessionId)?.modes?.currentModeId, 'plan');
+
+    // Simulate ACP process restart where both load and resume return 'default'
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    loadReturnsMode = 'default';
+    resumeReturnsMode = 'default';
+    rejectSetMode = false;
+    timeline.length = 0;
+
+    const afterRestartPut = await mgr.setSessionAdditionalDirectories(sA.sessionId, [alphaDir]);
+    assert.equal(afterRestartPut.modes?.currentModeId, 'plan');
+    assert.equal(timeline[0], 'load:null', 'cold PUT after ACP restart must rehydrate via session/load first');
+    assert.ok(timeline.includes(`resume-start:${JSON.stringify([alphaDir])}`));
+    assert.ok(timeline.includes('set_mode:plan'), 'mode drift to default on cold load/resume must restore plan');
+
+    // Now simulate restart where set_mode('plan') FAILS -> snapshot must reflect 'default' and strict preferredMode:'plan' must fail closed
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    rejectSetMode = true;
+    timeline.length = 0;
+    const afterFailedRestorePut = await mgr.setSessionAdditionalDirectories(sA.sessionId, [betaDir]);
+    assert.equal(
+      afterFailedRestorePut.modes?.currentModeId,
+      'default',
+      'when ACP returns default and set_mode fails, snapshot must NOT lie that plan is active'
+    );
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt(sA.sessionId, 'strict-plan-check', [], [], undefined, undefined, undefined, 'plan'),
+      /ACP rejected mode change/
+    );
+    assert.ok(
+      !timeline.some((t) => t.startsWith('prompt:')),
+      'preferredMode:plan must stop sending when ACP cannot confirm plan mode'
+    );
+
+    // --- P2-03: legacy ACP (additionalDirectories: false) keeps snapshot, permissions, and default fork empty while preserving SessionDirsStore ---
+    rejectSetMode = false;
+    resumeReturnsMode = null;
+    sessionDirs.set(sA.sessionId, [alphaDir]);
+    sessionCaps = { additionalDirectories: false, resume: true, fork: true };
+    emitter.removeAllListeners();
+    const legacyMgr = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+      sessionDirs,
+      initialMetaWaitMs: 0,
+    });
+    rpcLog.length = 0;
+    const legacySnap = await legacyMgr.loadOrGetSession(sA.sessionId, primaryDir, false);
+    assert.equal(legacySnap.additionalDirectories, undefined, 'legacy ACP snapshot must not claim unmounted dirs');
+    const legacyLoadRpc = rpcLog.find((r) => r.method === 'session/load');
+    assert.equal(legacyLoadRpc?.params.additionalDirectories, undefined);
+    // Stored preference must remain intact on disk for future upgrade
+    assert.deepEqual(sessionDirs.get(sA.sessionId), [alphaDir]);
+
+    // Permission check on alphaDir must NOT auto-allow on legacy ACP
+    let legacyPermOutcome: unknown = null;
+    fakeAcp.emit('serverRequest', {
+      id: 'legacy-perm-1',
+      method: 'session/request_permission',
+      params: {
+        sessionId: sA.sessionId,
+        toolCall: {
+          toolCallId: 'tc-legacy-1',
+          name: 'read_file',
+          kind: 'read',
+          rawInput: { Path: path.join(alphaDir, 'secret.ts') },
+        },
+        options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+      },
+      respond: (res: unknown) => {
+        legacyPermOutcome = res;
+      },
+      reject: () => {},
+    });
+    assert.equal(legacyPermOutcome, null, 'legacy ACP must not auto-allow unmounted additionalDirectories');
+    const queuedLegacyPerm = legacyMgr
+      .getAllPendingInteractions()
+      .permissions.find((p) => p.sessionId === sA.sessionId);
+    assert.ok(queuedLegacyPerm, 'unmounted dir permission must be queued for manual approval');
+    assert.equal(legacyMgr.respondPermission(sA.sessionId, queuedLegacyPerm.requestId, 'cancelled'), true);
+
+    // Default inherited fork on legacy ACP omits additionalDirectories and stays empty
+    rpcLog.length = 0;
+    const legacyFork = await legacyMgr.forkSession(sA.sessionId, {});
+    assert.equal(legacyFork.additionalDirectories, undefined);
+    const legacyForkRpc = rpcLog.find((r) => r.method === 'session/fork');
+    assert.equal(legacyForkRpc?.params.additionalDirectories, undefined);
+
+    // Restoring capability and reloading restores the preserved [alphaDir] from SessionDirsStore
+    sessionCaps = { additionalDirectories: true, resume: true, fork: true };
+    rpcLog.length = 0;
+    const upgradedSnap = await legacyMgr.loadOrGetSession(sA.sessionId, primaryDir, true);
+    assert.deepEqual(upgradedSnap.additionalDirectories, [alphaDir]);
+    const upgradedLoadRpc = rpcLog.find((r) => r.method === 'session/load');
+    assert.deepEqual(upgradedLoadRpc?.params.additionalDirectories, [alphaDir]);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (R07 P1-01, P2-02, new P2-01 & P2-02): mid-load/mid-resume revocation convergence, omitted-modes cold confirm, closeSession queue invalidation, and auto-shrink busy guard', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-r07-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const alphaDir = path.join(tmpDir, 'alpha');
+  const betaDir = path.join(tmpDir, 'beta');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const dirsStorePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  await fs.mkdir(primaryDir, { recursive: true });
+  await fs.mkdir(alphaDir, { recursive: true });
+  await fs.mkdir(betaDir, { recursive: true });
+  await fs.writeFile(
+    settingsPath,
+    JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+    'utf8'
+  );
+
+  try {
+    const workspaces = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+    const sessionDirs = new SessionDirsStore({ filePath: dirsStorePath });
+
+    let nextSid = 1;
+    const timeline: string[] = [];
+    let recycleCount = 0;
+    let omitLoadModes = false;
+    let omitResumeModes = false;
+    let rejectSetMode = false;
+    let failNextResume = false;
+    let pauseNextLoad = false;
+    let pauseNextResume = false;
+    let loadGate: (() => void) | null = null;
+    let resumeGate: (() => void) | null = null;
+    const createdCwdBySid = new Map<string, string>();
+    const availableModes = [
+      { id: 'default', name: 'Default' },
+      { id: 'plan', name: 'Plan' },
+    ];
+
+    const emitter = new EventEmitter();
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.6.4', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: false, embeddedContext: true }),
+      getSessionCapabilities: () => ({ additionalDirectories: true, resume: true, fork: true }),
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          timeline.push('list');
+          return {
+            sessions: Array.from(createdCwdBySid.entries()).map(([sessionId, cwd]) => ({
+              sessionId,
+              cwd,
+              title: 'Test',
+              updatedAt: new Date().toISOString(),
+            })),
+          };
+        }
+        if (method === 'session/new') {
+          const sid = `30000000-0000-4000-8000-00000000000${nextSid++}`;
+          createdCwdBySid.set(sid, String(params.cwd || primaryDir));
+          return {
+            sessionId: sid,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes },
+          };
+        }
+        if (method === 'session/load') {
+          const tag = JSON.stringify(params.additionalDirectories ?? null);
+          timeline.push(`load-start:${tag}`);
+          if (pauseNextLoad) {
+            pauseNextLoad = false;
+            await new Promise<void>((resolve) => {
+              loadGate = resolve;
+            });
+          }
+          timeline.push(`load-end:${tag}`);
+          return {
+            sessionId: params.sessionId,
+            configOptions: [],
+            ...(omitLoadModes ? {} : { modes: { currentModeId: 'default', availableModes } }),
+          };
+        }
+        if (method === 'session/resume') {
+          const tag = JSON.stringify(params.additionalDirectories ?? null);
+          timeline.push(`resume-start:${tag}`);
+          if (pauseNextResume) {
+            pauseNextResume = false;
+            await new Promise<void>((resolve) => {
+              resumeGate = resolve;
+            });
+          }
+          if (failNextResume) {
+            failNextResume = false;
+            timeline.push(`resume-fail:${tag}`);
+            throw new Error('ACP resume failed');
+          }
+          timeline.push(`resume-end:${tag}`);
+          return {
+            sessionId: params.sessionId,
+            ...(omitResumeModes ? {} : { modes: { currentModeId: 'default', availableModes } }),
+          };
+        }
+        if (method === 'session/set_mode') {
+          timeline.push(`set_mode:${String(params.modeId)}`);
+          if (rejectSetMode) {
+            throw new Error('set_mode rejected');
+          }
+          return {};
+        }
+        if (method === 'session/prompt') {
+          const text = ((params.prompt as Array<{ text?: string }>) || [])[0]?.text || '';
+          timeline.push(`prompt:${text}`);
+          return { stopReason: 'end_turn' };
+        }
+        if (method === 'session/close') {
+          timeline.push(`close:${String(params.sessionId)}`);
+          return {};
+        }
+        return {};
+      },
+      async notify() {},
+      notifyIfConnected: () => true,
+      async recycle() {
+        recycleCount += 1;
+      },
+    });
+
+    const mgr = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      sessionDirs,
+      initialMetaWaitMs: 0,
+    });
+
+    const wsEvents: ServerWsMessage[] = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send: (raw: string) => wsEvents.push(JSON.parse(raw) as ServerWsMessage),
+      on: () => {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(fakeWs);
+
+    // -------------------------------------------------------------------------
+    // 1. R06 P1-01 Case A: revoke alpha DURING paused session/load([alpha])
+    // -------------------------------------------------------------------------
+    const s1 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    timeline.length = 0;
+    pauseNextLoad = true;
+    const pLoadRevoke = mgr.acceptAndStartPrompt(s1.sessionId, 'after-mid-load-revoke');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(timeline, [`load-start:${JSON.stringify([alphaDir])}`]);
+
+    // Revoke alpha while session/load([alpha]) is waiting!
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, betaDir] }), 'utf8');
+    (loadGate as (() => void) | null)?.();
+    const res1 = await pLoadRevoke;
+    await res1.completion;
+    assert.deepEqual(
+      timeline,
+      [
+        `load-start:${JSON.stringify([alphaDir])}`,
+        `load-end:${JSON.stringify([alphaDir])}`,
+        'resume-start:[]',
+        'resume-end:[]',
+        'prompt:after-mid-load-revoke',
+      ],
+      'revocation during session/load must trigger resume([]) BEFORE prompt'
+    );
+    assert.deepEqual(sessionDirs.get(s1.sessionId), []);
+
+    // If post-load tightening resume([]) fails, prompt MUST fail closed with ZERO local user message added
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    const s1Fail = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    timeline.length = 0;
+    pauseNextLoad = true;
+    failNextResume = true;
+    const pLoadFail = mgr.acceptAndStartPrompt(s1Fail.sessionId, 'should-not-write-msg');
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, betaDir] }), 'utf8');
+    (loadGate as (() => void) | null)?.();
+    await assert.rejects(() => pLoadFail, /ACP resume failed/);
+    assert.equal(mgr.getCachedSnapshot(s1Fail.sessionId)?.messages.length, 0);
+    assert.ok(!timeline.some((t) => t.startsWith('prompt:')));
+
+    // -------------------------------------------------------------------------
+    // 2. R06 P1-01 Case B: revoke beta DURING paused session/resume([beta])
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    const s2 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir, betaDir] });
+    // Revoke alpha first so prompt starts resume([beta])
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, betaDir] }), 'utf8');
+    timeline.length = 0;
+    pauseNextResume = true;
+    const pResumeRevoke = mgr.acceptAndStartPrompt(s2.sessionId, 'after-mid-resume-revoke');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(timeline, [`resume-start:${JSON.stringify([betaDir])}`]);
+
+    // R07 P2-02 check: during paused auto-shrink resume, hasAnyActiveWork() MUST be true,
+    // real UpdateService.startCliUpdate() MUST reject 409, and other session forceReload must NOT recycle ACP
+    assert.equal(mgr.hasAnyActiveWork(), true, 'hasAnyActiveWork must be true during auto-shrink resume');
+    const { UpdateError, UpdateService } = await import('../server/update-service.js');
+    const updateSvc = new UpdateService(
+      {
+        projectRoot: tmpDir,
+        agyBin: 'agy',
+        selfUpdateEnabled: false,
+        selfUpdateRestartMode: 'exit',
+        childEnv: process.env,
+      } as unknown as ServerConfig,
+      fakeAcp as never,
+      { getVersion: async () => '1.6.4' } as never,
+      mgr
+    );
+    await assert.rejects(
+      () => updateSvc.startCliUpdate(),
+      (err: unknown) => err instanceof UpdateError && err.statusCode === 409
+    );
+    const sOther = await mgr.createSession(primaryDir);
+    const prevRecycleCount = recycleCount;
+    await mgr.loadOrGetSession(sOther.sessionId, primaryDir, true);
+    assert.equal(recycleCount, prevRecycleCount, 'other session forceReload must NOT recycle ACP while auto-shrink is active');
+
+    // Now revoke beta while resume([beta]) is STILL waiting!
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir] }), 'utf8');
+    (resumeGate as (() => void) | null)?.();
+    const res2 = await pResumeRevoke;
+    await res2.completion;
+    const s2Timeline = timeline.filter(
+      (entry) =>
+        entry.startsWith('resume-') || entry.startsWith('prompt:')
+    );
+    assert.deepEqual(
+      s2Timeline,
+      [
+        `resume-start:${JSON.stringify([betaDir])}`,
+        `resume-end:${JSON.stringify([betaDir])}`,
+        'resume-start:[]',
+        'resume-end:[]',
+        'prompt:after-mid-resume-revoke',
+      ],
+      'revocation during resume([beta]) must tighten to [] BEFORE prompt'
+    );
+    assert.deepEqual(sessionDirs.get(s2.sessionId), []);
+    assert.equal(mgr.hasAnyActiveWork(), false, 'hasAnyActiveWork must release cleanly after turn finishes');
+
+    // -------------------------------------------------------------------------
+    // 3. R06 P1-01 Case C: cold PUT([beta]) where beta is revoked during session/load OR during session/resume
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    const s3 = await mgr.createSession(primaryDir);
+    await mgr.subscribe(fakeWs, s3.sessionId, true);
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    timeline.length = 0;
+    wsEvents.length = 0;
+    pauseNextLoad = true;
+    const coldPut = mgr.setSessionAdditionalDirectories(s3.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir] }), 'utf8');
+    (loadGate as (() => void) | null)?.();
+    await assert.rejects(() => coldPut, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.ok(!timeline.some((t) => t.startsWith('resume-')), 'cold PUT must NOT call session/resume([beta]) after beta was revoked during load');
+    assert.deepEqual(sessionDirs.get(s3.sessionId), []);
+    assert.ok(
+      !wsEvents.some(
+        (e) =>
+          e.type === 'session_delta' &&
+          e.patch.kind === 'metadata_update' &&
+          e.patch.additionalDirectories?.includes(betaDir)
+      ),
+      'revoked beta must never be broadcast'
+    );
+
+    // Warm PUT([beta]) where beta is revoked DURING session/resume([beta])
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    timeline.length = 0;
+    wsEvents.length = 0;
+    pauseNextResume = true;
+    const warmPut = mgr.setSessionAdditionalDirectories(s3.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir] }), 'utf8');
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => warmPut, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.deepEqual(sessionDirs.get(s3.sessionId), []);
+    assert.ok(
+      !wsEvents.some(
+        (e) =>
+          e.type === 'session_delta' &&
+          e.patch.kind === 'metadata_update' &&
+          e.patch.additionalDirectories?.includes(betaDir)
+      ),
+      'beta revoked during resume must never be broadcast or persisted'
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. R06 P2-02: cold recovery where BOTH load and resume OMIT optional modes
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    const sMode = await mgr.createSession(primaryDir);
+    await mgr.setMode(sMode.sessionId, 'plan');
+    assert.equal(mgr.getCachedSnapshot(sMode.sessionId)?.modes?.currentModeId, 'plan');
+
+    // Case 4a: new ACP omits modes on load & resume, accepts set_mode('plan')
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    omitLoadModes = true;
+    omitResumeModes = true;
+    rejectSetMode = false;
+    timeline.length = 0;
+    await mgr.setSessionAdditionalDirectories(sMode.sessionId, [alphaDir]);
+    const strictTurnOk = await mgr.acceptAndStartPrompt(
+      sMode.sessionId,
+      'strict-plan-omitted-modes-ok',
+      [],
+      [],
+      undefined,
+      undefined,
+      undefined,
+      'plan'
+    );
+    await strictTurnOk.completion;
+    assert.ok(
+      timeline.includes('set_mode:plan'),
+      'cold load/resume omitting modes MUST explicitly confirm plan via session/set_mode before prompt'
+    );
+    assert.ok(
+      timeline.indexOf('set_mode:plan') < timeline.indexOf('prompt:strict-plan-omitted-modes-ok'),
+      'session/set_mode(plan) must occur BEFORE prompt'
+    );
+
+    // Case 4b: new ACP omits modes on load & resume AND rejects set_mode('plan') -> strict prompt MUST fail closed!
+    emitter.emit('status', { connected: false, version: '1.6.4' });
+    rejectSetMode = true;
+    timeline.length = 0;
+    await mgr.setSessionAdditionalDirectories(sMode.sessionId, [betaDir]);
+    const msgCountBeforeStrict = mgr.getCachedSnapshot(sMode.sessionId)?.messages.length ?? 0;
+    await assert.rejects(
+      () =>
+        mgr.acceptAndStartPrompt(
+          sMode.sessionId,
+          'strict-plan-must-block',
+          [],
+          [],
+          undefined,
+          undefined,
+          undefined,
+          'plan'
+        ),
+      /set_mode rejected/
+    );
+    assert.ok(!timeline.some((t) => t.startsWith('prompt:')), 'unconfirmed plan mode must NOT dispatch prompt');
+    assert.equal(
+      mgr.getCachedSnapshot(sMode.sessionId)?.messages.length,
+      msgCountBeforeStrict,
+      'rejected strict-mode prompt must not write a local user message'
+    );
+
+    omitLoadModes = false;
+    omitResumeModes = false;
+    rejectSetMode = false;
+
+    // -------------------------------------------------------------------------
+    // 5. R07 P2-01: closeSession invalidates queued prompt & queued PUT without re-opening session
+    // -------------------------------------------------------------------------
+    const sClose1 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    timeline.length = 0;
+    pauseNextResume = true;
+    const firstPut1 = mgr.setSessionAdditionalDirectories(sClose1.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 15));
+    const queuedPrompt = mgr.acceptAndStartPrompt(sClose1.sessionId, 'must-not-reopen');
+    await mgr.closeSession(sClose1.sessionId);
+    assert.equal(mgr.getCachedSnapshot(sClose1.sessionId), null);
+
+    timeline.length = 0;
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => firstPut1, (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409);
+    await assert.rejects(() => queuedPrompt, (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409);
+    assert.deepEqual(
+      timeline,
+      [`resume-end:${JSON.stringify([betaDir])}`],
+      'queued prompt after closeSession must NOT trigger list/load/prompt'
+    );
+    assert.equal(mgr.getCachedSnapshot(sClose1.sessionId), null, 'closed session must stay absent from cache');
+    assert.equal(mgr.hasAnyActiveWork(), false, 'hasAnyActiveWork must release cleanly after close');
+
+    // Same with queued second PUT([]) -> must NOT re-open or clear persisted [alphaDir]
+    const sClose2 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    assert.deepEqual(sessionDirs.get(sClose2.sessionId), [alphaDir]);
+    pauseNextResume = true;
+    const firstPut2 = mgr.setSessionAdditionalDirectories(sClose2.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 15));
+    const queuedPut2 = mgr.setSessionAdditionalDirectories(sClose2.sessionId, []);
+    await mgr.closeSession(sClose2.sessionId);
+
+    timeline.length = 0;
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => firstPut2, (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409);
+    await assert.rejects(() => queuedPut2, (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409);
+    assert.deepEqual(
+      timeline,
+      [`resume-end:${JSON.stringify([betaDir])}`],
+      'queued PUT after closeSession must NOT trigger list/load/resume'
+    );
+    assert.deepEqual(sessionDirs.get(sClose2.sessionId), [alphaDir], 'queued PUT after close must NOT wipe persisted dirs');
+    assert.equal(mgr.getCachedSnapshot(sClose2.sessionId), null);
+
+    // Fresh user prompt AFTER closeSession completes CAN still intentionally re-open the session
+    const reopenTurn = await mgr.acceptAndStartPrompt(sClose2.sessionId, 'intentional-reopen');
+    await reopenTurn.completion;
+    assert.ok(mgr.getCachedSnapshot(sClose2.sessionId), 'post-close fresh prompt should still be allowed to reopen session');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-4 (R08 P2-01, P2-02, P2-03): rollback preserves pre-update mounts & respects closeSession, reconciles second resume mode, and guards attachment read window', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { UpdateError, UpdateService } = await import('../server/update-service.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-p34-r08-'));
+  const primaryDir = path.join(tmpDir, 'primary');
+  const alphaDir = path.join(tmpDir, 'alpha');
+  const betaDir = path.join(tmpDir, 'beta');
+  const gammaDir = path.join(tmpDir, 'gamma');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  const dirsStorePath = path.join(tmpDir, SESSION_DIRS_FILE_NAME);
+  await fs.mkdir(primaryDir, { recursive: true });
+  await fs.mkdir(alphaDir, { recursive: true });
+  await fs.mkdir(betaDir, { recursive: true });
+  await fs.mkdir(gammaDir, { recursive: true });
+  await fs.writeFile(
+    settingsPath,
+    JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir, gammaDir] }),
+    'utf8'
+  );
+
+  const attachments = new AttachmentStore();
+  try {
+    const workspaces = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+    } as unknown as ServerConfig);
+    const sessionDirs = new SessionDirsStore({ filePath: dirsStorePath });
+
+    let nextSid = 1;
+    const createdCwdBySid = new Map<string, string>();
+    const timeline: string[] = [];
+    const resumeModesQueue: Array<string | null> = [];
+    const resumePauseQueue: Array<boolean> = [];
+    let resumeGate: (() => void) | null = null;
+    let rejectSetMode = false;
+    const availableModes = [
+      { id: 'default', name: 'Default' },
+      { id: 'plan', name: 'Plan' },
+    ];
+
+    const emitter = new EventEmitter();
+    const fakeAcp = Object.assign(emitter, {
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.6.4', stderrTail: [] }),
+      getPromptCapabilities: () => ({ image: true, audio: false, embeddedContext: true }),
+      getSessionCapabilities: () => ({ additionalDirectories: true, resume: true, fork: true }),
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          timeline.push('list');
+          return {
+            sessions: Array.from(createdCwdBySid.entries()).map(([sessionId, cwd]) => ({
+              sessionId,
+              cwd,
+              title: 'R08 Test',
+              updatedAt: new Date().toISOString(),
+            })),
+          };
+        }
+        if (method === 'session/new') {
+          const sid = `40000000-0000-4000-8000-00000000000${nextSid++}`;
+          createdCwdBySid.set(sid, String(params.cwd || primaryDir));
+          return {
+            sessionId: sid,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes },
+          };
+        }
+        if (method === 'session/load') {
+          timeline.push(`load:${JSON.stringify(params.additionalDirectories ?? null)}`);
+          return {
+            sessionId: params.sessionId,
+            configOptions: [],
+            modes: { currentModeId: 'default', availableModes },
+          };
+        }
+        if (method === 'session/resume') {
+          const tag = JSON.stringify(params.additionalDirectories ?? null);
+          timeline.push(`resume-start:${tag}`);
+          const shouldPause = resumePauseQueue.shift() === true;
+          if (shouldPause) {
+            await new Promise<void>((resolve) => {
+              resumeGate = resolve;
+            });
+          }
+          timeline.push(`resume-end:${tag}`);
+          const retMode = resumeModesQueue.length > 0 ? resumeModesQueue.shift() : 'default';
+          return {
+            sessionId: params.sessionId,
+            ...(retMode ? { modes: { currentModeId: retMode, availableModes } } : {}),
+          };
+        }
+        if (method === 'session/set_mode') {
+          timeline.push(`set_mode:${String(params.modeId)}`);
+          if (rejectSetMode) {
+            throw new Error('ACP rejected set_mode');
+          }
+          return {};
+        }
+        if (method === 'session/prompt') {
+          const text = ((params.prompt as Array<{ text?: string }>) || [])[0]?.text || '';
+          timeline.push(`prompt:${text}`);
+          return { stopReason: 'end_turn' };
+        }
+        if (method === 'session/close') {
+          timeline.push(`close:${String(params.sessionId)}`);
+          return {};
+        }
+        return {};
+      },
+      async notify() {},
+      notifyIfConnected: () => true,
+      async recycle() {},
+    });
+
+    const mgr = new SessionManager(fakeAcp as never, workspaces, {
+      agySettingsPath: settingsPath,
+      sessionDirs,
+      attachments,
+      initialMetaWaitMs: 0,
+    });
+
+    const wsEvents: ServerWsMessage[] = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send: (raw: string) => wsEvents.push(JSON.parse(raw) as ServerWsMessage),
+      on: () => {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(fakeWs);
+
+    // -------------------------------------------------------------------------
+    // 1. R08 P2-01(a): original [alpha], request [beta], revoke only beta during 1st resume
+    //    -> 403, rollback restores [alpha], disk/snapshot/WS keep [alpha] untouched
+    // -------------------------------------------------------------------------
+    const s1 = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    await mgr.subscribe(fakeWs, s1.sessionId, true);
+    timeline.length = 0;
+    wsEvents.length = 0;
+    resumePauseQueue.push(true, false);
+    const put1 = mgr.setSessionAdditionalDirectories(s1.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    // Revoke ONLY beta; alpha remains trusted!
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, gammaDir] }),
+      'utf8'
+    );
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => put1, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.deepEqual(
+      timeline,
+      [
+        `resume-start:${JSON.stringify([betaDir])}`,
+        `resume-end:${JSON.stringify([betaDir])}`,
+        `resume-start:${JSON.stringify([alphaDir])}`,
+        `resume-end:${JSON.stringify([alphaDir])}`,
+      ],
+      'cancelled replacement PUT must roll back ACP to pre-update [alpha], NOT []'
+    );
+    assert.deepEqual(mgr.getCachedSnapshot(s1.sessionId)?.additionalDirectories, [alphaDir]);
+    assert.deepEqual(new SessionDirsStore({ filePath: dirsStorePath }).get(s1.sessionId), [alphaDir]);
+    assert.ok(
+      !wsEvents.some(
+        (e) => e.type === 'session_delta' && e.patch.kind === 'metadata_update' && e.patch.additionalDirectories !== undefined
+      ),
+      'untouched [alpha] must not emit a spurious empty directory broadcast'
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. R08 P2-01(b): pause 2nd rollback resume, closeSession -> must throw 409,
+    //    NEVER overwrite disk [alpha], and re-opening keeps [alpha]
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir, gammaDir] }),
+      'utf8'
+    );
+    timeline.length = 0;
+    wsEvents.length = 0;
+    resumePauseQueue.push(true, true);
+    const putClose = mgr.setSessionAdditionalDirectories(s1.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, gammaDir] }),
+      'utf8'
+    );
+    // Release 1st resume so 2nd rollback resume pauses
+    const gate1 = resumeGate as (() => void) | null;
+    resumeGate = null;
+    gate1?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(timeline.includes(`resume-start:${JSON.stringify([alphaDir])}`));
+
+    // Close session while 2nd resume is paused!
+    await mgr.closeSession(s1.sessionId);
+    assert.equal(mgr.getCachedSnapshot(s1.sessionId), null);
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => putClose, (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409);
+    assert.deepEqual(
+      new SessionDirsStore({ filePath: dirsStorePath }).get(s1.sessionId),
+      [alphaDir],
+      'closing during rollback resume must NEVER alter persisted [alpha]'
+    );
+    const reopenedS1 = await mgr.loadOrGetSession(s1.sessionId, primaryDir, false);
+    assert.deepEqual(reopenedS1.additionalDirectories, [alphaDir]);
+
+    // -------------------------------------------------------------------------
+    // 3. R08 P2-01(c): sequential revocation across both resumes ([alpha,beta] -> revoke alpha, then beta)
+    //    -> disk/WS/snapshot must NEVER persist or broadcast revoked [beta]
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir, gammaDir] }),
+      'utf8'
+    );
+    const sSeq = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir, betaDir] });
+    await mgr.subscribe(fakeWs, sSeq.sessionId, true);
+    timeline.length = 0;
+    wsEvents.length = 0;
+    resumePauseQueue.push(true, true);
+    const putSeq = mgr.setSessionAdditionalDirectories(sSeq.sessionId, [alphaDir, betaDir, gammaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    // Revoke alpha & gamma during 1st resume -> rollbackTargetDirs = [beta]
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, betaDir] }), 'utf8');
+    const seqGate1 = resumeGate as (() => void) | null;
+    resumeGate = null;
+    seqGate1?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(timeline.includes(`resume-start:${JSON.stringify([betaDir])}`));
+
+    // Now revoke beta during 2nd resume([beta])!
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir] }), 'utf8');
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => putSeq, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.deepEqual(
+      new SessionDirsStore({ filePath: dirsStorePath }).get(sSeq.sessionId),
+      [],
+      'disk store must record [] (never already-revoked [beta])'
+    );
+    assert.equal(mgr.getCachedSnapshot(sSeq.sessionId)?.additionalDirectories, undefined);
+    assert.ok(
+      !wsEvents.some(
+        (e) =>
+          e.type === 'session_delta' &&
+          e.patch.kind === 'metadata_update' &&
+          e.patch.additionalDirectories?.includes(betaDir)
+      ),
+      'subscribers must never receive already-revoked [beta]'
+    );
+    // Next prompt sees pending sync (ACP had [beta], live is []) and tightens via resume([]) BEFORE prompt!
+    timeline.length = 0;
+    const turnAfterSeq = await mgr.acceptAndStartPrompt(sSeq.sessionId, 'after-seq-revoke');
+    await turnAfterSeq.completion;
+    assert.deepEqual(timeline, ['resume-start:[]', 'resume-end:[]', 'prompt:after-seq-revoke']);
+
+    // -------------------------------------------------------------------------
+    // 4. R08 P2-02: 2nd rollback resume explicitly returns 'default' on a 'plan' session
+    //    (a) set_mode('plan') succeeds -> restored to plan; (b) set_mode('plan') rejects -> strict prompt blocked
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    const sPlan = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    await mgr.subscribe(fakeWs, sPlan.sessionId, true);
+    await mgr.setMode(sPlan.sessionId, 'plan');
+
+    // (a) 1st resume returns 'plan', 2nd rollback resume returns 'default', set_mode('plan') SUCCEEDS
+    timeline.length = 0;
+    rejectSetMode = false;
+    resumePauseQueue.push(true, false);
+    resumeModesQueue.push('plan', 'default');
+    const putPlanRecover = mgr.setSessionAdditionalDirectories(sPlan.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir] }), 'utf8');
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => putPlanRecover, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.ok(timeline.includes('set_mode:plan'), '2nd rollback resume returning default must restore plan via set_mode');
+    assert.equal(mgr.getCachedSnapshot(sPlan.sessionId)?.modes?.currentModeId, 'plan');
+    const strictOk = await mgr.acceptAndStartPrompt(
+      sPlan.sessionId,
+      'strict-after-recover',
+      [],
+      [],
+      undefined,
+      undefined,
+      undefined,
+      'plan'
+    );
+    await strictOk.completion;
+
+    // (b) 1st resume returns 'plan', 2nd rollback resume returns 'default', set_mode('plan') REJECTS
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir, betaDir] }),
+      'utf8'
+    );
+    timeline.length = 0;
+    wsEvents.length = 0;
+    rejectSetMode = true;
+    resumePauseQueue.push(true, false);
+    resumeModesQueue.push('plan', 'default');
+    const putPlanFail = mgr.setSessionAdditionalDirectories(sPlan.sessionId, [betaDir]);
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir] }), 'utf8');
+    (resumeGate as (() => void) | null)?.();
+    await assert.rejects(() => putPlanFail, (err: unknown) => err instanceof WorkspaceError && err.statusCode === 403);
+    assert.equal(
+      mgr.getCachedSnapshot(sPlan.sessionId)?.modes?.currentModeId,
+      'default',
+      'when 2nd resume returns default and set_mode fails, snapshot must honestly reflect default'
+    );
+    assert.ok(
+      wsEvents.some(
+        (e) => e.type === 'session_delta' && e.patch.kind === 'metadata_update' && e.patch.modes?.currentModeId === 'default'
+      ),
+      'mode drift to default during rollback must be broadcast to subscribers'
+    );
+    const msgsBeforeBlockedStrict = mgr.getCachedSnapshot(sPlan.sessionId)?.messages.length ?? 0;
+    timeline.length = 0;
+    await assert.rejects(
+      () =>
+        mgr.acceptAndStartPrompt(
+          sPlan.sessionId,
+          'strict-must-not-send',
+          [],
+          [],
+          undefined,
+          undefined,
+          undefined,
+          'plan'
+        ),
+      /ACP rejected set_mode/
+    );
+    assert.ok(!timeline.some((t) => t.startsWith('prompt:')), 'strict plan prompt must NOT dispatch after rollback left ACP in default');
+    assert.equal(
+      mgr.getCachedSnapshot(sPlan.sessionId)?.messages.length,
+      msgsBeforeBlockedStrict,
+      'rejected strict prompt must not append local user message'
+    );
+    rejectSetMode = false;
+
+    // -------------------------------------------------------------------------
+    // 5. R08 P2-03: closeSession during paused AttachmentStore.readBuffer
+    //    -> busy guard blocks UpdateService (409), close invalidates prompt (409) with 0 RPCs,
+    //       releases busy count & pins, and post-close fresh prompt can still reopen
+    // -------------------------------------------------------------------------
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [primaryDir, alphaDir] }),
+      'utf8'
+    );
+    const sAtt = await mgr.createSession(primaryDir, { additionalDirectories: [alphaDir] });
+    const storedAtt = await attachments.saveBuffer(Buffer.from('hello attachment', 'utf8'), 'note.txt', 'text/plain', {
+      workspacePath: primaryDir,
+    });
+
+    const origReadBuffer = attachments.readBuffer.bind(attachments);
+    let releaseReadBuffer: (() => void) | null = null;
+    let pauseReadBufferOnce = true;
+    attachments.readBuffer = async (id: string) => {
+      const buf = await origReadBuffer(id);
+      if (pauseReadBufferOnce) {
+        pauseReadBufferOnce = false;
+        await new Promise<void>((resolve) => {
+          releaseReadBuffer = resolve;
+        });
+      }
+      return buf;
+    };
+
+    const updateSvc = new UpdateService(
+      {
+        projectRoot: tmpDir,
+        agyBin: 'agy',
+        selfUpdateEnabled: false,
+        selfUpdateRestartMode: 'exit',
+        childEnv: process.env,
+      } as unknown as ServerConfig,
+      fakeAcp as never,
+      { getVersion: async () => '1.6.4' } as never,
+      mgr
+    );
+
+    const promptDuringRead = mgr.acceptAndStartPrompt(sAtt.sessionId, 'with attachment', [], [storedAtt.attachmentId]);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mgr.hasAnyActiveWork(), true, 'hasAnyActiveWork must be true during async attachment read');
+    await assert.rejects(
+      () => updateSvc.startCliUpdate(),
+      (err: unknown) => err instanceof UpdateError && err.statusCode === 409
+    );
+
+    await mgr.closeSession(sAtt.sessionId);
+    assert.equal(mgr.getCachedSnapshot(sAtt.sessionId), null);
+    timeline.length = 0;
+
+    (releaseReadBuffer as (() => void) | null)?.();
+    await assert.rejects(
+      () => promptDuringRead,
+      (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409
+    );
+    assert.deepEqual(timeline, [], 'prompt invalidated during attachment read must emit ZERO ACP RPCs');
+    assert.equal(mgr.getCachedSnapshot(sAtt.sessionId), null, 'closed session must stay absent from cache');
+    assert.equal(mgr.hasAnyActiveWork(), false, 'busy count must release after close during attachment read');
+
+    // Missing attachment error also releases busy count cleanly
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt(sAtt.sessionId, 'missing att', [], ['att-does-not-exist']),
+      (err: unknown) => err instanceof AttachmentError && err.statusCode === 400
+    );
+    assert.equal(mgr.hasAnyActiveWork(), false, 'busy count must release after missing-attachment error');
+
+    // Fresh prompt initiated AFTER closeSession completes still reopens session cleanly
+    attachments.readBuffer = origReadBuffer;
+    const reopenAfterAttClose = await mgr.acceptAndStartPrompt(sAtt.sessionId, 'fresh-reopen');
+    await reopenAfterAttClose.completion;
+    assert.ok(mgr.getCachedSnapshot(sAtt.sessionId));
+    assert.equal(mgr.hasAnyActiveWork(), false);
+  } finally {
+    attachments.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

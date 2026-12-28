@@ -307,23 +307,77 @@ export function applySessionDelta(
       return changed ? { ...prev, messages } : prev;
     }
 
-    case 'metadata_update':
+    case 'metadata_update': {
+      let nextAdditionalDirectories = prev.additionalDirectories;
+      let nextAdditionalDirectoriesVersion = prev.additionalDirectoriesVersion;
+      if (patch.additionalDirectories !== undefined) {
+        const incomingVer = patch.additionalDirectoriesVersion;
+        const prevVer = prev.additionalDirectoriesVersion;
+        const staleDirPatch =
+          typeof incomingVer === 'number' && typeof prevVer === 'number' && incomingVer < prevVer;
+        if (!staleDirPatch) {
+          nextAdditionalDirectories = patch.additionalDirectories;
+          if (typeof incomingVer === 'number') {
+            nextAdditionalDirectoriesVersion = incomingVer;
+          }
+        }
+      }
       return {
         ...prev,
         title: patch.title ?? prev.title,
         configOptions: patch.configOptions ?? prev.configOptions,
         modes: patch.modes ?? prev.modes,
         availableCommands: patch.availableCommands ?? prev.availableCommands,
+        additionalDirectories: nextAdditionalDirectories,
+        ...(typeof nextAdditionalDirectoriesVersion === 'number'
+          ? { additionalDirectoriesVersion: nextAdditionalDirectoriesVersion }
+          : {}),
       };
+    }
   }
+}
+
+export function reconcileIncomingDirectories(
+  prev: ClientSessionSnapshot | null,
+  incoming: SessionSnapshot,
+  sameGenerationSession: boolean,
+  preservePrevDirsIfUnversioned = false
+): SessionSnapshot {
+  if (!sameGenerationSession || !prev) {
+    return incoming;
+  }
+  const hasBothVersions =
+    typeof prev.additionalDirectoriesVersion === 'number' &&
+    typeof incoming.additionalDirectoriesVersion === 'number';
+  if (hasBothVersions) {
+    if (incoming.additionalDirectoriesVersion! < prev.additionalDirectoriesVersion!) {
+      return {
+        ...incoming,
+        additionalDirectories: prev.additionalDirectories,
+        additionalDirectoriesVersion: prev.additionalDirectoriesVersion,
+      };
+    }
+    return incoming;
+  }
+  if (preservePrevDirsIfUnversioned) {
+    return {
+      ...incoming,
+      additionalDirectories: prev.additionalDirectories,
+      ...(typeof prev.additionalDirectoriesVersion === 'number'
+        ? { additionalDirectoriesVersion: prev.additionalDirectoriesVersion }
+        : {}),
+    };
+  }
+  return incoming;
 }
 
 export function mergeIncomingSessionSnapshot(
   prev: ClientSessionSnapshot | null,
-  incoming: SessionSnapshot
+  rawIncoming: SessionSnapshot
 ): ClientSessionSnapshot {
-  const bootChanged = Boolean(prev && incoming.bootId && prev.bootId && incoming.bootId !== prev.bootId);
-  const sameGenerationSession = Boolean(prev && prev.sessionId === incoming.sessionId && !bootChanged);
+  const bootChanged = Boolean(prev && rawIncoming.bootId && prev.bootId && rawIncoming.bootId !== prev.bootId);
+  const sameGenerationSession = Boolean(prev && prev.sessionId === rawIncoming.sessionId && !bootChanged);
+  const incoming = reconcileIncomingDirectories(prev, rawIncoming, sameGenerationSession);
   const preservedSeq = sameGenerationSession ? (prev?.tailObservationSeq ?? 0) : 0;
 
   // Preserve an active detached historical window across WS reconnect / visibilitychange snapshots
@@ -473,14 +527,19 @@ export function mergeAroundMessagesPage(
 
 export function mergeReturnToLatestSnapshot(
   prev: ClientSessionSnapshot | null,
-  fresh: SessionSnapshot,
-  reqBaseTailSeq?: number
+  rawFresh: SessionSnapshot,
+  reqBaseTailSeq?: number,
+  preservePrevDirsIfUnversioned = false
 ): ClientSessionSnapshot {
-  if (
-    !prev ||
-    prev.sessionId !== fresh.sessionId ||
-    (fresh.bootId && prev.bootId && fresh.bootId !== prev.bootId)
-  ) {
+  const bootChanged = Boolean(prev && rawFresh.bootId && prev.bootId && rawFresh.bootId !== prev.bootId);
+  const sameGenerationSession = Boolean(prev && prev.sessionId === rawFresh.sessionId && !bootChanged);
+  const fresh = reconcileIncomingDirectories(
+    prev,
+    rawFresh,
+    sameGenerationSession,
+    preservePrevDirsIfUnversioned
+  );
+  if (!prev || !sameGenerationSession) {
     return { ...fresh, hasNewerMessages: false, detachedTailEntries: undefined, tailObservationSeq: 0 };
   }
   const freshIds = new Set(fresh.messages.map((m) => m.id));

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { promisify } from 'node:util';
 import {
   classifyMediaKind,
   getWorkspaceMediaMimeByExt,
+  MAX_SESSION_ADDITIONAL_DIRECTORIES,
   type FilePreviewResponse,
   type GitStatusSummary,
   type WorkspaceInfo,
@@ -151,6 +153,87 @@ export class WorkspaceService {
     if (!rawPath) return false;
     const targetNorm = normalizeWorkspacePath(rawPath);
     return this.listTrusted().some((w) => w.normalizedPath === targetNorm);
+  }
+
+  private resolveCanonicalDedupKey(ws: WorkspaceInfo): string {
+    try {
+      const real = fsSync.realpathSync(ws.path);
+      return normalizeWorkspacePath(real) || ws.normalizedPath;
+    } catch {
+      return ws.normalizedPath;
+    }
+  }
+
+  /**
+   * Strictly validates every requested additional directory against the live `trustedWorkspaces` allowlist,
+   * deduplicating entries (including symlink-equivalent paths), excluding the primary `cwd`, and enforcing the cap.
+   */
+  assertTrustedAdditionalDirs(primaryCwd: string, rawDirs: unknown): WorkspaceInfo[] {
+    const primaryWs = this.assertTrusted(primaryCwd);
+    if (rawDirs === undefined || rawDirs === null) return [];
+    if (!Array.isArray(rawDirs)) {
+      throw new WorkspaceError('additionalDirectories 必须是目录路径数组', 400);
+    }
+    const seenNorm = new Set<string>([primaryWs.normalizedPath]);
+    const seenReal = new Set<string>([this.resolveCanonicalDedupKey(primaryWs)]);
+    const validated: WorkspaceInfo[] = [];
+
+    for (const item of rawDirs) {
+      if (typeof item !== 'string') {
+        throw new WorkspaceError('additionalDirectories 中的每一项都必须是字符串路径', 400);
+      }
+      const trimmed = item.trim();
+      if (!trimmed || trimmed.includes('\0')) {
+        throw new WorkspaceError('additionalDirectories 包含无效目录路径', 400);
+      }
+      const ws = this.assertTrusted(trimmed);
+      const realKey = this.resolveCanonicalDedupKey(ws);
+      if (seenNorm.has(ws.normalizedPath) || seenReal.has(realKey)) {
+        continue;
+      }
+      if (validated.length >= MAX_SESSION_ADDITIONAL_DIRECTORIES) {
+        throw new WorkspaceError(
+          `单会话最多添加 ${MAX_SESSION_ADDITIONAL_DIRECTORIES} 个附加目录`,
+          400
+        );
+      }
+      seenNorm.add(ws.normalizedPath);
+      seenReal.add(realKey);
+      validated.push(ws);
+    }
+
+    return validated;
+  }
+
+  /**
+   * Live-trust filter for previously persisted `additionalDirectories` (drops revoked, missing,
+   * duplicate, or primary-matching entries fail-closed without throwing).
+   */
+  filterTrustedAdditionalDirs(primaryCwd: string, rawDirs: readonly string[] | undefined): string[] {
+    if (!primaryCwd || !Array.isArray(rawDirs) || rawDirs.length === 0) return [];
+    const trusted = this.listTrusted().filter((w) => w.exists);
+    const byNorm = new Map(trusted.map((w) => [w.normalizedPath, w]));
+    const primaryNorm = normalizeWorkspacePath(primaryCwd);
+    const primaryWs = byNorm.get(primaryNorm);
+    const seenNorm = new Set<string>([primaryNorm]);
+    const seenReal = new Set<string>(primaryWs ? [this.resolveCanonicalDedupKey(primaryWs)] : []);
+    const out: string[] = [];
+
+    for (const raw of rawDirs) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.includes('\0')) continue;
+      const ws = byNorm.get(normalizeWorkspacePath(trimmed));
+      if (!ws) continue;
+      const realKey = this.resolveCanonicalDedupKey(ws);
+      if (seenNorm.has(ws.normalizedPath) || seenReal.has(realKey)) continue;
+      seenNorm.add(ws.normalizedPath);
+      seenReal.add(realKey);
+      out.push(ws.path);
+      if (out.length >= MAX_SESSION_ADDITIONAL_DIRECTORIES) break;
+    }
+
+    return out;
   }
 
   private async getGitRepoPrefix(wsPath: string): Promise<string> {
@@ -524,6 +607,48 @@ export class WorkspaceService {
   async searchFiles(rawWorkspacePath: string, query: string, limit = 30): Promise<string[]> {
     const entries = await this.searchFileEntries(rawWorkspacePath, query, limit);
     return entries.map((e) => e.path);
+  }
+
+  async searchMultiWorkspaceFileEntries(
+    rawPrimaryCwd: string,
+    rawExtraCwds: readonly string[],
+    query: string,
+    limit = 30
+  ): Promise<WorkspaceSearchEntry[]> {
+    const primaryWs = this.assertTrusted(rawPrimaryCwd);
+    const extraWorkspaces = this.assertTrustedAdditionalDirs(primaryWs.path, rawExtraCwds);
+    if (extraWorkspaces.length === 0) {
+      const entries = await this.searchFileEntries(primaryWs.path, query, limit);
+      return entries.map((e) => ({ ...e, cwd: primaryWs.path, workspaceName: primaryWs.name }));
+    }
+
+    const allWorkspaces = [primaryWs, ...extraWorkspaces];
+    const perRootLimit = Math.max(8, Math.min(limit, Math.ceil((limit * 2) / allWorkspaces.length)));
+    const perRootResults = await Promise.all(
+      allWorkspaces.map(async (ws, rootIndex) => {
+        const entries = await this.searchFileEntries(ws.path, query, perRootLimit);
+        return entries.map((entry) => ({
+          entry: { ...entry, cwd: ws.path, workspaceName: ws.name },
+          rootIndex,
+        }));
+      })
+    );
+
+    const combined = perRootResults.flat();
+    const q = query.trim().toLowerCase();
+    combined.sort((a, b) => {
+      if (q) {
+        const aBase = path.basename(a.entry.path).toLowerCase();
+        const bBase = path.basename(b.entry.path).toLowerCase();
+        const aScore = aBase.startsWith(q) ? 0 : aBase.includes(q) ? 1 : 2;
+        const bScore = bBase.startsWith(q) ? 0 : bBase.includes(q) ? 1 : 2;
+        if (aScore !== bScore) return aScore - bScore;
+      }
+      if (a.rootIndex !== b.rootIndex) return a.rootIndex - b.rootIndex;
+      return a.entry.path.length - b.entry.path.length;
+    });
+
+    return combined.slice(0, limit).map((item) => item.entry);
   }
 
   async searchFileEntries(rawWorkspacePath: string, query: string, limit = 30): Promise<WorkspaceSearchEntry[]> {

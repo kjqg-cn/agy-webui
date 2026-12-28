@@ -5,6 +5,7 @@ dist/
 .agy-webui.token
 .agy-webui.epoch
 .agy-webui.turn-metrics.*
+.agy-webui.session-dirs.*
 .agy-webui.snippets.*
 .agy-webui.appearance.*
 .agy-update-*

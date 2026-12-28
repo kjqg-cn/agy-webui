@@ -11,6 +11,8 @@ export interface CliPermissionRules {
 
 export interface PermissionToolContext {
   sessionCwd: string;
+  /** Additional live-trusted workspace directories attached to this session. */
+  additionalDirectories?: string[];
   toolName?: string;
   kind?: string;
   title?: string;
@@ -18,6 +20,11 @@ export interface PermissionToolContext {
   locations?: Array<{ path: string; line?: number }>;
   platform?: NodeJS.Platform;
   homeDir?: string;
+}
+
+interface ResolvedWorkspaceRoot {
+  lexical: string;
+  real: string;
 }
 
 export interface PermissionDecision {
@@ -285,6 +292,16 @@ function isOutsideCwdPath(normalizedCwd: string, normalizedTarget: string, platf
   return rel === '..' || rel.startsWith('../') || pathImpl.isAbsolute(rel);
 }
 
+function isOutsideAllWorkspaceRoots(
+  roots: readonly ResolvedWorkspaceRoot[],
+  normalizedTarget: string,
+  platform: NodeJS.Platform,
+  kind: 'lexical' | 'real'
+): boolean {
+  if (roots.length === 0) return true; // Fail-closed when no valid workspace root is resolved
+  return roots.every((root) => isOutsideCwdPath(kind === 'real' ? root.real : root.lexical, normalizedTarget, platform));
+}
+
 function extractPathsFromTool(ctx: PermissionToolContext, platform: NodeJS.Platform): ResolvedPathEntry[] {
   const candidates: string[] = [];
   const rawInput = ctx.rawInput;
@@ -440,7 +457,8 @@ function classifyToolCall(ctx: PermissionToolContext, platform: NodeJS.Platform)
 
 function matchFilePattern(
   normalizedFilePath: string,
-  normalizedCwd: string,
+  workspaceRoots: readonly ResolvedWorkspaceRoot[],
+  rootKind: 'lexical' | 'real',
   pattern: string,
   platform: NodeJS.Platform,
   homeDir: string,
@@ -454,9 +472,9 @@ function matchFilePattern(
   const caseInsensitive = platform === 'win32';
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
 
-  // Check whether target escapes the active session workspace (`../*`, `../**`, `..`)
+  // Check whether target escapes ALL active session workspace roots (`../*`, `../**`, `..`)
   if (trimmed === '../*' || trimmed === '../**' || trimmed === '..') {
-    return isOutsideCwdPath(normalizedCwd, normalizedFilePath, platform);
+    return isOutsideAllWorkspaceRoots(workspaceRoots, normalizedFilePath, platform, rootKind);
   }
 
   // Home-directory anchored patterns (e.g. `~/.ssh/*`, `~/.aws/*`, `~/.gemini/*`)
@@ -479,8 +497,14 @@ function matchFilePattern(
   const re = globToRegExp(trimmed, caseInsensitive, !isAllowRule);
   if (re.test(normalizedFilePath)) return true;
 
-  if (normalizedCwd) {
-    const rel = pathImpl.relative(normalizedCwd, normalizedFilePath).replace(/\\/g, '/');
+  for (const root of workspaceRoots) {
+    const normalizedRoot = rootKind === 'real' ? root.real : root.lexical;
+    if (!normalizedRoot) continue;
+    // Allow rules with relative patterns must never match a target outside the root via `../...`
+    if (isAllowRule && isOutsideCwdPath(normalizedRoot, normalizedFilePath, platform)) {
+      continue;
+    }
+    const rel = pathImpl.relative(normalizedRoot, normalizedFilePath).replace(/\\/g, '/');
     if (re.test(rel)) return true;
   }
   return false;
@@ -495,8 +519,7 @@ function matchCommandPattern(commandLine: string, rule: ParsedRule, platform: No
 
 function matchPathEntryAgainstPattern(
   entry: ResolvedPathEntry,
-  lexicalCwd: string,
-  realCwd: string,
+  workspaceRoots: readonly ResolvedWorkspaceRoot[],
   pattern: string,
   platform: NodeJS.Platform,
   homeDir: string,
@@ -504,26 +527,26 @@ function matchPathEntryAgainstPattern(
 ): boolean {
   const trimmed = pattern.trim().replace(/\\/g, '/');
 
-  // For `../*` containment checks, always compare real path against realCwd when available
-  // (preventing false positives when the workspace root itself is accessed via a symlink/Junction,
-  // while still catching any symlink inside the workspace whose real target escapes realCwd).
+  // For `../*` containment checks, always compare real path against real workspace roots when available
+  // (preventing false positives when a workspace root itself is accessed via a symlink/Junction,
+  // while still catching any symlink inside a workspace whose real target escapes all attached roots).
   if (trimmed === '../*' || trimmed === '../**' || trimmed === '..') {
     return entry.real
-      ? isOutsideCwdPath(realCwd, entry.real, platform)
-      : isOutsideCwdPath(lexicalCwd, entry.lexical, platform);
+      ? isOutsideAllWorkspaceRoots(workspaceRoots, entry.real, platform, 'real')
+      : isOutsideAllWorkspaceRoots(workspaceRoots, entry.lexical, platform, 'lexical');
   }
 
   if (isAllowRule) {
     // Allow rules validate the canonical target path (real path when available, otherwise lexical)
     return entry.real
-      ? matchFilePattern(entry.real, realCwd, pattern, platform, homeDir, true)
-      : matchFilePattern(entry.lexical, lexicalCwd, pattern, platform, homeDir, true);
+      ? matchFilePattern(entry.real, workspaceRoots, 'real', pattern, platform, homeDir, true)
+      : matchFilePattern(entry.lexical, workspaceRoots, 'lexical', pattern, platform, homeDir, true);
   }
 
   // Deny/ask rules trigger if EITHER the lexical path OR the resolved symlink target matches
-  if (matchFilePattern(entry.lexical, lexicalCwd, pattern, platform, homeDir, false)) return true;
+  if (matchFilePattern(entry.lexical, workspaceRoots, 'lexical', pattern, platform, homeDir, false)) return true;
   if (entry.real && entry.real !== entry.lexical) {
-    return matchFilePattern(entry.real, realCwd, pattern, platform, homeDir, false);
+    return matchFilePattern(entry.real, workspaceRoots, 'real', pattern, platform, homeDir, false);
   }
   return false;
 }
@@ -531,8 +554,7 @@ function matchPathEntryAgainstPattern(
 function doesRuleMatchTool(
   rule: ParsedRule,
   tool: Exclude<ClassifiedTool, { category: 'unknown' }>,
-  lexicalCwd: string,
-  realCwd: string,
+  workspaceRoots: readonly ResolvedWorkspaceRoot[],
   platform: NodeJS.Platform,
   homeDir: string,
   requireAllPaths: boolean
@@ -543,11 +565,11 @@ function doesRuleMatchTool(
   }
   if (requireAllPaths) {
     return tool.paths.every((entry) =>
-      matchPathEntryAgainstPattern(entry, lexicalCwd, realCwd, rule.pattern, platform, homeDir, true)
+      matchPathEntryAgainstPattern(entry, workspaceRoots, rule.pattern, platform, homeDir, true)
     );
   }
   return tool.paths.some((entry) =>
-    matchPathEntryAgainstPattern(entry, lexicalCwd, realCwd, rule.pattern, platform, homeDir, false)
+    matchPathEntryAgainstPattern(entry, workspaceRoots, rule.pattern, platform, homeDir, false)
   );
 }
 
@@ -569,14 +591,32 @@ export function evaluateCliPermission(
 
   const platform = ctx.platform || process.platform;
   const homeDir = ctx.homeDir || os.homedir();
-  const nativeCwd = ctx.sessionCwd ? toNativePathForPlatform(ctx.sessionCwd, platform) : '';
-  const lexicalCwd = nativeCwd ? normalizeWorkspacePath(nativeCwd, platform) : '';
-  const cwdRealRes = nativeCwd ? resolveRealPathBestEffort(nativeCwd, platform) : {};
-  if (cwdRealRes.unresolvableSymlink) {
-    return { action: 'ask', reason: 'Session workspace contains unresolvable symlink; manual approval required' };
+  const rawRoots: string[] = [];
+  if (ctx.sessionCwd) rawRoots.push(ctx.sessionCwd);
+  if (Array.isArray(ctx.additionalDirectories)) {
+    for (const dir of ctx.additionalDirectories) {
+      if (typeof dir === 'string' && dir.trim()) rawRoots.push(dir.trim());
+    }
   }
-  const resolvedRealCwd = nativeCwd ? cwdRealRes.path || nativeCwd : '';
-  const realCwd = resolvedRealCwd ? normalizeWorkspacePath(resolvedRealCwd, platform) : '';
+
+  const workspaceRoots: ResolvedWorkspaceRoot[] = [];
+  const seenRoots = new Set<string>();
+  for (const rawRoot of rawRoots) {
+    const nativeRoot = toNativePathForPlatform(rawRoot, platform);
+    const lexical = normalizeWorkspacePath(nativeRoot, platform);
+    if (!lexical) continue;
+    const realRes = resolveRealPathBestEffort(nativeRoot, platform);
+    if (realRes.unresolvableSymlink) {
+      return { action: 'ask', reason: 'Session workspace contains unresolvable symlink; manual approval required' };
+    }
+    const resolvedReal = realRes.path || nativeRoot;
+    const real = normalizeWorkspacePath(resolvedReal, platform);
+    if (!real) continue;
+    const key = `${lexical}\0${real}`;
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    workspaceRoots.push({ lexical, real });
+  }
 
   const tool = classifyToolCall(ctx, platform);
   if (tool.category === 'unknown') {
@@ -593,7 +633,7 @@ export function evaluateCliPermission(
       }
       continue;
     }
-    if (doesRuleMatchTool(parsed, tool, lexicalCwd, realCwd, platform, homeDir, false)) {
+    if (doesRuleMatchTool(parsed, tool, workspaceRoots, platform, homeDir, false)) {
       return { action: 'deny', matchedRule: raw, reason: `Matched deny rule: ${raw}` };
     }
   }
@@ -616,8 +656,12 @@ export function evaluateCliPermission(
     return { action: 'ask', reason: 'Command working directory contains unresolvable symlink; manual approval required' };
   }
 
-  // Commands targeting a working directory outside the active workspace always require manual approval
-  if (tool.category === 'command' && tool.commandCwd && isOutsideCwdPath(realCwd, tool.commandCwd, platform)) {
+  // Commands targeting a working directory outside all attached session workspaces always require manual approval
+  if (
+    tool.category === 'command' &&
+    tool.commandCwd &&
+    isOutsideAllWorkspaceRoots(workspaceRoots, tool.commandCwd, platform, 'real')
+  ) {
     return { action: 'ask', reason: `Command working directory escapes workspace: ${tool.commandCwd}` };
   }
 
@@ -631,7 +675,7 @@ export function evaluateCliPermission(
       }
       continue;
     }
-    if (doesRuleMatchTool(parsed, tool, lexicalCwd, realCwd, platform, homeDir, false)) {
+    if (doesRuleMatchTool(parsed, tool, workspaceRoots, platform, homeDir, false)) {
       return { action: 'ask', matchedRule: raw, reason: `Matched ask rule: ${raw}` };
     }
   }
@@ -647,7 +691,7 @@ export function evaluateCliPermission(
   for (const raw of rules.allow) {
     const parsed = parseCliPermissionRule(raw);
     if (parsed.parseError) continue;
-    if (doesRuleMatchTool(parsed, tool, lexicalCwd, realCwd, platform, homeDir, true)) {
+    if (doesRuleMatchTool(parsed, tool, workspaceRoots, platform, homeDir, true)) {
       return { action: 'allow', matchedRule: raw, reason: `Matched allow rule: ${raw}` };
     }
   }

@@ -133,9 +133,15 @@ export interface WorkspaceTreeEntry {
   mediaKind?: WorkspaceMediaKind;
 }
 
+export const MAX_SESSION_ADDITIONAL_DIRECTORIES = 8;
+
 export interface WorkspaceSearchEntry {
   /** Workspace-relative POSIX path */
   path: string;
+  /** Owning workspace root path (populated in multi-directory searches) */
+  cwd?: string;
+  /** Human-readable workspace name (populated in multi-directory searches) */
+  workspaceName?: string;
   /** True when the resolved file target is a previewable workspace image */
   isImage?: boolean;
   /** Set when the resolved file target is a previewable workspace audio, video, or PDF file */
@@ -198,6 +204,12 @@ export interface UsageSummary {
   error?: string;
 }
 
+export interface AcpSessionCapabilities {
+  additionalDirectories: boolean;
+  resume: boolean;
+  fork: boolean;
+}
+
 export interface SystemStatus {
   bootId?: string;
   webuiVersion?: string;
@@ -211,6 +223,7 @@ export interface SystemStatus {
   defaultConfigOptions: AcpConfigOption[];
   defaultModes: AcpModesState;
   cachedUsage?: UsageSummary | null;
+  capabilities?: AcpSessionCapabilities;
 }
 
 export interface SessionSummary {
@@ -455,6 +468,10 @@ export interface SessionUserPromptEntry {
 export interface SessionSnapshot {
   sessionId: string;
   cwd: string;
+  /** Live-trusted additional workspace directories attached to this session (excluding primary `cwd`). */
+  additionalDirectories?: string[];
+  /** Monotonic per-session directory mutation version used to reject stale HTTP/WS writes. */
+  additionalDirectoriesVersion?: number;
   title: string;
   isRunning: boolean;
   turnStartedAt?: string | null;
@@ -485,6 +502,8 @@ export type ForkSessionAnchor = 'latest-completed';
 
 export interface ForkSessionRequest {
   cwd?: string;
+  /** Optional explicit additional directories for the forked session (defaults to inheriting the source session's trusted additional directories). */
+  additionalDirectories?: string[];
   /** Optional ACP step messageId (e.g. "step-9") or in-memory ChatMessage.id to branch after that turn. */
   messageId?: string;
   /**
@@ -649,7 +668,14 @@ export type ServerWsMessage =
   | { type: 'elicitation_resolved'; sessionId: string; requestId: string }
   | { type: 'pending_sync'; permissions: PendingPermission[]; elicitations: PendingElicitation[] }
   | { type: 'quota_updated'; usage: UsageSummary }
-  | { type: 'acp_status'; connected: boolean; version: string; error?: string; bootId?: string }
+  | {
+      type: 'acp_status';
+      connected: boolean;
+      version: string;
+      capabilities?: AcpSessionCapabilities;
+      error?: string;
+      bootId?: string;
+    }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
@@ -710,7 +736,15 @@ export type SessionDeltaPatch =
       compaction: CompactionInfo;
       timestamp?: string;
     }
-  | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
+  | {
+      kind: 'metadata_update';
+      title?: string;
+      configOptions?: AcpConfigOption[];
+      modes?: AcpModesState;
+      availableCommands?: AcpSlashCommand[];
+      additionalDirectories?: string[];
+      additionalDirectoriesVersion?: number;
+    };
 
 export interface CliCommandResult {
   command: string;
@@ -892,6 +926,21 @@ export class SessionStateVersionTracker {
     return this.bootId;
   }
 
+  /**
+   * Read-only check indicating whether an incoming `bootId` is compatible with the currently
+   * confirmed server generation (returns `false` for retired generations or mismatches).
+   */
+  isActiveGeneration(incomingBootId?: string): boolean {
+    if (!incomingBootId) return true;
+    if (this.retiredBootIds.has(incomingBootId)) return false;
+    if (!this.bootId) return true;
+    return incomingBootId === this.bootId;
+  }
+
+  isRetiredBootId(incomingBootId?: string): boolean {
+    return Boolean(incomingBootId && this.retiredBootIds.has(incomingBootId));
+  }
+
   getVersion(sessionId: string): number {
     return this.versions.get(sessionId) ?? -1;
   }
@@ -945,6 +994,7 @@ export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
   { name: 'fork', description: '从当前会话分叉出新会话（共享同一工作目录）', source: 'webui' },
   { name: 'btw', description: '在右侧面板开启当前会话的临时侧聊', source: 'webui' },
+  { name: 'add-dir', description: '管理当前会话的附加工作区目录', source: 'webui' },
   { name: 'files', description: '打开右侧项目文件树面板', source: 'webui' },
   { name: 'diff', description: '打开右侧 Git 变更与 Diff 面板', source: 'webui' },
   { name: 'outline', description: '打开右侧当前会话提问目录', source: 'webui' },

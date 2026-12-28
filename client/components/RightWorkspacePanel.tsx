@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import {
+  FolderGit2,
   FolderTree,
   GitBranch,
   ListTree,
@@ -14,8 +15,10 @@ import type {
   PendingElicitation,
   PendingPermission,
   SessionSnapshot,
+  WorkspaceInfo,
 } from '@shared/protocol';
-import { getActiveChatOverlayCount } from '../lib/theme';
+import { isSameWorkspacePath } from '../lib/sessionActivity';
+import { formatWorkspaceAccentDisplay, getActiveChatOverlayCount } from '../lib/theme';
 import type { SideChatBinding, WorkspacePanelTab } from '../lib/workspacePanel';
 import { GitDiffPane, type GitDrawerTargetFile } from './GitDrawer';
 import type { ImagePreviewTarget } from './ImageLightbox';
@@ -40,6 +43,11 @@ export interface RightWorkspacePanelProps {
   hasTopOverlay?: boolean;
   cwd: string;
   workspaceName: string;
+  additionalDirectories?: string[];
+  workspaces?: WorkspaceInfo[];
+  activePanelCwd?: string;
+  onSelectPanelCwd?: (nextCwd: string) => void;
+  panelGitStatus?: GitStatusSummary | null;
   sessionId: string | null;
   sessionTitle?: string;
   sessionIsRunning?: boolean;
@@ -68,7 +76,7 @@ export interface RightWorkspacePanelProps {
   onRefreshGitStatus: () => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (target: ImagePreviewTarget, sourceEl?: HTMLElement) => void;
-  onOpenGitDiff: (filePath?: string) => void;
+  onOpenGitDiff: (filePath?: string, targetCwd?: string) => void;
   onEnsureSideChatLoaded?: () => Promise<boolean> | void;
   onSendSideChatPrompt?: (text: string) => Promise<boolean>;
   onCancelSideChatTurn?: () => void;
@@ -97,6 +105,11 @@ export function RightWorkspacePanel({
   hasTopOverlay = false,
   cwd,
   workspaceName,
+  additionalDirectories = [],
+  workspaces = [],
+  activePanelCwd,
+  onSelectPanelCwd,
+  panelGitStatus,
   sessionId,
   sessionTitle = '',
   sessionIsRunning = false,
@@ -207,7 +220,26 @@ export function RightWorkspacePanel({
     };
   }, [open]);
 
-  const gitChangedCount = gitStatus?.isRepo ? gitStatus.changedCount : 0;
+  const panelDirRoots = cwd ? [cwd, ...additionalDirectories] : additionalDirectories;
+  const effectivePanelCwd =
+    activePanelCwd && panelDirRoots.some((d) => isSameWorkspacePath(d, activePanelCwd))
+      ? activePanelCwd
+      : cwd;
+  const isViewingExtraDir = Boolean(
+    effectivePanelCwd && cwd && !isSameWorkspacePath(effectivePanelCwd, cwd)
+  );
+  const effectivePanelWorkspaceName = isViewingExtraDir
+    ? (() => {
+        const ws = workspaces.find((w) => isSameWorkspacePath(w.path, effectivePanelCwd));
+        return ws
+          ? formatWorkspaceAccentDisplay(ws, workspaces).label
+          : effectivePanelCwd.replace(/\\/g, '/').split('/').pop() || effectivePanelCwd;
+      })()
+    : workspaceName;
+  const effectivePanelGitStatus = isViewingExtraDir ? (panelGitStatus ?? null) : gitStatus;
+  const gitChangedCount = effectivePanelGitStatus?.isRepo ? effectivePanelGitStatus.changedCount : 0;
+  const showDirSwitcher =
+    additionalDirectories.length > 0 && (activeTab === 'files' || activeTab === 'git');
 
   return (
     <div
@@ -333,17 +365,57 @@ export function RightWorkspacePanel({
           </div>
         </div>
 
+        {/* Compact Multi-Directory Scope Switcher (only shown when additionalDirectories are attached) */}
+        {showDirSwitcher && (
+          <div
+            role="group"
+            aria-label="切换浏览目录"
+            className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950/60"
+          >
+            <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
+            {panelDirRoots.map((dirPath, idx) => {
+              const isPrimary = idx === 0 && Boolean(cwd);
+              const activeRoot = isSameWorkspacePath(dirPath, effectivePanelCwd);
+              const matchedWs = workspaces.find((w) => isSameWorkspacePath(w.path, dirPath));
+              const display = matchedWs
+                ? formatWorkspaceAccentDisplay(matchedWs, workspaces)
+                : { label: dirPath.replace(/\\/g, '/').split('/').pop() || dirPath, title: dirPath };
+              return (
+                <button
+                  key={dirPath}
+                  type="button"
+                  aria-pressed={activeRoot}
+                  onClick={() => onSelectPanelCwd?.(dirPath)}
+                  title={isPrimary ? `主工作空间：${display.title}` : `附加目录：${display.title}`}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
+                    activeRoot
+                      ? 'border-indigo-500/60 bg-indigo-500/12 text-indigo-700 dark:border-sky-400/60 dark:bg-sky-500/18 dark:text-sky-200'
+                      : 'border-slate-200/90 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <span className="max-w-32 truncate">{display.label}</span>
+                  {isPrimary && (
+                    <span className="rounded bg-slate-200/80 px-1 text-[9px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                      主
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Keep panes mounted so switching tabs or opening FileViewerDrawer preserves expanded tree / Git state */}
         <div className={activeTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <WorkspaceFileTreePane
             active={open && activeTab === 'files'}
-            cwd={cwd}
-            workspaceName={workspaceName}
-            gitStatus={gitStatus}
+            cwd={effectivePanelCwd}
+            workspaceName={effectivePanelWorkspaceName}
+            gitStatus={effectivePanelGitStatus}
             requestedQuery={fileQueryReq}
             onOpenFile={onOpenFile}
             onPreviewImage={onPreviewImage}
-            onOpenGitDiff={(filePath) => onOpenGitDiff(filePath)}
+            onOpenGitDiff={(filePath) => onOpenGitDiff(filePath, effectivePanelCwd)}
           />
         </div>
 
@@ -365,8 +437,8 @@ export function RightWorkspacePanel({
         <div className={activeTab === 'git' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <GitDiffPane
             active={open && activeTab === 'git'}
-            cwd={cwd}
-            gitStatus={gitStatus}
+            cwd={effectivePanelCwd}
+            gitStatus={effectivePanelGitStatus}
             targetFile={gitTargetFile}
             onRefreshStatus={onRefreshGitStatus}
             onOpenFile={onOpenFile}

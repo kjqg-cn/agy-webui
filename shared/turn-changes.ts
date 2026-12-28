@@ -12,6 +12,10 @@ export interface TurnChangedFile {
   path: string;
   displayPath: string;
   inWorkspace: boolean;
+  /** Owning workspace root path when inside primary `cwd` or an attached additional directory. */
+  workspaceCwd?: string;
+  /** Workspace-relative POSIX path within `workspaceCwd` (used for Git Diff targeting). */
+  workspaceRelativePath?: string;
   changeKind: TurnFileChangeKind;
   editCount: number;
   startLine?: number;
@@ -155,11 +159,81 @@ function normalizeLexicalPath(cleaned: string): string {
   return parts.join('/');
 }
 
+interface WorkspaceRootCandidate {
+  raw: string;
+  norm: string;
+  isWin: boolean;
+  label: string;
+  isPrimary: boolean;
+}
+
+function getNormalizedBasename(normPath: string): string {
+  const trimmed = normPath.replace(/\/+$/, '');
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
+}
+
+function buildSortedWorkspaceRoots(
+  cwd?: string,
+  additionalDirectories?: readonly string[]
+): { normCwd: string; isWinCwd: boolean; roots: WorkspaceRootCandidate[] } {
+  const normCwd = cwd ? normalizeLexicalPath(cleanRawPath(cwd)) : '';
+  const isWinCwd = /^[A-Za-z]:\//.test(normCwd);
+  const roots: WorkspaceRootCandidate[] = [];
+  const seen = new Set<string>();
+
+  if (normCwd) {
+    const key = isWinCwd ? normCwd.toLowerCase() : normCwd;
+    seen.add(key);
+    roots.push({
+      raw: cwd || normCwd,
+      norm: normCwd,
+      isWin: isWinCwd,
+      label: getNormalizedBasename(normCwd),
+      isPrimary: true,
+    });
+  }
+
+  for (const raw of additionalDirectories || []) {
+    const norm = normalizeLexicalPath(cleanRawPath(raw));
+    if (!norm) continue;
+    const isWin = /^[A-Za-z]:\//.test(norm);
+    const key = isWin ? norm.toLowerCase() : norm;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    roots.push({
+      raw,
+      norm,
+      isWin,
+      label: getNormalizedBasename(norm),
+      isPrimary: false,
+    });
+  }
+
+  // Longest full path prefix wins so nested additional repositories (e.g. D:/repo/sub inside D:/repo)
+  // attribute child files to the nested repo rather than its parent workspace; primary wins exact ties.
+  roots.sort((a, b) => {
+    if (b.norm.length !== a.norm.length) return b.norm.length - a.norm.length;
+    if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+    return 0;
+  });
+
+  return { normCwd, isWinCwd, roots };
+}
+
 function resolvePathEntry(
   rawPath: string,
   normCwd: string,
-  isWinCwd: boolean
-): { path: string; displayPath: string; inWorkspace: boolean; dedupeKey: string } | null {
+  isWinCwd: boolean,
+  roots: readonly WorkspaceRootCandidate[] = []
+): {
+  path: string;
+  displayPath: string;
+  inWorkspace: boolean;
+  workspaceCwd?: string;
+  workspaceRelativePath?: string;
+  dedupeKey: string;
+} | null {
   const cleaned = cleanRawPath(rawPath);
   if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned === '/dev/null') return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned)) return null;
@@ -179,29 +253,46 @@ function resolvePathEntry(
   }
 
   const isWinPath = isWinCwd || /^[A-Za-z]:\//.test(resolved);
-  let inWorkspace: boolean;
-  let displayPath: string;
+  let inWorkspace = false;
+  let displayPath = resolved;
+  let workspaceCwd: string | undefined;
+  let workspaceRelativePath: string | undefined;
 
-  if (normCwd) {
-    const cmpPath = isWinCwd ? resolved.toLowerCase() : resolved;
-    const cmpCwd = isWinCwd ? normCwd.toLowerCase() : normCwd;
-    const cmpPrefix = cmpCwd.endsWith('/') ? cmpCwd : `${cmpCwd}/`;
-    if (cmpPath.startsWith(cmpPrefix)) {
-      inWorkspace = true;
-      displayPath = resolved.slice(cmpPrefix.length);
-    } else {
-      inWorkspace = false;
-      displayPath = resolved;
+  if (roots.length > 0) {
+    for (const root of roots) {
+      const cmpPath = root.isWin ? resolved.toLowerCase() : resolved;
+      const cmpRoot = root.isWin ? root.norm.toLowerCase() : root.norm;
+      const cmpPrefix = cmpRoot.endsWith('/') ? cmpRoot : `${cmpRoot}/`;
+      if (cmpPath.startsWith(cmpPrefix)) {
+        const rel = resolved.slice(cmpPrefix.length);
+        if (rel && rel !== '.') {
+          inWorkspace = true;
+          displayPath = root.isPrimary ? rel : `[${root.label}]/${rel}`;
+          workspaceCwd = root.raw;
+          workspaceRelativePath = rel;
+          break;
+        }
+      }
     }
-  } else {
+  } else if (!normCwd) {
     inWorkspace = !isAbsoluteCleanedPath(resolved) && resolved !== '..' && !resolved.startsWith('../');
     displayPath = resolved;
+    if (inWorkspace) {
+      workspaceRelativePath = displayPath;
+    }
   }
 
   if (!displayPath || displayPath === '.') return null;
 
   const dedupeKey = isWinPath ? resolved.toLowerCase() : resolved;
-  return { path: resolved, displayPath, inWorkspace, dedupeKey };
+  return {
+    path: resolved,
+    displayPath,
+    inWorkspace,
+    ...(workspaceCwd ? { workspaceCwd } : {}),
+    ...(workspaceRelativePath ? { workspaceRelativePath } : {}),
+    dedupeKey,
+  };
 }
 
 interface RawFileCandidate {
@@ -532,9 +623,12 @@ export function extractToolChangedFileHints(
  * Extracts and aggregates all files mutated by completed file-modifying tools within a single assistant message.
  * Deduplicates across Windows/POSIX slash & case differences and tracks edit counts and net change kinds.
  */
-export function extractTurnChangedFiles(blocks: readonly ChatBlock[], cwd?: string): TurnChangedFile[] {
-  const normCwd = cwd ? normalizeLexicalPath(cleanRawPath(cwd)) : '';
-  const isWinCwd = /^[A-Za-z]:\//.test(normCwd);
+export function extractTurnChangedFiles(
+  blocks: readonly ChatBlock[],
+  cwd?: string,
+  additionalDirectories?: readonly string[]
+): TurnChangedFile[] {
+  const { normCwd, isWinCwd, roots } = buildSortedWorkspaceRoots(cwd, additionalDirectories);
 
   const entriesByKey = new Map<string, TurnChangedFile>();
 
@@ -548,7 +642,7 @@ export function extractTurnChangedFiles(blocks: readonly ChatBlock[], cwd?: stri
     // Deduplicate within a single tool call so multi-source hints never inflate editCount
     const seenInTool = new Set<string>();
     for (const candidate of rawCandidates) {
-      const resolved = resolvePathEntry(candidate.rawPath, normCwd, isWinCwd);
+      const resolved = resolvePathEntry(candidate.rawPath, normCwd, isWinCwd, roots);
       if (!resolved) continue;
       if (seenInTool.has(resolved.dedupeKey)) continue;
       seenInTool.add(resolved.dedupeKey);
@@ -559,6 +653,8 @@ export function extractTurnChangedFiles(blocks: readonly ChatBlock[], cwd?: stri
           path: resolved.path,
           displayPath: resolved.displayPath,
           inWorkspace: resolved.inWorkspace,
+          ...(resolved.workspaceCwd ? { workspaceCwd: resolved.workspaceCwd } : {}),
+          ...(resolved.workspaceRelativePath ? { workspaceRelativePath: resolved.workspaceRelativePath } : {}),
           changeKind: candidate.changeKind,
           editCount: 1,
           ...(candidate.line !== undefined ? { startLine: candidate.line } : {}),
@@ -653,7 +749,8 @@ export function resolveAssistantTurnChangeBuckets(
  */
 export function collectTurnChangedFilesByMessageId(
   messages: readonly ChatMessage[],
-  cwd?: string
+  cwd?: string,
+  additionalDirectories?: readonly string[]
 ): Map<string, TurnChangedFile[]> {
   const buckets = resolveAssistantTurnChangeBuckets(messages);
   const result = new Map<string, TurnChangedFile[]>();
@@ -665,7 +762,7 @@ export function collectTurnChangedFilesByMessageId(
       bucket?.priorBlocks && bucket.priorBlocks.length > 0
         ? [...bucket.priorBlocks, ...msg.blocks]
         : msg.blocks;
-    const files = extractTurnChangedFiles(blocks, cwd);
+    const files = extractTurnChangedFiles(blocks, cwd, additionalDirectories);
     if (files.length > 0) {
       result.set(msg.id, files);
     }

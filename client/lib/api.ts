@@ -241,7 +241,7 @@ export const api = {
   },
   createSession: (
     cwd: string,
-    prefs?: { model?: string; thoughtLevel?: string; mode?: string },
+    prefs?: { model?: string; thoughtLevel?: string; mode?: string; additionalDirectories?: string[] },
     clientRequestId?: string
   ) =>
     fetchJson<SessionSnapshot>('/api/sessions', {
@@ -252,6 +252,31 @@ export const api = {
         ...(clientRequestId ? { clientRequestId } : {}),
       }),
     }),
+  updateSessionDirectories: async (
+    sessionId: string,
+    additionalDirectories: string[],
+    timeoutMs = 30_000
+  ): Promise<SessionSnapshot> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<SessionSnapshot>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/directories`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ additionalDirectories }),
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('更新会话附加目录超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
   forkSession: (
     sessionId: string,
     payload: ForkSessionRequest = {},
@@ -556,8 +581,18 @@ export const api = {
       signal ? { signal } : undefined
     );
   },
-  searchFiles: (cwd: string, q: string, signal?: AbortSignal) => {
+  searchFiles: (
+    cwd: string,
+    q: string,
+    signal?: AbortSignal,
+    extraCwds?: readonly string[]
+  ) => {
     const params = new URLSearchParams({ cwd, q });
+    if (extraCwds && extraCwds.length > 0) {
+      for (const dir of extraCwds) {
+        if (dir && dir.trim()) params.append('extraCwd', dir);
+      }
+    }
     return fetchJson<WorkspaceFilesSearchResponse>(
       `/api/workspaces/files?${params.toString()}`,
       signal ? { signal } : undefined

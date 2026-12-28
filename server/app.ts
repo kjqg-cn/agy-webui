@@ -14,6 +14,7 @@ import { CliBridge } from './cli-bridge.js';
 import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion, resolveProjectRoot } from './config.js';
 import { createApiRouter } from './routes.js';
+import { SESSION_DIRS_FILE_NAME, SessionDirsStore } from './session-dirs-store.js';
 import { SessionManager } from './session-manager.js';
 import { RunningQuotaRefresher } from './running-quota-refresher.js';
 import { SNIPPETS_FILE_NAME, SnippetStore } from './snippet-store.js';
@@ -69,6 +70,9 @@ const attachments = new AttachmentStore();
 const turnMetrics = new TurnMetricsStore({
   filePath: path.join(config.projectRoot, TURN_METRICS_FILE_NAME),
 });
+const sessionDirs = new SessionDirsStore({
+  filePath: path.join(config.projectRoot, SESSION_DIRS_FILE_NAME),
+});
 const snippets = new SnippetStore({
   filePath: path.join(config.projectRoot, SNIPPETS_FILE_NAME),
 });
@@ -88,6 +92,7 @@ const sessions = new SessionManager(acp, workspaces, {
   applyCliPermissions: config.applyCliPermissions,
   attachments,
   turnMetrics,
+  sessionDirs,
   bootId,
   isSocketAuthorized: (ws) => wsSessionGuard.isSocketAuthorized(ws),
   onTurnFinished: (sessionId) => {
@@ -313,6 +318,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     type: 'acp_status',
     connected: acpStatus.connected,
     version: acpStatus.version,
+    capabilities: acp.getSessionCapabilities(),
     bootId,
   });
 
