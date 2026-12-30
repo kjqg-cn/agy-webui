@@ -294,6 +294,21 @@ export class TurnMetricsStore {
     return out.sort((a, b) => a.userTurnIndex - b.userTurnIndex);
   }
 
+  deleteSession(sessionId: string): number {
+    if (!sessionId) return 0;
+    let removed = 0;
+    for (const [key, entry] of Array.from(this.entries.entries())) {
+      if (entry.sessionId === sessionId) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.persistToDisk();
+    }
+    return removed;
+  }
+
   size(): number {
     return this.entries.size;
   }

@@ -1611,7 +1611,7 @@ export function ChatArea({
         className={`absolute right-4 bottom-4 flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-lg backdrop-blur transition-all duration-200 ease-out active:scale-95 ${
           session.hasNewerMessages
             ? 'border-indigo-500/40 bg-indigo-600 text-white hover:bg-indigo-500 dark:border-sky-400/40 dark:bg-indigo-600 dark:hover:bg-indigo-500'
-            : 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200'
+            : 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:bg-slate-800'
         } ${
           pinnedToBottom && !session.hasNewerMessages
             ? 'pointer-events-none translate-y-3 scale-95 opacity-0'

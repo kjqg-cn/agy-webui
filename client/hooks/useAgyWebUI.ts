@@ -13,6 +13,8 @@ import {
   type PendingPermission,
   type PromptSnippet,
   type ServerWsMessage,
+  type SessionMetaPatchRequest,
+  type SessionMetaUpdateResponse,
   type SessionSnapshot,
   type SessionSummary,
   type SystemStatus,
@@ -91,6 +93,7 @@ import {
   promoteSideChatSession,
   readSideChatStore,
   recordSideChatBinding,
+  removeDeletedSessionFromSideChatStore,
   SIDECHAT_BINDINGS_STORAGE_KEY,
   unbindSideChatForParent,
   type SideChatBinding,
@@ -303,13 +306,37 @@ export function useAgyWebUI() {
   const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionBlockingLoad, setSessionBlockingLoad] = useState(false);
   const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
+  const pendingSessionIdRef = useRef<string | null>(null);
+  const startDraftSessionRef = useRef<(() => void) | null>(null);
+  const refreshSessionsRef = useRef<((workspace?: string, all?: boolean, force?: boolean) => Promise<void>) | null>(null);
+  const [lastDeletedSession, setLastDeletedSession] = useState<{ sessionId: string; seq: number } | null>(null);
+  const deletedSessionSeqRef = useRef(0);
+  const deletedSessionIdsRef = useRef<Set<string>>(new Set());
+  const metaMutationSeqRef = useRef(0);
+  const sessionMetaEpochRef = useRef<
+    Map<
+      string,
+      {
+        metaVersion?: number;
+        localSeq: number;
+        title: string;
+        customTitle: string | null;
+        originalTitle?: string;
+        pinned: boolean;
+        archived: boolean;
+        titleFromLiveDelta?: boolean;
+      }
+    >
+  >(new Map());
   const sessionLoadingRef = useRef(false);
   const setSessionLoadingSync = useCallback(
     (loading: boolean, blocking = false, nextPendingSessionId: string | null = null) => {
+      const resolvedPending = loading ? nextPendingSessionId : null;
       sessionLoadingRef.current = loading;
+      pendingSessionIdRef.current = resolvedPending;
       setSessionLoading(loading);
       setSessionBlockingLoad(loading ? blocking : false);
-      setPendingSessionId(loading ? nextPendingSessionId : null);
+      setPendingSessionId(resolvedPending);
     },
     []
   );
@@ -943,6 +970,261 @@ export function useAgyWebUI() {
     }
   }, []);
 
+  const resetPerGenerationMetaCaches = useCallback(() => {
+    deletedSessionIdsRef.current.clear();
+    sessionMetaEpochRef.current.clear();
+  }, []);
+
+  const recordDeletedSessionTombstone = useCallback((deletedId: string) => {
+    const set = deletedSessionIdsRef.current;
+    set.delete(deletedId);
+    set.add(deletedId);
+    if (set.size > 500) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    sessionMetaEpochRef.current.delete(deletedId);
+  }, []);
+
+  const recordFreshSessionMeta = useCallback(
+    (
+      meta: {
+        sessionId: string;
+        title: string;
+        customTitle: string | null;
+        originalTitle?: string;
+        pinned: boolean;
+        archived: boolean;
+        metaVersion?: number;
+        bootId?: string;
+      },
+      reqLocalSeqBefore?: number
+    ): {
+      accepted: boolean;
+      resolvedMeta?: {
+        sessionId: string;
+        title: string;
+        customTitle: string | null;
+        originalTitle?: string;
+        pinned: boolean;
+        archived: boolean;
+        metaVersion?: number;
+        bootId?: string;
+      };
+    } => {
+      if (meta.bootId && !versionTrackerRef.current.isActiveGeneration(meta.bootId)) {
+        return { accepted: false };
+      }
+      if (deletedSessionIdsRef.current.has(meta.sessionId)) {
+        return { accepted: false };
+      }
+      const prev = sessionMetaEpochRef.current.get(meta.sessionId);
+      const hasBothVersions =
+        typeof meta.metaVersion === 'number' && typeof prev?.metaVersion === 'number';
+      if (prev && hasBothVersions && meta.metaVersion! < prev.metaVersion!) {
+        return { accepted: false };
+      }
+      let effectiveTitle = meta.title;
+      let effectiveOriginalTitle =
+        meta.originalTitle !== undefined ? meta.originalTitle : prev?.originalTitle;
+      const versionNotNewer = !hasBothVersions || meta.metaVersion! <= prev!.metaVersion!;
+      if (prev && reqLocalSeqBefore !== undefined && prev.localSeq > reqLocalSeqBefore) {
+        if (prev.titleFromLiveDelta && !meta.customTitle) {
+          // A live unversioned ACP auto-title delta arrived while this HTTP PATCH was in flight:
+          // preserve the newer live title while still accepting the PATCH's pinned/archived state.
+          effectiveTitle = prev.title;
+          effectiveOriginalTitle = prev.originalTitle ?? prev.title;
+        } else if (versionNotNewer) {
+          return { accepted: false };
+        }
+      }
+      const nextSeq = ++metaMutationSeqRef.current;
+      const resolvedMetaVersion =
+        typeof meta.metaVersion === 'number' ? meta.metaVersion : prev?.metaVersion;
+      sessionMetaEpochRef.current.set(meta.sessionId, {
+        metaVersion: resolvedMetaVersion,
+        localSeq: nextSeq,
+        title: effectiveTitle,
+        customTitle: meta.customTitle,
+        originalTitle: effectiveOriginalTitle,
+        pinned: meta.pinned,
+        archived: meta.archived,
+        titleFromLiveDelta: false,
+      });
+      if (sessionMetaEpochRef.current.size > 500) {
+        const oldest = sessionMetaEpochRef.current.keys().next().value;
+        if (oldest !== undefined) sessionMetaEpochRef.current.delete(oldest);
+      }
+      return {
+        accepted: true,
+        resolvedMeta: {
+          ...meta,
+          title: effectiveTitle,
+          originalTitle: effectiveOriginalTitle,
+          metaVersion: resolvedMetaVersion,
+        },
+      };
+    },
+    []
+  );
+
+  const reconcileSnapshotWithLatestMeta = useCallback(
+    <T extends SessionSnapshot>(snap: T, reqLocalSeqBefore?: number): T => {
+      const prev = sessionMetaEpochRef.current.get(snap.sessionId);
+      const snapVer = typeof snap.metaVersion === 'number' ? snap.metaVersion : undefined;
+      const staleByVersion = Boolean(
+        prev && snapVer !== undefined && prev.metaVersion !== undefined && snapVer < prev.metaVersion
+      );
+      const staleByInFlightSeq = Boolean(
+        prev &&
+          reqLocalSeqBefore !== undefined &&
+          prev.localSeq > reqLocalSeqBefore &&
+          (snapVer === undefined || prev.metaVersion === undefined || snapVer <= prev.metaVersion)
+      );
+      if (prev && (staleByVersion || staleByInFlightSeq)) {
+        return {
+          ...snap,
+          title: prev.title,
+          customTitle: prev.customTitle || undefined,
+          ...(prev.originalTitle !== undefined ? { originalTitle: prev.originalTitle || undefined } : {}),
+          pinned: prev.pinned || undefined,
+          archived: prev.archived || undefined,
+          ...(prev.metaVersion !== undefined ? { metaVersion: prev.metaVersion } : {}),
+        };
+      }
+      if (snapVer !== undefined && (!prev || prev.metaVersion === undefined || snapVer >= prev.metaVersion)) {
+        const nextSeq = ++metaMutationSeqRef.current;
+        sessionMetaEpochRef.current.set(snap.sessionId, {
+          metaVersion: snapVer,
+          localSeq: nextSeq,
+          title: snap.title,
+          customTitle: snap.customTitle ?? null,
+          originalTitle: snap.originalTitle,
+          pinned: Boolean(snap.pinned),
+          archived: Boolean(snap.archived),
+          titleFromLiveDelta: false,
+        });
+      }
+      return snap;
+    },
+    []
+  );
+
+  const applySessionMetaUpdate = useCallback(
+    (
+      rawMeta: {
+        sessionId: string;
+        title: string;
+        customTitle: string | null;
+        originalTitle?: string;
+        pinned: boolean;
+        archived: boolean;
+        metaVersion?: number;
+        bootId?: string;
+      },
+      reqLocalSeqBefore?: number
+    ): boolean => {
+      const recorded = recordFreshSessionMeta(rawMeta, reqLocalSeqBefore);
+      if (!recorded.accepted || !recorded.resolvedMeta) {
+        return false;
+      }
+      const meta = recorded.resolvedMeta;
+      setSessions((prev) => {
+        const updated = prev.map((s) => {
+          if (s.sessionId !== meta.sessionId) return s;
+          const next: SessionSummary = {
+            ...s,
+            title: meta.title,
+            pinned: meta.pinned || undefined,
+            archived: meta.archived || undefined,
+            ...(typeof meta.metaVersion === 'number' ? { metaVersion: meta.metaVersion } : {}),
+          };
+          if (meta.customTitle) {
+            next.customTitle = meta.customTitle;
+          } else {
+            delete next.customTitle;
+          }
+          if (meta.originalTitle !== undefined) {
+            next.originalTitle = meta.originalTitle || undefined;
+          }
+          return next;
+        });
+        sessionsRef.current = updated;
+        return updated;
+      });
+      updateActiveSession((prev) => {
+        if (!prev || prev.sessionId !== meta.sessionId) return prev;
+        return {
+          ...prev,
+          title: meta.title,
+          customTitle: meta.customTitle || undefined,
+          ...(meta.originalTitle !== undefined ? { originalTitle: meta.originalTitle || undefined } : {}),
+          pinned: meta.pinned || undefined,
+          archived: meta.archived || undefined,
+          ...(typeof meta.metaVersion === 'number' ? { metaVersion: meta.metaVersion } : {}),
+        };
+      });
+      updateSideChatSession((prev) => {
+        if (!prev || prev.sessionId !== meta.sessionId) return prev;
+        return {
+          ...prev,
+          title: meta.title,
+          customTitle: meta.customTitle || undefined,
+          ...(meta.originalTitle !== undefined ? { originalTitle: meta.originalTitle || undefined } : {}),
+          pinned: meta.pinned || undefined,
+          archived: meta.archived || undefined,
+          ...(typeof meta.metaVersion === 'number' ? { metaVersion: meta.metaVersion } : {}),
+        };
+      });
+      return true;
+    },
+    [recordFreshSessionMeta, updateActiveSession, updateSideChatSession]
+  );
+
+  const applySessionDeletedState = useCallback(
+    (deletedId: string) => {
+      recordDeletedSessionTombstone(deletedId);
+      setLastDeletedSession({ sessionId: deletedId, seq: ++deletedSessionSeqRef.current });
+      setSessions((prev) => prev.filter((s) => s.sessionId !== deletedId));
+      updateSessionActivity((prev) => {
+        const nextRunning = { ...prev.runningIds };
+        const nextUnread = { ...prev.unreadBySession };
+        const nextUnreadAt = prev.unreadAtBySession ? { ...prev.unreadAtBySession } : undefined;
+        delete nextRunning[deletedId];
+        delete nextUnread[deletedId];
+        if (nextUnreadAt) delete nextUnreadAt[deletedId];
+        return {
+          ...prev,
+          runningIds: nextRunning,
+          unreadBySession: nextUnread,
+          ...(nextUnreadAt ? { unreadAtBySession: nextUnreadAt } : {}),
+        };
+      });
+      removeStoredSessionUnread(deletedId);
+      setBackgroundNotice((curr) => (curr?.sessionId === deletedId ? null : curr));
+      setForkNotice((curr) => (curr?.targetSessionId === deletedId ? null : curr));
+      setGlobalPermissions((prev) => prev.filter((p) => p.sessionId !== deletedId));
+      setGlobalElicitations((prev) => prev.filter((e) => e.sessionId !== deletedId));
+      setPendingForkFollowUpBySession((prev) => {
+        if (!(deletedId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedId];
+        return next;
+      });
+      setSideChatStoreSync(removeDeletedSessionFromSideChatStore(deletedId));
+      if (sideChatSessionIdRef.current === deletedId) {
+        detachSideChatView();
+      }
+      if (activeSessionIdRef.current === deletedId || pendingSessionIdRef.current === deletedId) {
+        openRequestIdRef.current += 1;
+        startDraftSessionRef.current?.();
+      } else if (readSessionIdFromHash() === deletedId) {
+        writeSessionIdToHash(null);
+      }
+    },
+    [detachSideChatView, recordDeletedSessionTombstone, setSideChatStoreSync, updateSessionActivity]
+  );
+
   const refreshSessions = useCallback(
     async (workspace?: string, all = showAllWorkspacesRef.current, force = false) => {
       // Check active scope BEFORE bumping sequence or toggling loading state (R13-03)
@@ -952,6 +1234,7 @@ export function useAgyWebUI() {
       }
       const reqId = ++sessionsReqIdRef.current;
       const runEpochBefore = runStateEpochRef.current;
+      const metaEpochBefore = metaMutationSeqRef.current;
       setSessionsLoading(true);
       try {
         const res = await api.listSessions(all ? undefined : workspace, force);
@@ -960,6 +1243,10 @@ export function useAgyWebUI() {
         if (!all && selectedWorkspaceRef.current && workspace !== selectedWorkspaceRef.current) {
           return;
         }
+        if (res.bootId && !versionTrackerRef.current.isActiveGeneration(res.bootId)) {
+          return;
+        }
+        const liveRawSessions = res.sessions.filter((s) => !deletedSessionIdsRef.current.has(s.sessionId));
         const skipRunStateMerge = runStateSyncEpochRef.current > runEpochBefore;
         const protectedSessionIds = new Set<string>();
         if (!skipRunStateMerge) {
@@ -969,28 +1256,90 @@ export function useAgyWebUI() {
         }
         const currentId = activeSessionIdRef.current;
         const nextActivity = updateSessionActivity((prev) =>
-          applySessionListRefresh(prev, res.sessions, {
+          applySessionListRefresh(prev, liveRawSessions, {
             isAllWorkspaces: all,
             activeSessionId: currentId,
             protectedSessionIds,
             skipRunStateMerge,
           })
         );
-        const nextSessions = res.sessions.map((s) => {
+        const nextSessions = liveRawSessions.map((s) => {
           const liveRunning = Boolean(nextActivity.runningIds[s.sessionId]);
-          return s.isRunning === liveRunning ? s : { ...s, isRunning: liveRunning };
+          const latestMeta = sessionMetaEpochRef.current.get(s.sessionId);
+          let merged: SessionSummary = s.isRunning === liveRunning ? { ...s } : { ...s, isRunning: liveRunning };
+          if (latestMeta) {
+            const incomingVer = typeof s.metaVersion === 'number' ? s.metaVersion : undefined;
+            const latestVer = latestMeta.metaVersion;
+            const keepLatest =
+              incomingVer !== undefined && latestVer !== undefined
+                ? incomingVer < latestVer || (incomingVer === latestVer && latestMeta.localSeq > metaEpochBefore)
+                : latestMeta.localSeq > metaEpochBefore;
+            if (keepLatest) {
+              merged = {
+                ...merged,
+                title: latestMeta.title,
+                pinned: latestMeta.pinned || undefined,
+                archived: latestMeta.archived || undefined,
+                ...(latestVer !== undefined ? { metaVersion: latestVer } : {}),
+              };
+              if (latestMeta.customTitle) merged.customTitle = latestMeta.customTitle;
+              else delete merged.customTitle;
+              if (latestMeta.originalTitle !== undefined) {
+                merged.originalTitle = latestMeta.originalTitle || undefined;
+              }
+            } else if (incomingVer !== undefined && (latestVer === undefined || incomingVer > latestVer)) {
+              sessionMetaEpochRef.current.set(s.sessionId, {
+                metaVersion: incomingVer,
+                localSeq: ++metaMutationSeqRef.current,
+                title: merged.title,
+                customTitle: merged.customTitle ?? null,
+                originalTitle: merged.originalTitle,
+                pinned: Boolean(merged.pinned),
+                archived: Boolean(merged.archived),
+              });
+            }
+          } else if (typeof s.metaVersion === 'number') {
+            sessionMetaEpochRef.current.set(s.sessionId, {
+              metaVersion: s.metaVersion,
+              localSeq: metaEpochBefore,
+              title: merged.title,
+              customTitle: merged.customTitle ?? null,
+              originalTitle: merged.originalTitle,
+              pinned: Boolean(merged.pinned),
+              archived: Boolean(merged.archived),
+            });
+          }
+          return merged;
         });
         sessionsRef.current = nextSessions;
         setSessions(nextSessions);
         setSessionsScope({ all, workspace: all ? '' : workspace || '' });
         if (currentId) {
-          const matched = res.sessions.find((s) => s.sessionId === currentId);
-          if (matched?.title) {
-            updateActiveSession((prev) =>
-              prev && prev.sessionId === currentId && prev.title !== matched.title
-                ? { ...prev, title: matched.title }
-                : prev
-            );
+          const matched = nextSessions.find((s) => s.sessionId === currentId);
+          if (matched) {
+            updateActiveSession((prev) => {
+              if (!prev || prev.sessionId !== currentId) return prev;
+              const nextPinned = matched.pinned || undefined;
+              const nextArchived = matched.archived || undefined;
+              const nextCustom = matched.customTitle || undefined;
+              if (
+                prev.title === matched.title &&
+                prev.customTitle === nextCustom &&
+                prev.pinned === nextPinned &&
+                prev.archived === nextArchived
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                title: matched.title,
+                customTitle: nextCustom,
+                ...(matched.originalTitle !== undefined ? { originalTitle: matched.originalTitle || undefined } : {}),
+                pinned: nextPinned,
+                archived: nextArchived,
+                ...(typeof matched.metaVersion === 'number' ? { metaVersion: matched.metaVersion } : {}),
+              };
+            });
           }
         }
       } catch (err) {
@@ -1007,13 +1356,19 @@ export function useAgyWebUI() {
     [updateActiveSession, updateSessionActivity]
   );
 
+  useEffect(() => {
+    refreshSessionsRef.current = refreshSessions;
+  }, [refreshSessions]);
+
   const refreshStatus = useCallback(async () => {
     const wsEpochBefore = wsBootEpochRef.current;
     const wsAcpEpochBefore = wsAcpStatusEpochRef.current;
     try {
       const st = await api.getStatus();
       if (wsBootEpochRef.current === wsEpochBefore) {
-        versionTrackerRef.current.syncBootId(st.bootId);
+        if (versionTrackerRef.current.syncBootId(st.bootId)) {
+          resetPerGenerationMetaCaches();
+        }
       }
       const wsLatest = wsAcpStatusEpochRef.current > wsAcpEpochBefore ? latestWsAcpStatusRef.current : null;
       const mergedStatus: SystemStatus =
@@ -1031,7 +1386,7 @@ export function useAgyWebUI() {
     } catch {
       // Ignore transient status refresh errors
     }
-  }, []);
+  }, [resetPerGenerationMetaCaches]);
 
   const refreshUsage = useCallback(async (force = false) => {
     setUsageLoading(true);
@@ -1182,14 +1537,16 @@ export function useAgyWebUI() {
     const initialHashSid = !activeSessionIdRef.current ? readSessionIdFromHash() : null;
     const bootstrapReqId = initialHashSid ? ++openRequestIdRef.current : null;
     if (initialHashSid) {
-      setSessionLoadingSync(true, true);
+      setSessionLoadingSync(true, true, initialHashSid);
     }
     try {
       const wsEpochBefore = wsBootEpochRef.current;
       const wsAcpEpochBefore = wsAcpStatusEpochRef.current;
       const st = await api.getStatus();
       if (wsBootEpochRef.current === wsEpochBefore) {
-        versionTrackerRef.current.syncBootId(st.bootId);
+        if (versionTrackerRef.current.syncBootId(st.bootId)) {
+          resetPerGenerationMetaCaches();
+        }
       }
       const wsLatest = wsAcpStatusEpochRef.current > wsAcpEpochBefore ? latestWsAcpStatusRef.current : null;
       const mergedStatus: SystemStatus =
@@ -1229,15 +1586,20 @@ export function useAgyWebUI() {
       // Restore active session across browser refresh if hash #s=<id> is present (lightweight load, no ACP recycle)
       const hashSid = initialHashSid || readSessionIdFromHash();
       if (hashSid && !activeSessionIdRef.current) {
+        if (deletedSessionIdsRef.current.has(hashSid)) {
+          writeSessionIdToHash(null);
+          return;
+        }
         if (bootstrapReqId !== null && openRequestIdRef.current !== bootstrapReqId) {
           return;
         }
         const reqId = bootstrapReqId ?? ++openRequestIdRef.current;
         if (bootstrapReqId === null) {
-          setSessionLoadingSync(true, true);
+          setSessionLoadingSync(true, true, hashSid);
         }
         try {
-          const snap = await api.loadSession(
+          const reqMetaSeqBefore = metaMutationSeqRef.current;
+          const rawSnap = await api.loadSession(
             hashSid,
             undefined,
             false,
@@ -1245,9 +1607,14 @@ export function useAgyWebUI() {
             getAdaptiveMessageLimit()
           );
           if (openRequestIdRef.current !== reqId) return;
-          if (!versionTrackerRef.current.shouldApplySnapshot(snap.sessionId, snap.stateVersion, snap.bootId)) {
+          if (deletedSessionIdsRef.current.has(rawSnap.sessionId)) {
+            writeSessionIdToHash(null);
             return;
           }
+          if (!versionTrackerRef.current.shouldApplySnapshot(rawSnap.sessionId, rawSnap.stateVersion, rawSnap.bootId)) {
+            return;
+          }
+          const snap = reconcileSnapshotWithLatestMeta(rawSnap, reqMetaSeqBefore);
           setActiveSessionSync(snap);
           syncPendingFromSnapshot(snap);
           prevRunningRef.current = snap.isRunning;
@@ -1281,6 +1648,8 @@ export function useAgyWebUI() {
     refreshAppearance,
     refreshGitStatus,
     refreshPromptSnippets,
+    reconcileSnapshotWithLatestMeta,
+    resetPerGenerationMetaCaches,
     setActiveSessionSync,
     setSelectedWorkspaceSync,
     setSessionLoadingSync,
@@ -1331,7 +1700,9 @@ export function useAgyWebUI() {
           const bootChanged = msg.bootId
             ? (() => {
                 wsBootEpochRef.current += 1;
-                return versionTrackerRef.current.syncBootId(msg.bootId);
+                const changed = versionTrackerRef.current.syncBootId(msg.bootId);
+                if (changed) resetPerGenerationMetaCaches();
+                return changed;
               })()
             : false;
           wsAcpStatusEpochRef.current += 1;
@@ -1407,7 +1778,10 @@ export function useAgyWebUI() {
           });
           break;
         }
-        case 'session_snapshot':
+        case 'session_snapshot': {
+          if (deletedSessionIdsRef.current.has(msg.snapshot.sessionId)) {
+            break;
+          }
           if (
             !versionTrackerRef.current.shouldApplySnapshot(
               msg.snapshot.sessionId,
@@ -1417,54 +1791,55 @@ export function useAgyWebUI() {
           ) {
             break;
           }
+          const incomingSnap = reconcileSnapshotWithLatestMeta(msg.snapshot);
           dirUpdateObservedSeqRef.current.set(
-            msg.snapshot.sessionId,
-            (dirUpdateObservedSeqRef.current.get(msg.snapshot.sessionId) ?? 0) + 1
+            incomingSnap.sessionId,
+            (dirUpdateObservedSeqRef.current.get(incomingSnap.sessionId) ?? 0) + 1
           );
-          if (msg.snapshot.serverNow) {
-            updateClockOffset(msg.snapshot.serverNow);
+          if (incomingSnap.serverNow) {
+            updateClockOffset(incomingSnap.serverNow);
           }
-          if (msg.snapshot.sessionId === activeSessionIdRef.current) {
+          if (incomingSnap.sessionId === activeSessionIdRef.current) {
             invalidateOlderMessagesLoad();
             updateActiveSession((prev) => {
-              const merged = mergeIncomingSessionSnapshot(prev, msg.snapshot);
+              const merged = mergeIncomingSessionSnapshot(prev, incomingSnap);
               activeSessionIdRef.current = merged.sessionId;
               activeSessionMetaRef.current = { title: merged.title, cwd: merged.cwd };
               activeSessionConfigRef.current = merged.configOptions || [];
               return merged;
             });
-            prevRunningRef.current = msg.snapshot.isRunning;
+            prevRunningRef.current = incomingSnap.isRunning;
             // Reconcile stored per-session prefs with authoritative server snapshot (clears any rejected optimistic write)
-            const stored = readSessionConfigPrefs(msg.snapshot.sessionId);
-            if ((stored.model || stored.thoughtLevel) && msg.snapshot.configOptions.length > 0) {
-              const authModel = msg.snapshot.configOptions.find(
+            const stored = readSessionConfigPrefs(incomingSnap.sessionId);
+            if ((stored.model || stored.thoughtLevel) && incomingSnap.configOptions.length > 0) {
+              const authModel = incomingSnap.configOptions.find(
                 (o) => o.id === 'model' || o.category === 'model'
               )?.currentValue;
-              const authThought = msg.snapshot.configOptions.find(
+              const authThought = incomingSnap.configOptions.find(
                 (o) => o.id === 'thought_level' || o.category === 'thought_level'
               )?.currentValue;
               if (
                 (stored.model && authModel && stored.model !== authModel) ||
                 (stored.thoughtLevel && authThought && stored.thoughtLevel !== authThought)
               ) {
-                writeSessionConfigPrefs(msg.snapshot.sessionId, {
+                writeSessionConfigPrefs(incomingSnap.sessionId, {
                   model: stored.model ? authModel : undefined,
                   thoughtLevel: stored.thoughtLevel ? authThought : undefined,
                 });
               }
             }
-          } else if (msg.snapshot.sessionId === sideChatSessionIdRef.current) {
-            updateSideChatSession((prev) => mergeIncomingSessionSnapshot(prev, msg.snapshot));
-            sideChatPrevRunningRef.current = msg.snapshot.isRunning;
+          } else if (incomingSnap.sessionId === sideChatSessionIdRef.current) {
+            updateSideChatSession((prev) => mergeIncomingSessionSnapshot(prev, incomingSnap));
+            sideChatPrevRunningRef.current = incomingSnap.isRunning;
             if (
-              !msg.snapshot.isRunning &&
-              msg.snapshot.modes &&
-              msg.snapshot.modes.currentModeId !== 'plan' &&
-              msg.snapshot.modes.availableModes.some((m) => m.id === 'plan') &&
-              sideChatStoreRef.current.sideSessionIds[msg.snapshot.sessionId]
+              !incomingSnap.isRunning &&
+              incomingSnap.modes &&
+              incomingSnap.modes.currentModeId !== 'plan' &&
+              incomingSnap.modes.availableModes.some((m) => m.id === 'plan') &&
+              sideChatStoreRef.current.sideSessionIds[incomingSnap.sessionId]
             ) {
-              const targetSid = msg.snapshot.sessionId;
-              void ensureSideChatPlanMode(targetSid, msg.snapshot.modes, false).then((res) => {
+              const targetSid = incomingSnap.sessionId;
+              void ensureSideChatPlanMode(targetSid, incomingSnap.modes, false).then((res) => {
                 if (!res.ok && sideChatSessionIdRef.current === targetSid) {
                   setSideChatErrorForParent(
                     activeSessionIdRef.current,
@@ -1475,32 +1850,41 @@ export function useAgyWebUI() {
             }
           }
           setSessions((prev) =>
-            prev.map((s) =>
-              s.sessionId === msg.snapshot.sessionId
-                ? {
-                    ...s,
-                    title: msg.snapshot.title || s.title,
-                    isRunning: msg.snapshot.isRunning,
-                    pendingPermissionCount: msg.snapshot.pendingPermissions.length,
-                    pendingElicitationCount: (msg.snapshot.pendingElicitations || []).length,
-                  }
-                : s
-            )
+            prev.map((s) => {
+              if (s.sessionId !== incomingSnap.sessionId) return s;
+              const next: SessionSummary = {
+                ...s,
+                title: incomingSnap.title || s.title,
+                pinned: incomingSnap.pinned || undefined,
+                archived: incomingSnap.archived || undefined,
+                ...(typeof incomingSnap.metaVersion === 'number' ? { metaVersion: incomingSnap.metaVersion } : {}),
+                isRunning: incomingSnap.isRunning,
+                pendingPermissionCount: incomingSnap.pendingPermissions.length,
+                pendingElicitationCount: (incomingSnap.pendingElicitations || []).length,
+              };
+              if (incomingSnap.customTitle) next.customTitle = incomingSnap.customTitle;
+              else delete next.customTitle;
+              if (incomingSnap.originalTitle !== undefined) {
+                next.originalTitle = incomingSnap.originalTitle || undefined;
+              }
+              return next;
+            })
           );
-          syncPendingFromSnapshot(msg.snapshot);
+          syncPendingFromSnapshot(incomingSnap);
           if (inFlightPromptAcksRef.current.size > 0) {
-            const snapBootId = msg.bootId ?? msg.snapshot.bootId;
-            for (const m of msg.snapshot.messages) {
+            const snapBootId = msg.bootId ?? incomingSnap.bootId;
+            for (const m of incomingSnap.messages) {
               if (m.clientMessageId) {
-                confirmInFlightPrompt(msg.snapshot.sessionId, m, {
+                confirmInFlightPrompt(incomingSnap.sessionId, m, {
                   bootId: snapBootId,
-                  stateVersion: msg.snapshot.stateVersion,
-                  isRunning: msg.snapshot.isRunning,
+                  stateVersion: incomingSnap.stateVersion,
+                  isRunning: incomingSnap.isRunning,
                 });
               }
             }
           }
           break;
+        }
         case 'session_delta': {
           const isCurrent = msg.sessionId === activeSessionIdRef.current;
           const isSideChat = !isCurrent && msg.sessionId === sideChatSessionIdRef.current;
@@ -1517,28 +1901,73 @@ export function useAgyWebUI() {
               (dirUpdateObservedSeqRef.current.get(msg.sessionId) ?? 0) + 1
             );
           }
+          const isTitleMetaDelta = Boolean(msg.patch.kind === 'metadata_update' && msg.patch.title);
+          const incomingDeltaMetaVer =
+            msg.patch.kind === 'metadata_update' && typeof msg.patch.metaVersion === 'number'
+              ? msg.patch.metaVersion
+              : undefined;
+          const prevTitleMeta = isTitleMetaDelta ? sessionMetaEpochRef.current.get(msg.sessionId) : undefined;
+          const isStaleTitleDelta = Boolean(
+            isTitleMetaDelta &&
+              prevTitleMeta &&
+              incomingDeltaMetaVer !== undefined &&
+              prevTitleMeta.metaVersion !== undefined &&
+              incomingDeltaMetaVer < prevTitleMeta.metaVersion
+          );
+          const effectivePatch =
+            isStaleTitleDelta && msg.patch.kind === 'metadata_update'
+              ? (() => {
+                  const copy = { ...msg.patch };
+                  delete copy.title;
+                  delete copy.metaVersion;
+                  return copy;
+                })()
+              : msg.patch;
+          if (isTitleMetaDelta && !isStaleTitleDelta && msg.patch.kind === 'metadata_update' && msg.patch.title) {
+            const newTitle = msg.patch.title;
+            const existingSummary = sessionsRef.current.find((s) => s.sessionId === msg.sessionId);
+            const resolvedCustomTitle = prevTitleMeta?.customTitle ?? existingSummary?.customTitle ?? null;
+            const nextSeq = ++metaMutationSeqRef.current;
+            const resolvedMetaVer = incomingDeltaMetaVer ?? prevTitleMeta?.metaVersion;
+            sessionMetaEpochRef.current.set(msg.sessionId, {
+              metaVersion: resolvedMetaVer,
+              localSeq: nextSeq,
+              title: newTitle,
+              customTitle: resolvedCustomTitle,
+              originalTitle: resolvedCustomTitle
+                ? (prevTitleMeta?.originalTitle ?? existingSummary?.originalTitle)
+                : newTitle,
+              pinned: prevTitleMeta?.pinned ?? Boolean(existingSummary?.pinned),
+              archived: prevTitleMeta?.archived ?? Boolean(existingSummary?.archived),
+              titleFromLiveDelta: incomingDeltaMetaVer === undefined,
+            });
+            if (sessionMetaEpochRef.current.size > 500) {
+              const oldest = sessionMetaEpochRef.current.keys().next().value;
+              if (oldest !== undefined) sessionMetaEpochRef.current.delete(oldest);
+            }
+          }
           if (isCurrent) {
-            if (msg.patch.kind === 'metadata_update' && msg.patch.title) {
-              activeSessionMetaRef.current = { ...activeSessionMetaRef.current, title: msg.patch.title };
+            if (effectivePatch.kind === 'metadata_update' && effectivePatch.title) {
+              activeSessionMetaRef.current = { ...activeSessionMetaRef.current, title: effectivePatch.title };
             }
             const turnJustFinished =
-              msg.patch.kind === 'running_state' && prevRunningRef.current && !msg.patch.isRunning;
-            if (msg.patch.kind === 'running_state') {
-              prevRunningRef.current = msg.patch.isRunning;
-              if (msg.patch.serverNow) {
-                updateClockOffset(msg.patch.serverNow);
+              effectivePatch.kind === 'running_state' && prevRunningRef.current && !effectivePatch.isRunning;
+            if (effectivePatch.kind === 'running_state') {
+              prevRunningRef.current = effectivePatch.isRunning;
+              if (effectivePatch.serverNow) {
+                updateClockOffset(effectivePatch.serverNow);
               }
             }
             updateActiveSession((prev) => {
               if (!prev || prev.sessionId !== msg.sessionId) return prev;
-              return applySessionDelta(prev, msg.patch);
+              return applySessionDelta(prev, effectivePatch);
             });
-            if (msg.patch.kind === 'message_append') {
-              confirmInFlightPrompt(msg.sessionId, msg.patch.message, { bootId: msg.bootId }, true);
+            if (effectivePatch.kind === 'message_append') {
+              confirmInFlightPrompt(msg.sessionId, effectivePatch.message, { bootId: msg.bootId }, true);
             }
             if (turnJustFinished) {
               const turnError =
-                msg.patch.kind === 'running_state' && msg.patch.lastError ? msg.patch.lastError : null;
+                effectivePatch.kind === 'running_state' && effectivePatch.lastError ? effectivePatch.lastError : null;
               if (!document.hidden) {
                 notifySessionRead(msg.sessionId, true);
               }
@@ -1556,19 +1985,19 @@ export function useAgyWebUI() {
             }
           } else if (isSideChat) {
             const sideTurnJustFinished =
-              msg.patch.kind === 'running_state' && sideChatPrevRunningRef.current && !msg.patch.isRunning;
-            if (msg.patch.kind === 'running_state') {
-              sideChatPrevRunningRef.current = msg.patch.isRunning;
-              if (msg.patch.serverNow) {
-                updateClockOffset(msg.patch.serverNow);
+              effectivePatch.kind === 'running_state' && sideChatPrevRunningRef.current && !effectivePatch.isRunning;
+            if (effectivePatch.kind === 'running_state') {
+              sideChatPrevRunningRef.current = effectivePatch.isRunning;
+              if (effectivePatch.serverNow) {
+                updateClockOffset(effectivePatch.serverNow);
               }
             }
             updateSideChatSession((prev) => {
               if (!prev || prev.sessionId !== msg.sessionId) return prev;
-              return applySessionDelta(prev, msg.patch);
+              return applySessionDelta(prev, effectivePatch);
             });
-            if (msg.patch.kind === 'message_append') {
-              confirmInFlightPrompt(msg.sessionId, msg.patch.message, { bootId: msg.bootId }, true);
+            if (effectivePatch.kind === 'message_append') {
+              confirmInFlightPrompt(msg.sessionId, effectivePatch.message, { bootId: msg.bootId }, true);
             }
             if (sideTurnJustFinished) {
               if (sideChatVisibleRef.current && !document.hidden) {
@@ -1601,11 +2030,23 @@ export function useAgyWebUI() {
               setTurnFinishSeq((n) => n + 1);
             }
           }
-          if (msg.patch.kind === 'metadata_update' && msg.patch.title) {
-            const newTitle = msg.patch.title;
-            setSessions((prev) =>
-              prev.map((s) => (s.sessionId === msg.sessionId ? { ...s, title: newTitle } : s))
-            );
+          if (effectivePatch.kind === 'metadata_update' && effectivePatch.title) {
+            const newTitle = effectivePatch.title;
+            setSessions((prev) => {
+              const updated = prev.map((s) => {
+                if (s.sessionId !== msg.sessionId) return s;
+                return {
+                  ...s,
+                  title: newTitle,
+                  ...(!s.customTitle ? { originalTitle: newTitle } : {}),
+                  ...(typeof effectivePatch.metaVersion === 'number'
+                    ? { metaVersion: effectivePatch.metaVersion }
+                    : {}),
+                };
+              });
+              sessionsRef.current = updated;
+              return updated;
+            });
           }
           if (msg.patch.kind === 'running_state') {
             recordSessionRunEpoch(msg.sessionId);
@@ -1649,6 +2090,26 @@ export function useAgyWebUI() {
           );
           removeStoredSessionUnread(msg.sessionId);
           setBackgroundNotice((curr) => (curr?.sessionId === msg.sessionId ? null : curr));
+          break;
+        }
+        case 'session_meta_updated': {
+          applySessionMetaUpdate({
+            sessionId: msg.sessionId,
+            title: msg.title,
+            customTitle: msg.customTitle,
+            originalTitle: msg.originalTitle,
+            pinned: msg.pinned,
+            archived: msg.archived,
+            metaVersion: msg.metaVersion,
+            bootId: msg.bootId,
+          });
+          break;
+        }
+        case 'session_deleted': {
+          if (msg.bootId && !versionTrackerRef.current.isActiveGeneration(msg.bootId)) {
+            break;
+          }
+          applySessionDeletedState(msg.sessionId);
           break;
         }
         case 'session_run_state': {
@@ -1839,10 +2300,22 @@ export function useAgyWebUI() {
       }
     };
 
+    let hasConnectedOnce = false;
     const client = new ReconnectingWsClient(
       handleWsMessage,
       (connected) => {
         setWsConnected(connected);
+        if (connected) {
+          if (hasConnectedOnce && (showAllWorkspacesRef.current || selectedWorkspaceRef.current)) {
+            // Re-sync sidebar metadata (renames/pins/archives/deletes) missed while offline (P2-02)
+            void refreshSessionsRef.current?.(
+              selectedWorkspaceRef.current,
+              showAllWorkspacesRef.current,
+              false
+            );
+          }
+          hasConnectedOnce = true;
+        }
         if (connected && activeSessionIdRef.current) {
           // Auto-resubscribe on mobile wake/reconnect to recover buffered stream, pending approvals, & session prefs
           client.send({
@@ -1891,6 +2364,13 @@ export function useAgyWebUI() {
       client.send({ type: 'sync_quota' });
       void refreshPromptSnippets();
       void refreshAppearance();
+      if (showAllWorkspacesRef.current || selectedWorkspaceRef.current) {
+        void refreshSessionsRef.current?.(
+          selectedWorkspaceRef.current,
+          showAllWorkspacesRef.current,
+          false
+        );
+      }
       if (activeSessionIdRef.current) {
         markSessionViewed(activeSessionIdRef.current);
         client.send({
@@ -2006,6 +2486,8 @@ export function useAgyWebUI() {
       wsRef.current = null;
     };
   }, [
+    applySessionDeletedState,
+    applySessionMetaUpdate,
     authenticated,
     confirmInFlightPrompt,
     detachSideChatView,
@@ -2013,12 +2495,14 @@ export function useAgyWebUI() {
     invalidateOlderMessagesLoad,
     markSessionViewed,
     notifySessionRead,
+    reconcileSnapshotWithLatestMeta,
     recordSessionRunEpoch,
     refreshBootstrap,
     refreshGitStatus,
     refreshStatus,
     refreshPromptSnippets,
     refreshAppearance,
+    resetPerGenerationMetaCaches,
     setActiveSessionSync,
     setSessionLoadingSync,
     setSideChatErrorForParent,
@@ -2175,6 +2659,10 @@ export function useAgyWebUI() {
     writeSessionIdToHash(null);
   }, [detachSideChatView, invalidateOlderMessagesLoad, setActiveSessionSync, setDraftAdditionalDirsSync, setSessionLoadingSync]);
 
+  useEffect(() => {
+    startDraftSessionRef.current = startDraftSession;
+  }, [startDraftSession]);
+
   const selectWorkspace = useCallback(
     (nextPath: string) => {
       if (!nextPath) return;
@@ -2219,6 +2707,7 @@ export function useAgyWebUI() {
       setSessionLoadingSync(true, false, targetPendingId);
       let deferredCommit = false;
       try {
+        let reqMetaSeqBefore = metaMutationSeqRef.current;
         let snap = await api.loadSession(
           sessionId,
           cwd,
@@ -2227,9 +2716,13 @@ export function useAgyWebUI() {
           getAdaptiveMessageLimit()
         );
         if (openRequestIdRef.current !== reqId) return false;
+        if (deletedSessionIdsRef.current.has(snap.sessionId)) {
+          return false;
+        }
         if (!versionTrackerRef.current.shouldApplySnapshot(snap.sessionId, snap.stateVersion, snap.bootId)) {
           // Validate snapshot BEFORE unsubscribing the current visible session or clearing pending state (R12-04).
           // Retry once on the active server generation; if still stale, keep the current session intact.
+          reqMetaSeqBefore = metaMutationSeqRef.current;
           const retrySnap = await api.loadSession(
             sessionId,
             cwd,
@@ -2238,6 +2731,9 @@ export function useAgyWebUI() {
             getAdaptiveMessageLimit()
           );
           if (openRequestIdRef.current !== reqId) return false;
+          if (deletedSessionIdsRef.current.has(retrySnap.sessionId)) {
+            return false;
+          }
           if (
             !versionTrackerRef.current.shouldApplySnapshot(
               retrySnap.sessionId,
@@ -2250,6 +2746,7 @@ export function useAgyWebUI() {
           }
           snap = retrySnap;
         }
+        snap = reconcileSnapshotWithLatestMeta(snap, reqMetaSeqBefore);
         const prevId = activeSessionIdRef.current;
         const prevSelected = selectedWorkspaceRef.current;
         const workspaceChanged = Boolean(
@@ -2258,6 +2755,8 @@ export function useAgyWebUI() {
         const sessionChanged = prevId !== snap.sessionId;
         const commitLoadedSession = (): boolean => {
           if (openRequestIdRef.current !== reqId) return false;
+          if (deletedSessionIdsRef.current.has(snap.sessionId)) return false;
+          snap = reconcileSnapshotWithLatestMeta(snap, reqMetaSeqBefore);
           try {
             options?.onBeforeCommit?.(snap.sessionId);
             if (prevId && prevId !== snap.sessionId && prevId !== sideChatSessionIdRef.current) {
@@ -2326,6 +2825,7 @@ export function useAgyWebUI() {
     [
       detachSideChatView,
       invalidateOlderMessagesLoad,
+      reconcileSnapshotWithLatestMeta,
       refreshGitStatus,
       setActiveSessionSync,
       setSelectedWorkspaceSync,
@@ -2368,6 +2868,7 @@ export function useAgyWebUI() {
       const bootChanged = Boolean(page.bootId && baseBootId && page.bootId !== baseBootId);
       if (page.cursorExpired || bootChanged) {
         // Server restarted or reloaded session with fresh message IDs: refresh snapshot to restore a valid cursor
+        const reqMetaSeqBefore = metaMutationSeqRef.current;
         const fresh = await api.loadSession(
           targetSessionId,
           current.cwd,
@@ -2378,12 +2879,16 @@ export function useAgyWebUI() {
         if (olderMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
           return false;
         }
+        if (deletedSessionIdsRef.current.has(fresh.sessionId)) {
+          return false;
+        }
         if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
           return false;
         }
-        setActiveSessionSync(fresh);
-        syncPendingFromSnapshot(fresh);
-        prevRunningRef.current = fresh.isRunning;
+        const reconciled = reconcileSnapshotWithLatestMeta(fresh, reqMetaSeqBefore);
+        setActiveSessionSync(reconciled);
+        syncPendingFromSnapshot(reconciled);
+        prevRunningRef.current = reconciled.isRunning;
         return true;
       }
       updateActiveSession((prev) => {
@@ -2407,7 +2912,7 @@ export function useAgyWebUI() {
         setLoadingOlderMessages(false);
       }
     }
-  }, [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
+  }, [reconcileSnapshotWithLatestMeta, setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
 
   const loadNewerMessages = useCallback(async (): Promise<boolean> => {
     if (loadingNewerRef.current) return false;
@@ -2429,6 +2934,7 @@ export function useAgyWebUI() {
         }
         const bootChanged = Boolean(page.bootId && baseBootId && page.bootId !== baseBootId);
         if (page.cursorExpired || bootChanged) {
+          const reqMetaSeqBefore = metaMutationSeqRef.current;
           const fresh = await api.loadSession(
             targetSessionId,
             current.cwd,
@@ -2439,12 +2945,16 @@ export function useAgyWebUI() {
           if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
             return false;
           }
+          if (deletedSessionIdsRef.current.has(fresh.sessionId)) {
+            return false;
+          }
           if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
             return false;
           }
-          setActiveSessionSync(fresh);
-          syncPendingFromSnapshot(fresh);
-          prevRunningRef.current = fresh.isRunning;
+          const reconciled = reconcileSnapshotWithLatestMeta(fresh, reqMetaSeqBefore);
+          setActiveSessionSync(reconciled);
+          syncPendingFromSnapshot(reconciled);
+          prevRunningRef.current = reconciled.isRunning;
           return true;
         }
         let mergedSnapshot: ClientSessionSnapshot | null = null;
@@ -2487,7 +2997,7 @@ export function useAgyWebUI() {
         setLoadingNewerMessages(false);
       }
     }
-  }, [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
+  }, [reconcileSnapshotWithLatestMeta, setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]);
 
   const returnToLatest = useCallback(async (): Promise<boolean> => {
     const current = activeSessionRef.current;
@@ -2502,6 +3012,7 @@ export function useAgyWebUI() {
     setLoadingNewerMessages(true);
     const reqBaseTailSeq = current.tailObservationSeq ?? 0;
     const dirObservedBeforeReturn = dirUpdateObservedSeqRef.current.get(targetSessionId) ?? 0;
+    const reqMetaSeqBefore = metaMutationSeqRef.current;
     try {
       const fresh = await api.loadSession(
         targetSessionId,
@@ -2513,17 +3024,21 @@ export function useAgyWebUI() {
       if (newerMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
         return false;
       }
+      if (deletedSessionIdsRef.current.has(fresh.sessionId)) {
+        return false;
+      }
       if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
         return false;
       }
-      if (fresh.serverNow) {
-        updateClockOffset(fresh.serverNow);
+      const reconciledFresh = reconcileSnapshotWithLatestMeta(fresh, reqMetaSeqBefore);
+      if (reconciledFresh.serverNow) {
+        updateClockOffset(reconciledFresh.serverNow);
       }
       const dirObservedAfterReturn = dirUpdateObservedSeqRef.current.get(targetSessionId) ?? 0;
       updateActiveSession((prev) => {
         const merged = mergeReturnToLatestSnapshot(
           prev,
-          fresh,
+          reconcileSnapshotWithLatestMeta(reconciledFresh, reqMetaSeqBefore),
           reqBaseTailSeq,
           dirObservedAfterReturn > dirObservedBeforeReturn
         );
@@ -2532,12 +3047,12 @@ export function useAgyWebUI() {
         activeSessionConfigRef.current = merged.configOptions || [];
         return merged;
       });
-      syncPendingFromSnapshot(fresh);
-      prevRunningRef.current = fresh.isRunning;
-      updateSessionActivity((prev) => clearSessionUnread(prev, fresh.sessionId));
-      removeStoredSessionUnread(fresh.sessionId);
-      notifySessionRead(fresh.sessionId);
-      setBackgroundNotice((curr) => (curr?.sessionId === fresh.sessionId ? null : curr));
+      syncPendingFromSnapshot(reconciledFresh);
+      prevRunningRef.current = reconciledFresh.isRunning;
+      updateSessionActivity((prev) => clearSessionUnread(prev, reconciledFresh.sessionId));
+      removeStoredSessionUnread(reconciledFresh.sessionId);
+      notifySessionRead(reconciledFresh.sessionId);
+      setBackgroundNotice((curr) => (curr?.sessionId === reconciledFresh.sessionId ? null : curr));
 
       // Catch up if a WS message_append arrived while loadSession was in flight (R38-01, R39-01)
       for (let catchupRound = 0; catchupRound < MAX_TAIL_CATCHUP_ROUNDS; catchupRound += 1) {
@@ -2584,6 +3099,7 @@ export function useAgyWebUI() {
     }
   }, [
     notifySessionRead,
+    reconcileSnapshotWithLatestMeta,
     showError,
     syncPendingFromSnapshot,
     updateActiveSession,
@@ -2628,6 +3144,7 @@ export function useAgyWebUI() {
         }
         const bootChanged = Boolean(page.bootId && baseBootId && page.bootId !== baseBootId);
         if (page.cursorExpired || bootChanged) {
+          const reqMetaSeqBefore = metaMutationSeqRef.current;
           const fresh = await api.loadSession(
             targetSessionId,
             targetCwd,
@@ -2638,13 +3155,17 @@ export function useAgyWebUI() {
           if (olderMessagesReqIdRef.current !== reqId || activeSessionIdRef.current !== targetSessionId) {
             return { ok: false, aborted: true };
           }
+          if (deletedSessionIdsRef.current.has(fresh.sessionId)) {
+            return { ok: false, aborted: true };
+          }
           if (!versionTrackerRef.current.shouldApplySnapshot(fresh.sessionId, fresh.stateVersion, fresh.bootId)) {
             return { ok: false, error: '会话快照已过期，请刷新后重试' };
           }
-          setActiveSessionSync(fresh);
-          syncPendingFromSnapshot(fresh);
-          prevRunningRef.current = fresh.isRunning;
-          if (fresh.messages.some((m) => m.id === targetMessageId)) {
+          const reconciled = reconcileSnapshotWithLatestMeta(fresh, reqMetaSeqBefore);
+          setActiveSessionSync(reconciled);
+          syncPendingFromSnapshot(reconciled);
+          prevRunningRef.current = reconciled.isRunning;
+          if (reconciled.messages.some((m) => m.id === targetMessageId)) {
             return { ok: true };
           }
           return { ok: false, error: '会话记录已重新同步，请刷新目录或搜索结果后重试' };
@@ -2702,7 +3223,7 @@ export function useAgyWebUI() {
         }
       }
     },
-    [setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]
+    [reconcileSnapshotWithLatestMeta, setActiveSessionSync, showError, syncPendingFromSnapshot, updateActiveSession]
   );
 
   const sendPrompt = useCallback(
@@ -3424,10 +3945,15 @@ export function useAgyWebUI() {
             followUpStatus: 'none' as const,
           };
         };
+        if (
+          deletedSessionIdsRef.current.has(forked.sessionId) ||
+          (forked.bootId && !versionTrackerRef.current.isActiveGeneration(forked.bootId))
+        ) {
+          return { ok: false, error: '分叉会话已失效或服务端已重启，已保留当前视图' };
+        }
         if (openRequestIdRef.current !== reqId) {
           return notifyUncommittedFork();
         }
-        versionTrackerRef.current.shouldApplySnapshot(forked.sessionId, forked.stateVersion, forked.bootId);
         let resolveCommit!: (committed: boolean) => void;
         const commitPromise = new Promise<boolean>((resolve) => {
           resolveCommit = resolve;
@@ -3435,17 +3961,24 @@ export function useAgyWebUI() {
         const commitForked = (): boolean => {
           let committed = false;
           try {
-            if (openRequestIdRef.current !== reqId) return false;
+            if (
+              openRequestIdRef.current !== reqId ||
+              deletedSessionIdsRef.current.has(forked.sessionId) ||
+              !versionTrackerRef.current.shouldApplySnapshot(forked.sessionId, forked.stateVersion, forked.bootId)
+            ) {
+              return false;
+            }
+            const reconciledFork = reconcileSnapshotWithLatestMeta(forked);
             const prevId = activeSessionIdRef.current;
-            if (prevId && prevId !== forked.sessionId && prevId !== sideChatSessionIdRef.current) {
+            if (prevId && prevId !== reconciledFork.sessionId && prevId !== sideChatSessionIdRef.current) {
               wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
               pendingPromptAttemptRef.current = null;
             }
-            detachSideChatView(forked.sessionId);
-            setActiveSessionSync(forked);
-            syncPendingFromSnapshot(forked);
-            prevRunningRef.current = forked.isRunning;
-            writeSessionIdToHash(forked.sessionId);
+            detachSideChatView(reconciledFork.sessionId);
+            setActiveSessionSync(reconciledFork);
+            syncPendingFromSnapshot(reconciledFork);
+            prevRunningRef.current = reconciledFork.isRunning;
+            writeSessionIdToHash(reconciledFork.sessionId);
             setSessionLoadingSync(false);
             setPinBottomSeq((n) => n + 1);
             wsRef.current?.send({
@@ -3546,6 +4079,7 @@ export function useAgyWebUI() {
     },
     [
       detachSideChatView,
+      reconcileSnapshotWithLatestMeta,
       refreshGitStatus,
       refreshSessions,
       sendPrompt,
@@ -3602,6 +4136,7 @@ export function useAgyWebUI() {
     setSideChatErrorForParent(parentId, null);
     const loadPromise = (async (): Promise<boolean> => {
       try {
+        const reqMetaSeqBefore = metaMutationSeqRef.current;
         const snap = await api.loadSession(
           binding.sideSessionId,
           binding.cwd || activeSessionMetaRef.current.cwd || undefined,
@@ -3612,11 +4147,18 @@ export function useAgyWebUI() {
         if (sideChatLoadReqIdRef.current !== reqId || activeSessionIdRef.current !== parentId) {
           return false;
         }
+        if (deletedSessionIdsRef.current.has(snap.sessionId)) {
+          return false;
+        }
         const modeRes = await ensureSideChatPlanMode(snap.sessionId, snap.modes, snap.isRunning);
         if (sideChatLoadReqIdRef.current !== reqId || activeSessionIdRef.current !== parentId) {
           return false;
         }
-        const effectiveSnap = modeRes.modes ? { ...snap, modes: modeRes.modes } : snap;
+        if (deletedSessionIdsRef.current.has(snap.sessionId)) {
+          return false;
+        }
+        const reconciledSnap = reconcileSnapshotWithLatestMeta(snap, reqMetaSeqBefore);
+        const effectiveSnap = modeRes.modes ? { ...reconciledSnap, modes: modeRes.modes } : reconciledSnap;
         versionTrackerRef.current.shouldApplySnapshot(
           effectiveSnap.sessionId,
           effectiveSnap.stateVersion,
@@ -3675,6 +4217,7 @@ export function useAgyWebUI() {
     detachSideChatView,
     ensureSideChatPlanMode,
     markSessionViewed,
+    reconcileSnapshotWithLatestMeta,
     setSideChatErrorForParent,
     setSideChatSessionSync,
     setSideChatStoreSync,
@@ -4111,6 +4654,209 @@ export function useAgyWebUI() {
     [setDraftAdditionalDirsSync, showError, updateActiveSession]
   );
 
+  const updateSessionMeta = useCallback(
+    async (
+      sessionId: string,
+      patch: SessionMetaPatchRequest
+    ): Promise<{ ok: boolean; data?: SessionMetaUpdateResponse; error?: string }> => {
+      const reqMetaSeqBefore = metaMutationSeqRef.current;
+      try {
+        const res = await api.updateSessionMeta(sessionId, patch);
+        applySessionMetaUpdate(res, reqMetaSeqBefore);
+        return { ok: true, data: res };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+        }
+        const msg = err instanceof Error ? err.message : '更新会话信息失败';
+        showError(msg);
+        return { ok: false, error: msg };
+      }
+    },
+    [applySessionMetaUpdate, showError]
+  );
+
+  const deleteSession = useCallback(
+    async (sessionId: string, confirmSessionId: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        await api.deleteSession(sessionId, confirmSessionId);
+        applySessionDeletedState(sessionId);
+        return { ok: true };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+        }
+        const msg = err instanceof Error ? err.message : '删除会话失败';
+        return { ok: false, error: msg };
+      }
+    },
+    [applySessionDeletedState]
+  );
+
+  const forkSessionById = useCallback(
+    async (
+      sessionId: string,
+      cwd: string,
+      opts?: {
+        isRunning?: boolean;
+        wrapSessionCommit?: (commit: () => boolean) => void;
+      }
+    ): Promise<{ ok: boolean; sessionId?: string; cwd?: string; title?: string; error?: string }> => {
+      if (activeSessionIdRef.current === sessionId) {
+        return forkActiveSession({ wrapSessionCommit: opts?.wrapSessionCommit });
+      }
+      if (forkingSessionRef.current) {
+        return { ok: false, error: '正在创建分叉会话，请稍候' };
+      }
+      const reqId = ++openRequestIdRef.current;
+      // Explicitly take over and release any superseded in-flight session switch loading state (P2-04)
+      if (sessionLoadingRef.current) {
+        setSessionLoadingSync(false);
+      }
+      let deferredCommit = false;
+      forkingSessionRef.current = true;
+      setForkingSession(true);
+      try {
+        const forked = await api.forkSession(
+          sessionId,
+          {
+            cwd,
+            ...(opts?.isRunning ? { anchor: 'latest-completed' as const } : {}),
+            clientRequestId: createLocalClientRequestId('fork'),
+          },
+          getAdaptiveMessageLimit()
+        );
+        if (
+          deletedSessionIdsRef.current.has(forked.sessionId) ||
+          (forked.bootId && !versionTrackerRef.current.isActiveGeneration(forked.bootId))
+        ) {
+          return { ok: false, error: '分叉会话已失效或服务端已重启，已保留当前视图' };
+        }
+        if (showAllWorkspacesRef.current) {
+          void refreshSessions(selectedWorkspaceRef.current, true);
+        } else if (cwd) {
+          void refreshSessions(cwd, false);
+        }
+        if (openRequestIdRef.current !== reqId) {
+          const shortId = forked.sessionId.slice(0, 8);
+          const branchLabel = forked.title?.trim() ? `「${forked.title.trim()}」(${shortId})` : shortId;
+          showForkNotice(`已创建分叉会话 ${branchLabel}（因等待期间已切换会话，未自动跳转）`, {
+            targetSessionId: forked.sessionId,
+            targetCwd: forked.cwd,
+            durationMs: 8_000,
+          });
+          return { ok: true, sessionId: forked.sessionId, cwd: forked.cwd, title: forked.title };
+        }
+        let resolveCommit!: (committed: boolean) => void;
+        const commitPromise = new Promise<boolean>((resolve) => {
+          resolveCommit = resolve;
+        });
+        const commitForked = (): boolean => {
+          let committed = false;
+          try {
+            if (
+              openRequestIdRef.current !== reqId ||
+              deletedSessionIdsRef.current.has(forked.sessionId) ||
+              !versionTrackerRef.current.shouldApplySnapshot(forked.sessionId, forked.stateVersion, forked.bootId)
+            ) {
+              return false;
+            }
+            const reconciledFork = reconcileSnapshotWithLatestMeta(forked);
+            const prevId = activeSessionIdRef.current;
+            if (prevId && prevId !== reconciledFork.sessionId && prevId !== sideChatSessionIdRef.current) {
+              wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
+              pendingPromptAttemptRef.current = null;
+            }
+            if (reconciledFork.cwd && !isSameWorkspacePath(reconciledFork.cwd, selectedWorkspaceRef.current)) {
+              setSelectedWorkspaceSync(reconciledFork.cwd);
+            }
+            detachSideChatView(reconciledFork.sessionId);
+            setActiveSessionSync(reconciledFork);
+            syncPendingFromSnapshot(reconciledFork);
+            prevRunningRef.current = reconciledFork.isRunning;
+            writeSessionIdToHash(reconciledFork.sessionId);
+            setSessionLoadingSync(false);
+            setPinBottomSeq((n) => n + 1);
+            // Request initial post-subscribe snapshot so turns completed between HTTP fork & WS subscribe are never missed (P2-05)
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: reconciledFork.sessionId,
+              messageLimit: getAdaptiveMessageLimit(),
+            });
+            if (reconciledFork.cwd) {
+              void refreshGitStatus(reconciledFork.cwd);
+            }
+            committed = true;
+            return true;
+          } finally {
+            if (openRequestIdRef.current === reqId) {
+              setSessionLoadingSync(false);
+            }
+            resolveCommit(committed);
+          }
+        };
+        if (opts?.wrapSessionCommit) {
+          deferredCommit = true;
+          try {
+            opts.wrapSessionCommit(commitForked);
+          } catch (wrapErr) {
+            deferredCommit = false;
+            resolveCommit(false);
+            throw wrapErr;
+          }
+        } else {
+          commitForked();
+        }
+        const committed = deferredCommit ? await commitPromise : true;
+        if (!committed) {
+          if (
+            deletedSessionIdsRef.current.has(forked.sessionId) ||
+            (forked.bootId && !versionTrackerRef.current.isActiveGeneration(forked.bootId))
+          ) {
+            return { ok: false, error: '分叉会话已失效或服务端已重启，已保留当前视图' };
+          }
+          const shortId = forked.sessionId.slice(0, 8);
+          const branchLabel = forked.title?.trim() ? `「${forked.title.trim()}」(${shortId})` : shortId;
+          showForkNotice(`已创建分叉会话 ${branchLabel}（因等待期间已切换会话，未自动跳转）`, {
+            targetSessionId: forked.sessionId,
+            targetCwd: forked.cwd,
+            durationMs: 8_000,
+          });
+          return { ok: true, sessionId: forked.sessionId, cwd: forked.cwd, title: forked.title };
+        }
+        const shortId = forked.sessionId.slice(0, 8);
+        showForkNotice(`已创建分叉会话 ${shortId}（与原会话共享同一本地工作目录，不会回滚磁盘文件）`);
+        return { ok: true, sessionId: forked.sessionId, cwd: forked.cwd, title: forked.title };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+        }
+        const msg = err instanceof Error ? err.message : '分叉会话失败';
+        showError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        if (openRequestIdRef.current === reqId && !deferredCommit) {
+          setSessionLoadingSync(false);
+        }
+        forkingSessionRef.current = false;
+        setForkingSession(false);
+      }
+    },
+    [
+      detachSideChatView,
+      forkActiveSession,
+      reconcileSnapshotWithLatestMeta,
+      refreshGitStatus,
+      refreshSessions,
+      setActiveSessionSync,
+      setSelectedWorkspaceSync,
+      setSessionLoadingSync,
+      showError,
+      showForkNotice,
+      syncPendingFromSnapshot,
+    ]
+  );
+
   return {
     authChecked,
     authenticated,
@@ -4156,6 +4902,10 @@ export function useAgyWebUI() {
     openSession,
     syncActiveSession,
     forkActiveSession,
+    forkSessionById,
+    updateSessionMeta,
+    deleteSession,
+    lastDeletedSession,
     forkingSession,
     forkNotice,
     dismissForkNotice,

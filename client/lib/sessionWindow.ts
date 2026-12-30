@@ -325,6 +325,7 @@ export function applySessionDelta(
       return {
         ...prev,
         title: patch.title ?? prev.title,
+        ...(typeof patch.metaVersion === 'number' ? { metaVersion: patch.metaVersion } : {}),
         configOptions: patch.configOptions ?? prev.configOptions,
         modes: patch.modes ?? prev.modes,
         availableCommands: patch.availableCommands ?? prev.availableCommands,

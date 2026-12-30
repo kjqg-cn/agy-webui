@@ -4,6 +4,7 @@ import {
   type AcpModesState,
   type ChatMessage,
   type GitStatusSummary,
+  type SessionSummary,
   type WorkspaceMediaKind,
   type WorkspaceSearchEntry,
   type WorkspaceTreeEntry,
@@ -359,6 +360,48 @@ export function unbindSideChatForParent(parentSessionId: string, current?: SideC
   delete byParent[parentSessionId];
   const next: SideChatStoreData = { byParent, sideSessionIds: { ...base.sideSessionIds } };
   return current ? next : writeSideChatStore(next);
+}
+
+export function removeDeletedSessionFromSideChatStore(
+  sessionId: string,
+  current?: SideChatStoreData
+): SideChatStoreData {
+  if (!sessionId) return current ?? readSideChatStore();
+  const base = current ?? readSideChatStore();
+  let changed = false;
+  const byParent: Record<string, SideChatBinding> = {};
+  for (const [parentId, binding] of Object.entries(base.byParent)) {
+    if (parentId === sessionId || binding.sideSessionId === sessionId) {
+      changed = true;
+      continue;
+    }
+    byParent[parentId] = binding;
+  }
+  const sideSessionIds: Record<string, { parentSessionId: string; createdAt: string }> = {};
+  for (const [sideId, meta] of Object.entries(base.sideSessionIds)) {
+    if (sideId === sessionId) {
+      changed = true;
+      continue;
+    }
+    sideSessionIds[sideId] = meta;
+  }
+  if (!changed) return base;
+  const next: SideChatStoreData = { byParent, sideSessionIds };
+  return current ? next : writeSideChatStore(next);
+}
+
+export function sortSidebarSessions(sessions: readonly SessionSummary[]): SessionSummary[] {
+  return [...sessions].sort((a, b) => {
+    const aPinned = a.pinned ? 1 : 0;
+    const bPinned = b.pinned ? 1 : 0;
+    if (aPinned !== bPinned) return bPinned - aPinned;
+    const aMs = a.updatedAt ? Date.parse(a.updatedAt) : 0;
+    const bMs = b.updatedAt ? Date.parse(b.updatedAt) : 0;
+    const safeA = Number.isFinite(aMs) ? aMs : 0;
+    const safeB = Number.isFinite(bMs) ? bMs : 0;
+    if (safeA !== safeB) return safeB - safeA;
+    return 0;
+  });
 }
 
 export function promoteSideChatSession(sideSessionId: string, current?: SideChatStoreData): SideChatStoreData {

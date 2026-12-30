@@ -667,7 +667,7 @@ export function WorkspaceFileTreePane({
             onChange={(e) => setFilterQuery(e.target.value)}
             placeholder={`快速查找 ${workspaceName || '工作区'} 文件...`}
             aria-label="快速查找工作区文件"
-            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-7 pl-8 text-xs text-slate-800 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100 dark:focus:border-sky-500"
+            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-7 pl-8 text-xs text-slate-800 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-100 dark:focus:border-sky-500 dark:focus:bg-slate-950"
           />
           {filterQuery && (
             <button

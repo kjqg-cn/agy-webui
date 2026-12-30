@@ -6,6 +6,7 @@ import {
   type ColorModePreference,
   type FilePreviewRequest,
   type GitStatusSummary,
+  type SessionSummary,
   type ThemeAccentId,
   type ThemePresetId,
 } from '@shared/protocol';
@@ -21,6 +22,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
 import { PromptSnippetsModal } from './components/PromptSnippetsModal';
 import { RightWorkspacePanel } from './components/RightWorkspacePanel';
+import { DeleteSessionConfirmModal, RenameSessionModal } from './components/SessionActionModals';
 import type { SessionNavigatorModeRequest } from './components/SessionOutlineDrawer';
 import type { SideChatPromptRequest } from './components/SideChatPane';
 import type { WorkspaceFileQueryRequest } from './components/WorkspaceFileTreePane';
@@ -34,6 +36,16 @@ import { mergeSessionUserHistory } from './lib/composerKeys';
 import { toDisplayRelativePath } from './lib/fileLinks';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { isSameWorkspacePath } from './lib/sessionActivity';
+import {
+  readStoredSidebarCollapsed,
+  readStoredSidebarWidth,
+  readStoredWorkspacePanelWidth,
+  resolveDesktopPanelLayout,
+  SIDEBAR_DEFAULT_WIDTH,
+  writeStoredSidebarCollapsed,
+  writeStoredSidebarWidth,
+  writeStoredWorkspacePanelWidth,
+} from './lib/panelLayout';
 import { hasCompletedTurnBeforeActiveTurn } from './lib/sessionWindow';
 
 const EMPTY_ADDITIONAL_DIRS: string[] = [];
@@ -42,6 +54,7 @@ import {
   readStoredWorkspacePanelWide,
   resolvePlanToggleTarget,
   resolveWorkspaceLightboxTarget,
+  sortSidebarSessions,
   writeStoredWorkspacePanelTab,
   writeStoredWorkspacePanelWide,
   type LocalExtraSlashAction,
@@ -126,9 +139,29 @@ function isElementClippedOutsideView(el: HTMLElement): boolean {
 export default function App() {
   const ui = useAgyWebUI();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [desktopSidebarWidth, setDesktopSidebarWidth] = useState<number>(readStoredSidebarWidth);
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
   const [workspacePanelOpen, setWorkspacePanelOpen] = useState(false);
   const [workspacePanelTab, setWorkspacePanelTab] = useState<WorkspacePanelTab>(readStoredWorkspacePanelTab);
   const [workspacePanelWide, setWorkspacePanelWide] = useState<boolean>(readStoredWorkspacePanelWide);
+  const [workspacePanelCustomWidth, setWorkspacePanelCustomWidth] = useState<number | null>(
+    readStoredWorkspacePanelWidth
+  );
+  const [desktopViewportWidth, setDesktopViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440
+  );
+  const [panelPrioritySide, setPanelPrioritySide] = useState<'left' | 'right' | null>(null);
+  const [panelTransientCaps, setPanelTransientCaps] = useState<{ left?: number; right?: number }>({});
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setDesktopViewportWidth(window.innerWidth);
+      setPanelPrioritySide(null);
+      setPanelTransientCaps({});
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [gitTargetFile, setGitTargetFile] = useState<GitDrawerTargetFile | null>(null);
   const gitTargetSeqRef = useRef(0);
   const [outlineModeReq, setOutlineModeReq] = useState<SessionNavigatorModeRequest | null>(null);
@@ -144,7 +177,7 @@ export default function App() {
   const panelGitReqIdRef = useRef(0);
   const [localNotice, setLocalNotice] = useState<{ id: number; message: string } | null>(null);
   const localNoticeTimerRef = useRef<number | null>(null);
-  const showLocalNotice = React.useCallback((message: string, durationMs = 4500) => {
+  const showLocalNotice = React.useCallback((message: string, durationMs = 3000) => {
     if (localNoticeTimerRef.current !== null) {
       window.clearTimeout(localNoticeTimerRef.current);
       localNoticeTimerRef.current = null;
@@ -210,6 +243,20 @@ export default function App() {
   }, []);
   const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+  const [renamingSession, setRenamingSession] = useState<SessionSummary | null>(null);
+  const [renamingSaving, setRenamingSaving] = useState(false);
+  const [renamingError, setRenamingError] = useState<string | null>(null);
+  const renamingSessionRef = useRef<SessionSummary | null>(null);
+  const renameModalSeqRef = useRef(0);
+  const renameReturnFocusRef = useRef<HTMLElement | null>(null);
+  const [deletingSession, setDeletingSession] = useState<SessionSummary | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+  const [deletingError, setDeletingError] = useState<string | null>(null);
+  const deletingSessionRef = useRef<SessionSummary | null>(null);
+  const deleteModalSeqRef = useRef(0);
+  const activeDeleteReqRef = useRef<{ seq: number; sessionId: string } | null>(null);
+  const deleteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const lastHandledDeletedEventSeqRef = useRef(0);
   const [safeThemeMode, setSafeThemeMode] = useState<boolean>(() => isSafeThemeMode());
   const cssPreviewSeqRef = useRef(0);
   const confirmingCssPreviewRef = useRef(false);
@@ -433,11 +480,67 @@ export default function App() {
     setWorkspacePanelSync(false);
   }, [setWorkspacePanelSync]);
 
-  const toggleWorkspacePanelWide = React.useCallback(() => {
+  const desktopPanelLayoutRef = useRef({
+    sidebarWidth: desktopSidebarWidth,
+    workspacePanelWidth: 0,
+    sidebarCompressed: false,
+    workspacePanelCompressed: false,
+  });
+
+  const handleChangeDesktopSidebarWidth = React.useCallback((nextWidth: number) => {
+    const curr = desktopPanelLayoutRef.current;
+    if (curr.sidebarCompressed && nextWidth === curr.sidebarWidth) {
+      return;
+    }
+    setPanelPrioritySide('left');
+    setPanelTransientCaps((prev) => ({
+      right:
+        curr.workspacePanelCompressed && curr.workspacePanelWidth > 0
+          ? curr.workspacePanelWidth
+          : prev.right,
+    }));
+    setDesktopSidebarWidth(nextWidth);
+    writeStoredSidebarWidth(nextWidth);
+  }, []);
+
+  const handleResetDesktopSidebarWidth = React.useCallback(() => {
+    setPanelPrioritySide('left');
+    setPanelTransientCaps((prev) => (prev.right !== undefined ? { right: prev.right } : {}));
+    setDesktopSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    writeStoredSidebarWidth(null);
+  }, []);
+
+  const handleToggleDesktopSidebarCollapsed = React.useCallback((collapsed: boolean) => {
+    setDesktopSidebarCollapsed(collapsed);
+    writeStoredSidebarCollapsed(collapsed);
+  }, []);
+
+  const handleChangeWorkspacePanelCustomWidth = React.useCallback((nextWidth: number | null) => {
+    const curr = desktopPanelLayoutRef.current;
+    if (nextWidth !== null && curr.workspacePanelCompressed && nextWidth === curr.workspacePanelWidth) {
+      return;
+    }
+    setPanelPrioritySide('right');
+    setPanelTransientCaps((prev) => ({
+      left: curr.sidebarCompressed && curr.sidebarWidth > 0 ? curr.sidebarWidth : prev.left,
+    }));
+    setWorkspacePanelCustomWidth(nextWidth);
+    writeStoredWorkspacePanelWidth(nextWidth);
+    if (nextWidth === null) {
+      setWorkspacePanelWide(false);
+      writeStoredWorkspacePanelWide(false);
+    }
+  }, []);
+
+  const toggleWorkspacePanelWide = React.useCallback((nextWide?: boolean) => {
+    setPanelPrioritySide('right');
+    setPanelTransientCaps((prev) => (prev.left !== undefined ? { left: prev.left } : {}));
+    setWorkspacePanelCustomWidth(null);
+    writeStoredWorkspacePanelWidth(null);
     setWorkspacePanelWide((prev) => {
-      const next = !prev;
-      writeStoredWorkspacePanelWide(next);
-      return next;
+      const target = typeof nextWide === 'boolean' ? nextWide : !prev;
+      writeStoredWorkspacePanelWide(target);
+      return target;
     });
   }, []);
   const loadMessagesUntil = ui.loadMessagesUntil;
@@ -1049,6 +1152,12 @@ export default function App() {
     if (!ui.authenticated) {
       setSnippetsModalOpen(false);
       setAppearanceModalOpen(false);
+      setRenamingSession(null);
+      setRenamingSaving(false);
+      setRenamingError(null);
+      setDeletingSession(null);
+      setDeletingBusy(false);
+      setDeletingError(null);
       setSidebarOpen(false);
       setPreviewImageSync(null);
       setFilePreviewReq(null);
@@ -1393,6 +1502,260 @@ export default function App() {
     [handleForkSession]
   );
 
+  const forkSessionByIdUi = ui.forkSessionById;
+  const updateSessionMetaUi = ui.updateSessionMeta;
+  const deleteSessionUi = ui.deleteSession;
+
+  const handleTogglePinSession = React.useCallback(
+    (session: SessionSummary) => {
+      const nextPinned = !session.pinned;
+      void updateSessionMetaUi(session.sessionId, { pinned: nextPinned }).then((res) => {
+        if (res.ok) {
+          showLocalNotice(nextPinned ? `已置顶会话「${res.data?.title || session.title}」` : '已取消置顶');
+        }
+      });
+    },
+    [updateSessionMetaUi, showLocalNotice]
+  );
+
+  const handleRequestRenameSession = React.useCallback(
+    (session: SessionSummary, returnFocusEl?: HTMLElement | null) => {
+      renameModalSeqRef.current += 1;
+      renameReturnFocusRef.current =
+        returnFocusEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      renamingSessionRef.current = session;
+      setRenamingSaving(false);
+      setRenamingError(null);
+      setRenamingSession(session);
+    },
+    []
+  );
+
+  const handleCloseRenameModal = React.useCallback(() => {
+    if (renamingSaving) return;
+    renameModalSeqRef.current += 1;
+    renamingSessionRef.current = null;
+    setRenamingSession(null);
+    setRenamingError(null);
+  }, [renamingSaving]);
+
+  const handleSubmitRenameSession = React.useCallback(
+    async (nextTitle: string | null) => {
+      const target = renamingSessionRef.current;
+      if (!target) return;
+      const reqSeq = renameModalSeqRef.current;
+      setRenamingSaving(true);
+      setRenamingError(null);
+      try {
+        const res = await updateSessionMetaUi(target.sessionId, { title: nextTitle });
+        if (renameModalSeqRef.current !== reqSeq || renamingSessionRef.current?.sessionId !== target.sessionId) {
+          return;
+        }
+        if (!res.ok) {
+          setRenamingError(res.error || '保存会话名称失败');
+          return;
+        }
+        renameModalSeqRef.current += 1;
+        renamingSessionRef.current = null;
+        setRenamingSession(null);
+        setRenamingError(null);
+        setRenamingSaving(false);
+        showLocalNotice(nextTitle ? `已重命名为「${res.data?.title || nextTitle}」` : '已恢复原 CLI 标题');
+      } finally {
+        if (renameModalSeqRef.current === reqSeq) {
+          setRenamingSaving(false);
+        }
+      }
+    },
+    [updateSessionMetaUi, showLocalNotice]
+  );
+
+  const handleForkSidebarSession = React.useCallback(
+    (session: SessionSummary, origin?: { x: number; y: number }) => {
+      const isRunning = Boolean(ui.runningSessionIds[session.sessionId] ?? session.isRunning);
+      void forkSessionByIdUi(session.sessionId, session.cwd, {
+        isRunning,
+        wrapSessionCommit: (commit) => {
+          runWorkspaceVisualTransition(session.cwd || wsTransitionCtxRef.current.selectedWorkspace, commit, {
+            origin,
+            direction: 'forward',
+          });
+        },
+      });
+    },
+    [forkSessionByIdUi, runWorkspaceVisualTransition, ui.runningSessionIds]
+  );
+
+  const handleCopySessionId = React.useCallback(
+    (session: SessionSummary) => {
+      void copyText(session.sessionId).then((ok) => {
+        if (ok) {
+          showLocalNotice(`已复制 Session ID：${session.sessionId}`);
+        } else {
+          showUiError('复制 Session ID 失败，请手动选择复制');
+        }
+      });
+    },
+    [showLocalNotice, showUiError]
+  );
+
+  const handleToggleArchiveSession = React.useCallback(
+    (session: SessionSummary) => {
+      const nextArchived = !session.archived;
+      void updateSessionMetaUi(session.sessionId, { archived: nextArchived }).then((res) => {
+        if (res.ok) {
+          showLocalNotice(nextArchived ? `已归档会话「${session.title}」` : `已取消归档「${session.title}」`);
+        }
+      });
+    },
+    [updateSessionMetaUi, showLocalNotice]
+  );
+
+  const handleRequestDeleteSession = React.useCallback(
+    (session: SessionSummary, returnFocusEl?: HTMLElement | null) => {
+      deleteModalSeqRef.current += 1;
+      activeDeleteReqRef.current = null;
+      deleteReturnFocusRef.current =
+        returnFocusEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      deletingSessionRef.current = session;
+      setDeletingBusy(false);
+      setDeletingError(null);
+      setDeletingSession(session);
+    },
+    []
+  );
+
+  const handleCloseDeleteModal = React.useCallback(() => {
+    if (deletingBusy) return;
+    deleteModalSeqRef.current += 1;
+    activeDeleteReqRef.current = null;
+    deletingSessionRef.current = null;
+    setDeletingSession(null);
+    setDeletingError(null);
+  }, [deletingBusy]);
+
+  const handleConfirmDeleteSession = React.useCallback(
+    async (confirmSessionId: string) => {
+      const target = deletingSessionRef.current;
+      if (!target) return;
+      const reqSeq = deleteModalSeqRef.current;
+      activeDeleteReqRef.current = { seq: reqSeq, sessionId: target.sessionId };
+      setDeletingBusy(true);
+      setDeletingError(null);
+      try {
+        const res = await deleteSessionUi(target.sessionId, confirmSessionId);
+        // Ignore stale HTTP completion if WS `session_deleted` already closed this modal or user opened another modal (P2-01)
+        if (deleteModalSeqRef.current !== reqSeq || deletingSessionRef.current?.sessionId !== target.sessionId) {
+          return;
+        }
+        if (!res.ok) {
+          setDeletingError(res.error || '删除会话失败');
+          return;
+        }
+        deleteModalSeqRef.current += 1;
+        activeDeleteReqRef.current = null;
+        deletingSessionRef.current = null;
+        setDeletingSession(null);
+        setDeletingError(null);
+        setDeletingBusy(false);
+        showLocalNotice(`已永久删除会话「${target.title}」`);
+      } finally {
+        if (activeDeleteReqRef.current?.seq === reqSeq) {
+          activeDeleteReqRef.current = null;
+        }
+        if (deleteModalSeqRef.current === reqSeq) {
+          setDeletingBusy(false);
+        }
+      }
+    },
+    [deleteSessionUi, showLocalNotice]
+  );
+
+  const lastDeletedSession = ui.lastDeletedSession;
+  useEffect(() => {
+    if (!lastDeletedSession || lastDeletedSession.seq === lastHandledDeletedEventSeqRef.current) return;
+    lastHandledDeletedEventSeqRef.current = lastDeletedSession.seq;
+    const deletedId = lastDeletedSession.sessionId;
+
+    const currentRename = renamingSessionRef.current;
+    if (currentRename && currentRename.sessionId === deletedId) {
+      renameModalSeqRef.current += 1;
+      renamingSessionRef.current = null;
+      setRenamingSaving(false);
+      setRenamingError(null);
+      setRenamingSession(null);
+      showLocalNotice('该会话已被删除，已关闭重命名窗口');
+    }
+
+    const currentDelete = deletingSessionRef.current;
+    if (currentDelete && currentDelete.sessionId === deletedId) {
+      const isOwnInFlightDelete = activeDeleteReqRef.current?.sessionId === deletedId;
+      deleteModalSeqRef.current += 1;
+      activeDeleteReqRef.current = null;
+      deletingSessionRef.current = null;
+      setDeletingBusy(false);
+      setDeletingError(null);
+      setDeletingSession(null);
+      showLocalNotice(
+        isOwnInFlightDelete
+          ? `已永久删除会话「${currentDelete.title}」`
+          : '该会话已被其他终端删除，已关闭删除确认窗口'
+      );
+    }
+  }, [lastDeletedSession, showLocalNotice]);
+
+  const draftRecentSessions = useMemo(
+    () => sortSidebarSessions(ui.sessions.filter((s) => !s.archived)),
+    [ui.sessions]
+  );
+
+  const wideChatReservePx = localAppearance.contentWidth === 'wide' ? 1612 : 1260;
+  const desktopPanelLayout = useMemo(
+    () =>
+      isMobileViewport
+        ? {
+            sidebarWidth: 0,
+            workspacePanelWidth: 0,
+            workspacePanelCustomWidth: null,
+            sidebarCompressed: false,
+            workspacePanelCompressed: false,
+            chatWidth: desktopViewportWidth,
+          }
+        : resolveDesktopPanelLayout({
+            viewportWidth: desktopViewportWidth,
+            sidebarCollapsed: desktopSidebarCollapsed,
+            sidebarPreferredWidth: desktopSidebarWidth,
+            workspacePanelOpen,
+            workspacePanelWide,
+            workspacePanelCustomWidth,
+            wideChatReservePx,
+            prioritySide: panelPrioritySide,
+            sidebarTransientCap: panelTransientCaps.left ?? null,
+            workspacePanelTransientCap: panelTransientCaps.right ?? null,
+          }),
+    [
+      isMobileViewport,
+      desktopViewportWidth,
+      desktopSidebarCollapsed,
+      desktopSidebarWidth,
+      workspacePanelOpen,
+      workspacePanelWide,
+      workspacePanelCustomWidth,
+      wideChatReservePx,
+      panelPrioritySide,
+      panelTransientCaps,
+    ]
+  );
+
+  useEffect(() => {
+    desktopPanelLayoutRef.current = {
+      sidebarWidth: desktopPanelLayout.sidebarWidth,
+      workspacePanelWidth: desktopPanelLayout.workspacePanelWidth,
+      sidebarCompressed: desktopPanelLayout.sidebarCompressed,
+      workspacePanelCompressed: desktopPanelLayout.workspacePanelCompressed,
+    };
+  }, [desktopPanelLayout]);
+
   const handleForkFromComposer = React.useCallback(
     (initialPrompt?: string) => handleForkSessionDetailed({ initialPrompt }),
     [handleForkSessionDetailed]
@@ -1436,6 +1799,9 @@ export default function App() {
 
   const handleOpenResume = () => {
     setSidebarOpen(true);
+    if (desktopSidebarCollapsed) {
+      handleToggleDesktopSidebarCollapsed(false);
+    }
     window.setTimeout(() => {
       searchInputRef.current?.focus();
     }, 100);
@@ -1593,6 +1959,12 @@ export default function App() {
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        desktopCollapsed={desktopSidebarCollapsed}
+        desktopWidth={desktopPanelLayout.sidebarWidth || desktopSidebarWidth}
+        rightOccupiedWidth={desktopPanelLayout.workspacePanelWidth}
+        onChangeDesktopWidth={handleChangeDesktopSidebarWidth}
+        onResetDesktopWidth={handleResetDesktopSidebarWidth}
+        onToggleDesktopCollapsed={handleToggleDesktopSidebarCollapsed}
         webuiVersion={ui.status?.webuiVersion}
         agyVersion={ui.status?.agyVersion}
         workspaces={workspaces}
@@ -1608,9 +1980,16 @@ export default function App() {
         sideChatBadgeIds={ui.sideChatBadgeIds}
         activeSessionId={activeSessionId}
         pendingSessionId={ui.pendingSessionId}
+        forkingSession={ui.forkingSession}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
         onCreateSession={handleCreateSession}
         onOpenSession={handleOpenSession}
+        onTogglePinSession={handleTogglePinSession}
+        onRequestRenameSession={handleRequestRenameSession}
+        onForkSidebarSession={handleForkSidebarSession}
+        onCopySessionId={handleCopySessionId}
+        onToggleArchiveSession={handleToggleArchiveSession}
+        onRequestDeleteSession={handleRequestDeleteSession}
         usage={displayUsageState.usage}
         usageLoading={ui.usageLoading}
         onRefreshUsage={() => void ui.refreshUsage(true)}
@@ -1710,76 +2089,82 @@ export default function App() {
           </div>
         )}
 
-        {ui.forkNotice && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex shrink-0 items-center justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200"
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <GitFork className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate" title={ui.forkNotice.message}>
-                {ui.forkNotice.message}
-              </span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {ui.forkNotice.targetSessionId && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    const targetSid = ui.forkNotice?.targetSessionId;
-                    const targetCwd = ui.forkNotice?.targetCwd || activeCwd;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const origin =
-                      e.clientX || e.clientY
-                        ? { x: e.clientX, y: e.clientY }
-                        : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-                    ui.dismissForkNotice();
-                    if (targetSid) {
-                      handleOpenSession(targetSid, targetCwd, origin);
-                    }
-                  }}
-                  className="shrink-0 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 active:scale-95 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
-                >
-                  切换到该分叉
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={ui.dismissForkNotice}
-                className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
-                aria-label="关闭分叉提示"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {localNotice && !ui.forkNotice && (
-          <div
-            role="status"
-            aria-live="polite"
-            data-local-slash-notice="true"
-            className="flex shrink-0 items-start justify-between gap-2 border-b border-indigo-500/25 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-700 dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200"
-          >
-            <span className="flex min-w-0 items-start gap-1.5">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="min-w-0 break-words leading-relaxed">{localNotice.message}</span>
-            </span>
-            <button
-              type="button"
-              onClick={dismissLocalNotice}
-              className="shrink-0 rounded p-0.5 hover:bg-indigo-500/15 dark:hover:bg-sky-500/20"
-              aria-label="关闭操作提示"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
         <div className="flex min-h-0 flex-1">
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {(ui.forkNotice || localNotice) && (
+              <div
+                className={`pointer-events-none absolute inset-x-3 z-30 flex flex-col items-center gap-2 transition-[top] duration-150 ${
+                  ui.sessionLoading && !ui.sessionBlockingLoad ? 'top-14' : 'top-3.5'
+                }`}
+              >
+                {ui.forkNotice && (
+                  <div
+                    key={ui.forkNotice.id}
+                    role="status"
+                    aria-live="polite"
+                    data-fork-notice-pill="true"
+                    className="agy-pop-down pointer-events-auto flex max-w-[min(34rem,100%)] items-center gap-2 rounded-full border border-slate-200/90 bg-white/90 py-1.5 pr-2 pl-3.5 text-xs font-medium text-slate-700 shadow-lg shadow-slate-900/10 backdrop-blur-md dark:border-slate-700/80 dark:bg-slate-900/90 dark:text-slate-100 dark:shadow-black/45"
+                  >
+                    <GitFork className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
+                    <span className="min-w-0 truncate" title={ui.forkNotice.message}>
+                      {ui.forkNotice.message}
+                    </span>
+                    {ui.forkNotice.targetSessionId && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          const targetSid = ui.forkNotice?.targetSessionId;
+                          const targetCwd = ui.forkNotice?.targetCwd || activeCwd;
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const origin =
+                            e.clientX || e.clientY
+                              ? { x: e.clientX, y: e.clientY }
+                              : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                          ui.dismissForkNotice();
+                          if (targetSid) {
+                            handleOpenSession(targetSid, targetCwd, origin);
+                          }
+                        }}
+                        className="shrink-0 rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 active:scale-95 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+                      >
+                        切换到该分叉
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={ui.dismissForkNotice}
+                      className="shrink-0 rounded-full p-0.5 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-slate-700/70 dark:hover:text-slate-200"
+                      aria-label="关闭分叉提示"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {localNotice && !ui.forkNotice && (
+                  <div
+                    key={localNotice.id}
+                    role="status"
+                    aria-live="polite"
+                    data-local-slash-notice="true"
+                    className={`agy-pop-down pointer-events-auto flex max-w-[min(32rem,100%)] items-start gap-2 border border-slate-200/90 bg-white/90 py-1.5 pr-2 pl-3.5 text-xs font-medium text-slate-700 shadow-lg shadow-slate-900/10 backdrop-blur-md dark:border-slate-700/80 dark:bg-slate-900/90 dark:text-slate-100 dark:shadow-black/45 ${
+                      localNotice.message.length > 48 ? 'rounded-2xl' : 'rounded-full'
+                    }`}
+                  >
+                    <CheckCircle2 className="mt-[1px] h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
+                    <span className="min-w-0 break-words leading-snug">{localNotice.message}</span>
+                    <button
+                      type="button"
+                      onClick={dismissLocalNotice}
+                      className="-my-0.5 shrink-0 rounded-full p-0.5 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-slate-700/70 dark:hover:text-slate-200"
+                      aria-label="关闭操作提示"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {ui.backgroundNotice && (
               <div
                 role="status"
@@ -1871,7 +2256,7 @@ export default function App() {
                 additionalDirectories={effectiveAdditionalDirs}
                 canManageAdditionalDirectories={canManageAdditionalDirectories}
                 onUpdateAdditionalDirectories={ui.updateSessionDirectories}
-                recentSessions={ui.sessions}
+                recentSessions={draftRecentSessions}
                 sideChatBadgeIds={ui.sideChatBadgeIds}
                 draftEnteredViaVt={draftEnteredViaVt}
                 jumpTarget={chatJumpTarget}
@@ -1979,6 +2364,9 @@ export default function App() {
             open={workspacePanelOpen}
             activeTab={workspacePanelTab}
             wide={workspacePanelWide}
+            customWidth={desktopPanelLayout.workspacePanelCustomWidth}
+            leftOccupiedWidth={desktopPanelLayout.sidebarWidth}
+            onChangeCustomWidth={handleChangeWorkspacePanelCustomWidth}
             isMobileOverlay={isMobileViewport}
             hasTopOverlay={hasTopOverlayOverPanel}
             cwd={activeCwd}
@@ -2177,6 +2565,22 @@ export default function App() {
           document.body
         )}
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />
+      <RenameSessionModal
+        session={renamingSession}
+        saving={renamingSaving}
+        error={renamingError}
+        returnFocusTargetRef={renameReturnFocusRef}
+        onSubmit={handleSubmitRenameSession}
+        onClose={handleCloseRenameModal}
+      />
+      <DeleteSessionConfirmModal
+        session={deletingSession}
+        deleting={deletingBusy}
+        error={deletingError}
+        returnFocusTargetRef={deleteReturnFocusRef}
+        onConfirmDelete={handleConfirmDeleteSession}
+        onClose={handleCloseDeleteModal}
+      />
     </div>
   );
 }

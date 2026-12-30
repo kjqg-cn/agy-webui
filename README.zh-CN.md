@@ -14,7 +14,7 @@
 
 一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
 
-> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy mcp list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动二次确认后触发的官方 `agy mcp enable/disable`、`agy plugin enable/disable` 与 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
+> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy mcp list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动二次/三次确认后触发的官方 `agy mcp enable/disable`、`agy plugin enable/disable`、`agy conversations clean` 与 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
 
 ---
 
@@ -115,8 +115,9 @@ flowchart LR
   - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/new`、`/clear`、`/resume`、`/fork`、`/btw`、`/add-dir`、`/files`、`/diff`、`/outline`、`/search`、`/context`、`/theme`、`/copy`、`/model`、`/effort`、`/usage`、`/credits`、`/mcp`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`，以及纯 `/plan` 往返切换 Plan 模式；完整输入指令名按 `Enter` 可直接执行）；
   - `⚡` 贴按钮弹层整合横向常用 `/` 指令条与跨端同步快捷短语（支持弹窗增删改排序/JSON 导入导出、有草稿或附件时直发自动降级为插入）；
   - 统一三态滞回输入框（单行胶囊 → 双行全宽卡片 + 底栏 `⤢` 放大/还原）、当前会话 `↑`/`↓` 历史回显、运行中插话纠偏（Steering）、一键中断（Cancel），以及图片、音频、视频、PDF 与文件多模态附件上传（原生 ACP 视觉/音频/PDF/视频直传与降级、`embeddedContext` 文本注入、临时隔离目录防污染 Git、历史多模态附件还原、HTTP `Range` 流式播放、内置 PDF.js Canvas 渲染器含移动端按需加载同意卡与 `ETag`/`304` 校验缓存，以及支持滚轮/拖拽/双指捏合/双击缩放与关闭返回闪烁定位的图片灯箱）。
-- **会话分叉（`/fork`）、右侧统一工作区面板与侧聊（`/btw`）**：
-  - 原生对接 ACP `session/fork`，支持通过顶栏按钮、`/fork [追问]` 或任意已完成助手回合底部的「**从此分叉**」（即使后续回合仍在运行中亦可直接从过往已完成回合分叉）创建保留上下文的平行会话，不污染原会话也不回滚本地磁盘文件；
+- **会话分叉（`/fork`）、侧边栏会话管理、右侧统一工作区面板与侧聊（`/btw`）**：
+  - 原生对接 ACP `session/fork`，支持通过顶栏按钮、`/fork [追问]`、侧边栏 `...` 菜单或任意已完成助手回合底部的「**从此分叉**」（即使后续回合仍在运行中亦可直接从过往已完成回合分叉）创建保留上下文的平行会话，不污染原会话也不回滚本地磁盘文件；
+  - 侧边栏会话项支持桌面端悬停浮现（移动端低对比常显）的 `...` 管理菜单与右侧快捷置顶入口：跨设备同步**置顶**、**重命名**（支持清空一键恢复原 CLI 标题）、**分叉会话**、**复制 Session ID**、**归档**（配合侧栏顶部紧凑「归档 N」视图切换）及**三重确认永久删除**（不可逆警示 + 手动输入完整 Session ID 强核验 + 拦截运行中/待审批会话，调用官方 `agy conversations clean` 同步删除本地 CLI 会话）；同时支持**桌面端左右双栏自由拖拽调宽**（含双击复位、保底中间聊天宽度、右栏右上角动态切换「加宽 / 恢复标准宽度」与拖窄过阈值自动收起）及左侧 **`56px` 迷你图标条收起态**（鼠标移入左栏切换 Logo/展开图标与 `↔` 光标、点空白一键展开，点图标直接弹出工作空间与最近会话快捷小窗）；
   - 统一整合「**文件**（只读工作区文件树，支持按需懒加载、全工作区防抖搜索、Git 变更角标、行内 Diff 跳转、图片与音视频/PDF 媒体直开灯箱及 HTTP `Range` 流式预览、以及目录软链环路与敏感文件过滤）」、「**目录/搜索**（全会话提问目录与跨分页字面搜索，支持按需居中窗口跳转、双向翻页与一键回到最新）」、「**Git**（工作区状态与单文件 Diff 审查）」与「**侧聊（`/btw`）**（默认以只读 `Plan` 模式继承主会话上下文顺手追问，主会话运行中自动按上一已完成回合并发执行且互不干扰，未转正侧聊默认隐藏于侧栏与草稿页并通过紧凑开关及动态小圆点按需展开，有价值时支持一键「转为主会话」）」四大页签，桌面端并排停靠零遮挡（大屏加宽模式按富余空白自适应放宽至最高 `860px` 且不挤压满宽聊天列，记忆上次页签），移动端自动切换为全屏抽屉；
   - `@` 快速检索工作区文件并插入引用；从文件树、对话 `file://` 或 Markdown 相对链接打开独立覆盖层文件预览抽屉（不打断目录树与 Git 视图状态），支持多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、逐行语法高亮、零 `rehype-raw` 的白名单安全 HTML / 离线徽章 / 跟随明暗主题 `<picture>` 与受控工作区图片/媒体灯箱预览、以及返回闪烁定位。
 - **结构化信息中心、MCP/插件控制与更新中心**：

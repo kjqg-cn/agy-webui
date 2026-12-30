@@ -11,7 +11,7 @@ import {
   type AttachmentStore,
 } from './attachment-store.js';
 import { isHttpsRequest, type AuthService } from './auth.js';
-import { LOCAL_FAST_INFO_COMMANDS, McpError, PluginError, type CliBridge } from './cli-bridge.js';
+import { ConversationCliError, LOCAL_FAST_INFO_COMMANDS, McpError, PluginError, type CliBridge } from './cli-bridge.js';
 import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
 import {
   CONTIGUOUS_JUMP_MAX_GAP,
@@ -24,6 +24,7 @@ import {
   type SessionMessageLimit,
 } from './session-manager.js';
 import { AppearanceStore, AppearanceStoreError } from './appearance-store.js';
+import { SessionMetaStoreError } from './session-meta-store.js';
 import { SnippetStore, SnippetStoreError } from './snippet-store.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { MAX_WORKSPACE_MEDIA_BYTES, WorkspaceError, type WorkspaceService } from './workspace-service.js';
@@ -668,7 +669,7 @@ export function createApiRouter(deps: RouteDeps): Router {
               return size ? { ...s, size } : s;
             })
           : liveList;
-      res.json({ sessions: enriched });
+      res.json({ sessions: enriched, ...(bootId ? { bootId } : {}) });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -709,6 +710,61 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       const snapshot = await sessions.setSessionAdditionalDirectories(req.params.id, body.additionalDirectories);
       res.json({ ...snapshot, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.patch('/sessions/:id/meta', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      if (!body) {
+        res.status(400).json({ error: '请求体必须是 JSON 对象' });
+        return;
+      }
+      const patch: { title?: string | null; pinned?: boolean; archived?: boolean } = {};
+      if (Object.prototype.hasOwnProperty.call(body, 'title')) {
+        patch.title = body.title as string | null;
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'pinned')) {
+        patch.pinned = body.pinned as boolean;
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'archived')) {
+        patch.archived = body.archived as boolean;
+      }
+      const result = await sessions.updateSessionMeta(req.params.id, patch, {
+        assertNotMaintenance: () => {
+          if (updates?.isUpdating() || updates?.isCliMaintenanceActive()) {
+            throw new SessionOperationError('当前正在执行升级或维护任务，请稍候完成后再试', 503);
+          }
+        },
+      });
+      res.json({ ...result, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete('/sessions/:id/permanent', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const confirmSessionId = body ? body.confirmSessionId : undefined;
+      const result = await sessions.deleteSessionPermanently(req.params.id, confirmSessionId, {
+        assertNotMaintenance: () => {
+          if (updates?.isUpdating() || updates?.isCliMaintenanceActive()) {
+            throw new SessionOperationError('当前正在执行升级或维护任务，请稍候完成后再试', 503);
+          }
+        },
+      });
+      res.json({ ...result, bootId });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1413,8 +1469,10 @@ function handleRouteError(res: Response, err: unknown): void {
     err instanceof AttachmentError ||
     err instanceof McpError ||
     err instanceof PluginError ||
+    err instanceof ConversationCliError ||
     err instanceof SnippetStoreError ||
     err instanceof AppearanceStoreError ||
+    err instanceof SessionMetaStoreError ||
     err instanceof SessionOperationError
   ) {
     res.status(err.statusCode).json({ error: err.message });

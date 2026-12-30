@@ -6,6 +6,7 @@ import type {
   ChatMessage,
   CliCommandResult,
   ClientWsMessage,
+  DeleteSessionResponse,
   FilePreviewResponse,
   ForkSessionRequest,
   ForkSessionResponse,
@@ -16,6 +17,8 @@ import type {
   PromptSnippet,
   PromptSnippetsResponse,
   ServerWsMessage,
+  SessionMetaPatchRequest,
+  SessionMetaUpdateResponse,
   SessionMessagesPage,
   SessionOutlineResponse,
   SessionSearchResponse,
@@ -237,7 +240,7 @@ export const api = {
     if (workspace) params.set('workspace', workspace);
     if (refresh) params.set('refresh', '1');
     const qs = params.toString();
-    return fetchJson<{ sessions: SessionSummary[] }>(`/api/sessions${qs ? `?${qs}` : ''}`);
+    return fetchJson<{ sessions: SessionSummary[]; bootId?: string }>(`/api/sessions${qs ? `?${qs}` : ''}`);
   },
   createSession: (
     cwd: string,
@@ -271,6 +274,60 @@ export const api = {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw new Error('更新会话附加目录超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  updateSessionMeta: async (
+    sessionId: string,
+    patch: SessionMetaPatchRequest,
+    timeoutMs = 15_000
+  ): Promise<SessionMetaUpdateResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<SessionMetaUpdateResponse>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/meta`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('更新会话信息超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  deleteSession: async (
+    sessionId: string,
+    confirmSessionId: string,
+    timeoutMs = 35_000
+  ): Promise<DeleteSessionResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchJson<Partial<DeleteSessionResponse>>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/permanent`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ confirmSessionId }),
+          signal: controller.signal,
+        }
+      );
+      if (!res || res.ok !== true || res.deleted !== true || res.sessionId !== sessionId) {
+        throw new Error('服务端未确认永久删除结果（可能版本过旧或不兼容），请升级或重启服务端后重试');
+      }
+      return res as DeleteSessionResponse;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('删除会话超时，请刷新列表确认实际状态', { cause: err });
       }
       throw err;
     } finally {

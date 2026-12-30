@@ -6,6 +6,7 @@ dist/
 .agy-webui.epoch
 .agy-webui.turn-metrics.*
 .agy-webui.session-dirs.*
+.agy-webui.session-meta.*
 .agy-webui.snippets.*
 .agy-webui.appearance.*
 .agy-update-*

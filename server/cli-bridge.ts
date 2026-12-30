@@ -43,6 +43,21 @@ export class PluginError extends Error {
   }
 }
 
+export class ConversationCliError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode = 500, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ConversationCliError';
+    this.statusCode = statusCode;
+  }
+}
+
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,127}$/;
+
+export function isValidConversationId(raw: unknown): raw is string {
+  return typeof raw === 'string' && SAFE_CONVERSATION_ID_RE.test(raw);
+}
+
 const MCP_LIST_TTL_MS = 30_000;
 const PLUGIN_LIST_TTL_MS = 60_000;
 const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:@-]{0,127}$/;
@@ -632,6 +647,46 @@ export class CliBridge {
       }
     }
     return task;
+  }
+
+  /**
+   * Permanently deletes a single saved local conversation via official `agy conversations clean -y <id>`.
+   * Validates the conversation ID strictly against CLI flag/path injection, respects maintenance lock,
+   * tracks the child process in `activeChildPromises` for `waitForIdle()`, and invalidates cached sizes.
+   */
+  async deleteConversation(sessionId: string): Promise<void> {
+    if (!isValidConversationId(sessionId)) {
+      throw new ConversationCliError('无效的会话 ID 格式', 400);
+    }
+    if (this.maintenanceBlocked) {
+      throw new ConversationCliError('正在更新 Antigravity CLI，请稍候完成后再试', 503);
+    }
+    try {
+      await this.execAgy(['conversations', 'clean', '-y', sessionId], {
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      });
+      this.cachedConversationSizes = null;
+    } catch (err) {
+      if (err instanceof ConversationCliError) throw err;
+      const e = err as { killed?: boolean; stderr?: string; stdout?: string; message?: string };
+      const rawMsg =
+        (typeof e.stderr === 'string' && e.stderr.trim()) ||
+        (typeof e.stdout === 'string' && e.stdout.trim()) ||
+        (typeof e.message === 'string' && e.message.trim()) ||
+        '删除本地会话失败';
+      if (/正在更新 Antigravity CLI/i.test(rawMsg)) {
+        throw new ConversationCliError('正在更新 Antigravity CLI，请稍候完成后再试', 503, { cause: err });
+      }
+      if (/not found/i.test(rawMsg)) {
+        throw new ConversationCliError(`未找到对应的本地会话记录：${sessionId}`, 404, { cause: err });
+      }
+      if (e.killed) {
+        this.cachedConversationSizes = null;
+        throw new ConversationCliError('删除本地会话超时，请稍后刷新确认状态', 504, { cause: err });
+      }
+      throw new ConversationCliError(`删除本地会话失败：${rawMsg.slice(0, 400)}`, 502, { cause: err });
+    }
   }
 
   getDefaultSessionOptions(): { configOptions: AcpConfigOption[]; modes: AcpModesState } {

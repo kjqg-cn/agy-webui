@@ -226,18 +226,54 @@ export interface SystemStatus {
   capabilities?: AcpSessionCapabilities;
 }
 
+export const MAX_SESSION_CUSTOM_TITLE_CHARS = 120;
+
 export interface SessionSummary {
   sessionId: string;
   cwd: string;
   normalizedCwd: string;
   workspaceName: string;
   title: string;
+  /** User-defined WebUI custom display title (when set). */
+  customTitle?: string;
+  /** Underlying ACP/CLI title preserved so clearing customTitle restores it cleanly. */
+  originalTitle?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  /** Monotonic per-process metadata version used to reject stale HTTP/WS overwrites. */
+  metaVersion?: number;
   updatedAt: string;
   size?: string;
   isTrustedWorkspace: boolean;
   isRunning?: boolean;
   pendingPermissionCount?: number;
   pendingElicitationCount?: number;
+}
+
+export interface SessionMetaPatchRequest {
+  /** Custom display title; pass empty string or null to clear and restore the original CLI title. */
+  title?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface SessionMetaUpdateResponse {
+  ok: true;
+  sessionId: string;
+  title: string;
+  customTitle: string | null;
+  originalTitle?: string;
+  pinned: boolean;
+  archived: boolean;
+  metaVersion?: number;
+  bootId?: string;
+}
+
+export interface DeleteSessionResponse {
+  ok: true;
+  deleted: true;
+  sessionId: string;
+  bootId?: string;
 }
 
 export interface AcpConfigOptionChoice {
@@ -473,6 +509,13 @@ export interface SessionSnapshot {
   /** Monotonic per-session directory mutation version used to reject stale HTTP/WS writes. */
   additionalDirectoriesVersion?: number;
   title: string;
+  /** User-defined WebUI custom display title (when set). */
+  customTitle?: string;
+  /** Underlying ACP/CLI title preserved so clearing customTitle restores it cleanly. */
+  originalTitle?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  metaVersion?: number;
   isRunning: boolean;
   turnStartedAt?: string | null;
   /** ID of the first user message in the currently active running turn (null when idle). */
@@ -662,6 +705,22 @@ export type ServerWsMessage =
       readAt: string;
       bootId?: string;
     }
+  | {
+      type: 'session_meta_updated';
+      sessionId: string;
+      title: string;
+      customTitle: string | null;
+      originalTitle?: string;
+      pinned: boolean;
+      archived: boolean;
+      metaVersion?: number;
+      bootId?: string;
+    }
+  | {
+      type: 'session_deleted';
+      sessionId: string;
+      bootId?: string;
+    }
   | { type: 'permission_requested'; permission: PendingPermission }
   | { type: 'permission_resolved'; sessionId: string; requestId: string }
   | { type: 'elicitation_requested'; elicitation: PendingElicitation }
@@ -739,6 +798,7 @@ export type SessionDeltaPatch =
   | {
       kind: 'metadata_update';
       title?: string;
+      metaVersion?: number;
       configOptions?: AcpConfigOption[];
       modes?: AcpModesState;
       availableCommands?: AcpSlashCommand[];

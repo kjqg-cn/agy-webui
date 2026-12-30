@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   FolderGit2,
   FolderTree,
@@ -17,6 +17,13 @@ import type {
   SessionSnapshot,
   WorkspaceInfo,
 } from '@shared/protocol';
+import {
+  clampWorkspacePanelWidth,
+  evaluateWorkspacePanelDrag,
+  isWorkspacePanelEffectivelyWide,
+  WORKSPACE_PANEL_MAX_WIDTH,
+  WORKSPACE_PANEL_MIN_WIDTH,
+} from '../lib/panelLayout';
 import { isSameWorkspacePath } from '../lib/sessionActivity';
 import { formatWorkspaceAccentDisplay, getActiveChatOverlayCount } from '../lib/theme';
 import type { SideChatBinding, WorkspacePanelTab } from '../lib/workspacePanel';
@@ -39,6 +46,11 @@ export interface RightWorkspacePanelProps {
   open: boolean;
   activeTab: WorkspacePanelTab;
   wide: boolean;
+  /** Custom user-dragged desktop width (px); null falls back to responsive standard/wide presets. */
+  customWidth?: number | null;
+  /** Desktop left sidebar occupied width (px) used to enforce minimum middle chat width while resizing. */
+  leftOccupiedWidth?: number;
+  onChangeCustomWidth?: (width: number | null) => void;
   isMobileOverlay?: boolean;
   hasTopOverlay?: boolean;
   cwd: string;
@@ -71,7 +83,7 @@ export interface RightWorkspacePanelProps {
   gitStatus: GitStatusSummary | null;
   gitTargetFile?: GitDrawerTargetFile | null;
   onSelectTab: (tab: WorkspacePanelTab) => void;
-  onToggleWide: () => void;
+  onToggleWide: (nextWide?: boolean) => void;
   onJumpToMessage: (messageId: string) => void;
   onRefreshGitStatus: () => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
@@ -101,6 +113,9 @@ export function RightWorkspacePanel({
   open,
   activeTab,
   wide,
+  customWidth = null,
+  leftOccupiedWidth = 304,
+  onChangeCustomWidth,
   isMobileOverlay = false,
   hasTopOverlay = false,
   cwd,
@@ -151,6 +166,152 @@ export function RightWorkspacePanel({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [resizing, setResizing] = useState(false);
+  const [collapseArmed, setCollapseArmed] = useState(false);
+  const [dragWidePreview, setDragWidePreview] = useState<boolean | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440
+  );
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const effectiveCustomWidth =
+    !isMobileOverlay && typeof customWidth === 'number'
+      ? clampWorkspacePanelWidth(customWidth, viewportWidth, leftOccupiedWidth)
+      : null;
+  const effectiveWide =
+    dragWidePreview ?? isWorkspacePanelEffectivelyWide(wide, effectiveCustomWidth, viewportWidth);
+
+  // Re-sync imperative drag attributes/CSS vars whenever dragging ends or props change
+  // so React's virtual DOM and the real DOM never diverge (e.g. after drag-to-close).
+  useLayoutEffect(() => {
+    const shellEl = shellRef.current;
+    if (!shellEl || resizing) return;
+    if (effectiveCustomWidth !== null) {
+      shellEl.setAttribute('data-custom-width', 'true');
+      shellEl.style.setProperty('--agy-workspace-panel-custom-w', `${effectiveCustomWidth}px`);
+    } else {
+      shellEl.setAttribute('data-custom-width', 'false');
+      shellEl.style.removeProperty('--agy-workspace-panel-custom-w');
+    }
+  }, [effectiveCustomWidth, resizing, open]);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isMobileOverlay || !open || !onChangeCustomWidth || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const shellEl = shellRef.current;
+    const pointerId = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+
+    const startWidth =
+      effectiveCustomWidth ?? Math.round(shellEl?.getBoundingClientRect().width || WORKSPACE_PANEL_MIN_WIDTH);
+    let latestWidth = startWidth;
+    let armed = false;
+    let previewWide = isWorkspacePanelEffectivelyWide(wide, effectiveCustomWidth, window.innerWidth);
+    let rafId: number | null = null;
+
+    setResizing(true);
+    setCollapseArmed(false);
+    setDragWidePreview(previewWide);
+    document.documentElement.dataset.panelResizing = 'true';
+
+    const applyVisualWidth = (w: number) => {
+      if (!shellEl) return;
+      shellEl.setAttribute('data-custom-width', 'true');
+      shellEl.style.setProperty('--agy-workspace-panel-custom-w', `${w}px`);
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const next = evaluateWorkspacePanelDrag(ev.clientX, window.innerWidth, leftOccupiedWidth);
+      latestWidth = next.width;
+      if (next.willCollapse !== armed) {
+        armed = next.willCollapse;
+        setCollapseArmed(armed);
+      }
+      const nextPreviewWide = isWorkspacePanelEffectivelyWide(wide, next.width, window.innerWidth);
+      if (nextPreviewWide !== previewWide) {
+        previewWide = nextPreviewWide;
+        setDragWidePreview(previewWide);
+      }
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        applyVisualWidth(latestWidth);
+      });
+    };
+
+    const restoreShellToCommitted = () => {
+      if (!shellEl) return;
+      if (effectiveCustomWidth !== null) {
+        shellEl.setAttribute('data-custom-width', 'true');
+        shellEl.style.setProperty('--agy-workspace-panel-custom-w', `${effectiveCustomWidth}px`);
+      } else {
+        shellEl.setAttribute('data-custom-width', 'false');
+        shellEl.style.removeProperty('--agy-workspace-panel-custom-w');
+      }
+    };
+
+    const finishDrag = (commit: boolean) => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      delete document.documentElement.dataset.panelResizing;
+      dragCleanupRef.current = null;
+      setResizing(false);
+      setCollapseArmed(false);
+      setDragWidePreview(null);
+
+      if (!commit) {
+        restoreShellToCommitted();
+        return;
+      }
+
+      if (armed) {
+        restoreShellToCommitted();
+        onClose();
+      } else if (latestWidth !== startWidth) {
+        applyVisualWidth(latestWidth);
+        onChangeCustomWidth(latestWidth);
+      } else {
+        restoreShellToCommitted();
+      }
+    };
+
+    const onPointerUp = () => finishDrag(true);
+    const onPointerCancel = () => finishDrag(false);
+
+    dragCleanupRef.current = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      delete document.documentElement.dataset.panelResizing;
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+  };
 
   useLayoutEffect(() => {
     const el = shellRef.current as (HTMLDivElement & { inert?: boolean }) | null;
@@ -246,6 +407,13 @@ export function RightWorkspacePanel({
       ref={shellRef}
       data-open={open ? 'true' : 'false'}
       data-workspace-panel-wide={wide ? 'true' : 'false'}
+      data-custom-width={effectiveCustomWidth !== null ? 'true' : 'false'}
+      data-resizing={resizing ? 'true' : 'false'}
+      style={
+        effectiveCustomWidth !== null
+          ? ({ '--agy-workspace-panel-custom-w': `${effectiveCustomWidth}px` } as React.CSSProperties)
+          : undefined
+      }
       className="agy-workspace-panel-shell"
       aria-hidden={!open}
     >
@@ -266,6 +434,31 @@ export function RightWorkspacePanel({
         data-workspace-panel-wide={wide ? 'true' : 'false'}
         className="agy-workspace-panel relative z-10 flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl outline-none dark:border-slate-800 dark:bg-slate-900 sm:w-96 lg:shadow-none"
       >
+        {/* Desktop left-edge resize handle (only active when open on desktop) */}
+        {!isMobileOverlay && open && onChangeCustomWidth && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖拽调整右侧工作区面板宽度（双击恢复默认宽度，拖窄自动收起）"
+            aria-valuemin={WORKSPACE_PANEL_MIN_WIDTH}
+            aria-valuemax={WORKSPACE_PANEL_MAX_WIDTH}
+            aria-valuenow={effectiveCustomWidth ?? undefined}
+            data-workspace-panel-resize-handle="true"
+            data-dragging={resizing ? 'true' : 'false'}
+            data-collapse-armed={collapseArmed ? 'true' : 'false'}
+            title={
+              collapseArmed
+                ? '松开即可收起工作区面板'
+                : '拖拽调整面板宽度（双击恢复默认宽度，向右拖窄可自动收起）'
+            }
+            onPointerDown={handleResizePointerDown}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onChangeCustomWidth(null);
+            }}
+            className="agy-resize-handle -left-1 hidden lg:flex"
+          />
+        )}
         {/* Unified Panel Header */}
         <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800 xl:gap-2 xl:px-3">
           <div
@@ -346,12 +539,13 @@ export function RightWorkspacePanel({
           <div className="flex shrink-0 items-center gap-0.5 xl:gap-1">
             <button
               type="button"
-              onClick={onToggleWide}
+              onClick={() => onToggleWide(!effectiveWide)}
+              data-workspace-panel-wide-btn={effectiveWide ? 'collapse' : 'expand'}
               className="hidden h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 lg:flex"
-              title={wide ? '恢复标准宽度' : '加宽面板（适合查看 Git Diff）'}
-              aria-label={wide ? '恢复工作区面板标准宽度' : '加宽工作区面板'}
+              title={effectiveWide ? '恢复标准宽度' : '加宽面板（适合查看 Git Diff）'}
+              aria-label={effectiveWide ? '恢复工作区面板标准宽度' : '加宽工作区面板'}
             >
-              {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              {effectiveWide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"

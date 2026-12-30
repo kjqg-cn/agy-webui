@@ -16,6 +16,7 @@ import {
   type ChatMessage,
   type CompactionInfo,
   type ContextUsage,
+  type DeleteSessionResponse,
   type ForkSessionResponse,
   type ImageAttachment,
   type PendingElicitation,
@@ -25,6 +26,7 @@ import {
   type ServerWsMessage,
   type SessionDeltaPatch,
   type SessionFinishNotice,
+  type SessionMetaUpdateResponse,
   type SessionMessagesPage,
   type SessionOutlineItem,
   type SessionOutlineResponse,
@@ -40,7 +42,7 @@ import {
   type TurnFinishStatus,
 } from '../shared/protocol.js';
 import { extractToolChangedFileHints, isMutatingToolCall } from '../shared/turn-changes.js';
-import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
+import { AcpRpcError, type AcpClient, type AcpServerRequestEvent } from './acp-client.js';
 import {
   AttachmentError,
   INLINE_TEXT_MAX_BYTES,
@@ -48,7 +50,7 @@ import {
   type AttachmentStore,
   type StoredAttachment,
 } from './attachment-store.js';
-import { extractSettingsModelPrefs } from './cli-bridge.js';
+import { extractSettingsModelPrefs, isValidConversationId } from './cli-bridge.js';
 import { normalizeWorkspacePath, readAgySettingsFile, toNativePath } from './config.js';
 import {
   evaluateCliPermission,
@@ -56,6 +58,7 @@ import {
   mapApprovalModeToAcpModeId,
 } from './permission-policy.js';
 import type { SessionDirsStore } from './session-dirs-store.js';
+import type { SessionMetaPatch, SessionMetaStore } from './session-meta-store.js';
 import {
   hashPromptText,
   TurnMetricsStore,
@@ -290,6 +293,8 @@ export interface SessionManagerOptions {
   attachments?: AttachmentStore;
   turnMetrics?: TurnMetricsStore;
   sessionDirs?: SessionDirsStore;
+  sessionMeta?: SessionMetaStore;
+  deleteConversationFn?: (sessionId: string) => Promise<void>;
   brainRoots?: string[];
   bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
@@ -1123,6 +1128,8 @@ export class SessionManager {
   private readonly attachments?: AttachmentStore;
   private readonly turnMetrics?: TurnMetricsStore;
   private readonly sessionDirs?: SessionDirsStore;
+  private readonly sessionMeta?: SessionMetaStore;
+  private readonly deleteConversationFn?: (sessionId: string) => Promise<void>;
   private readonly brainRoots: string[];
   private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
@@ -1133,6 +1140,8 @@ export class SessionManager {
   private readonly loadingPromises = new Map<string, Promise<ManagedSessionState>>();
   private readonly rehydratePromises = new Map<string, Promise<void>>();
   private readonly closingPromises = new Map<string, Promise<void>>();
+  private readonly deletingSessionIds = new Set<string>();
+  private readonly deletedSessionIds = new Set<string>();
   private readonly sessionControlChains = new Map<string, Promise<void>>();
   private readonly lastSessionDirsVersion = new Map<string, number>();
   private activeDirUpdateCount = 0;
@@ -1140,6 +1149,13 @@ export class SessionManager {
   private readonly alignPromises = new Map<string, Promise<void>>();
   private readonly textFinalizeTimers = new Map<string, { timer: NodeJS.Timeout; key: string }>();
   private activeCreateSessionCount = 0;
+  private activeSessionMutationCount = 0;
+  private metaVersionSeq = 0;
+  private readonly sessionMetaVersions = new Map<string, number>();
+  private readonly forkFallbackTitles = new Map<string, string>();
+  private readonly acpCloseFailedSessions = new Set<string>();
+  private liveTitleEpoch = 0;
+  private readonly knownTitleLiveEpochs = new Map<string, number>();
   private readonly knownTitles = new Map<string, string>();
   private readonly knownSessionCwds = new Map<string, string>();
   private readonly lastSessionStateVersion = new Map<string, number>();
@@ -1223,7 +1239,10 @@ export class SessionManager {
   private readonly sessionCloseSeq = new Map<string, number>();
   private lastKnownConfigOptions: AcpConfigOption[] | null = null;
   private lastKnownModes: AcpModesState | null = null;
-  private inFlightRawList: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>> | null = null;
+  private inFlightRawList: {
+    promise: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>>;
+    startTitleEpoch: number;
+  } | null = null;
   private readonly allSockets = new Set<WebSocket>();
   private readonly subscriberLimits = new WeakMap<WebSocket, Map<string, SessionMessageLimit>>();
   private readonly socketDesiredSubs = new WeakMap<WebSocket, Set<string>>();
@@ -1246,6 +1265,8 @@ export class SessionManager {
     this.attachments = options.attachments;
     this.turnMetrics = options.turnMetrics;
     this.sessionDirs = options.sessionDirs;
+    this.sessionMeta = options.sessionMeta;
+    this.deleteConversationFn = options.deleteConversationFn;
     this.brainRoots = options.brainRoots ?? [
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
       path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
@@ -1535,6 +1556,7 @@ export class SessionManager {
 
   private clearAllLoadedInAcp(): void {
     this.loadedInCurrentAcp.clear();
+    this.acpCloseFailedSessions.clear();
     for (const s of this.sessions.values()) {
       s.acpConfirmedAdditionalDirectories = null;
       s.acpConfirmedModeId = null;
@@ -1745,21 +1767,27 @@ export class SessionManager {
     const filterNorm = workspaceFilter ? normalizeWorkspacePath(workspaceFilter) : null;
 
     if (!this.inFlightRawList) {
-      this.inFlightRawList = this.acp
+      const startTitleEpoch = this.liveTitleEpoch;
+      const promise = this.acp
         .request<{
           sessions?: Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>;
         }>('session/list', {})
         .then((r) => r?.sessions || [])
         .finally(() => {
-          this.inFlightRawList = null;
+          if (this.inFlightRawList?.promise === promise) {
+            this.inFlightRawList = null;
+          }
         });
+      this.inFlightRawList = { promise, startTitleEpoch };
     }
-    const rawSessions = await this.inFlightRawList;
+    const listStartTitleEpoch = this.inFlightRawList.startTitleEpoch;
+    const rawSessions = await this.inFlightRawList.promise;
 
     const results: SessionSummary[] = [];
     for (const item of rawSessions) {
       const sessionId = item.sessionId;
       if (!sessionId) continue;
+      if (this.deletedSessionIds.has(sessionId) || this.deletingSessionIds.has(sessionId)) continue;
       const rawCwd = item.cwd || '';
       const nativeCwd = rawCwd ? toNativePath(rawCwd) : '';
       const normCwd = nativeCwd ? normalizeWorkspacePath(nativeCwd) : '';
@@ -1778,24 +1806,42 @@ export class SessionManager {
       if (filterNorm && normCwd !== filterNorm) continue;
 
       const acpTitle = typeof item.title === 'string' ? item.title.trim() : '';
-      if (acpTitle) {
+      const latestLiveTitleEpoch = this.knownTitleLiveEpochs.get(sessionId) ?? 0;
+      const listTitleStale = latestLiveTitleEpoch > listStartTitleEpoch;
+      if (acpTitle && !listTitleStale) {
         this.knownTitles.set(sessionId, acpTitle);
-        if (active && active.title !== acpTitle) {
-          active.title = acpTitle;
-          this.broadcastSession(active, {
-            type: 'session_delta',
-            sessionId,
-            patch: { kind: 'metadata_update', title: acpTitle },
-          });
-        }
       }
-      const resolvedTitle = acpTitle || active?.title || 'Untitled session';
+      const meta = this.sessionMeta?.get(sessionId) ?? null;
+      const customTitle = meta?.title || undefined;
+      const originalTitle =
+        (listTitleStale ? this.knownTitles.get(sessionId)?.trim() : acpTitle || this.knownTitles.get(sessionId)?.trim()) ||
+        undefined;
+      const fallbackTitle = this.forkFallbackTitles.get(sessionId)?.trim() || undefined;
+      const resolvedTitle = customTitle || originalTitle || fallbackTitle || active?.title || 'Untitled session';
+      let metaVersion = this.sessionMetaVersions.get(sessionId) ?? 0;
+      if (active && active.title !== resolvedTitle) {
+        active.title = resolvedTitle;
+        if (!customTitle) {
+          metaVersion = ++this.metaVersionSeq;
+          this.sessionMetaVersions.set(sessionId, metaVersion);
+        }
+        this.broadcastSession(active, {
+          type: 'session_delta',
+          sessionId,
+          patch: { kind: 'metadata_update', title: resolvedTitle, metaVersion },
+        });
+      }
       results.push({
         sessionId,
         cwd: ws?.path || nativeCwd,
         normalizedCwd: normCwd,
         workspaceName: ws?.name || (nativeCwd ? path.basename(nativeCwd) : 'Unknown'),
         title: resolvedTitle,
+        ...(customTitle ? { customTitle } : {}),
+        ...(originalTitle ? { originalTitle } : {}),
+        ...(meta?.pinned ? { pinned: true } : {}),
+        ...(meta?.archived ? { archived: true } : {}),
+        metaVersion,
         updatedAt: item.updatedAt || '',
         isTrustedWorkspace,
         isRunning: active?.isRunning || false,
@@ -1807,31 +1853,854 @@ export class SessionManager {
     return results;
   }
 
+  private assertNotDeletingOrDeleted(sessionId: string): void {
+    if (this.deletingSessionIds.has(sessionId)) {
+      throw new SessionOperationError('该会话正在删除中，请稍候', 409);
+    }
+    if (this.deletedSessionIds.has(sessionId)) {
+      throw new SessionOperationError(`Session not found: ${sessionId}`, 404);
+    }
+  }
+
+  private recordDeletedTombstone(sessionId: string): void {
+    this.deletedSessionIds.delete(sessionId);
+    this.deletedSessionIds.add(sessionId);
+    if (this.deletedSessionIds.size > 500) {
+      const oldest = this.deletedSessionIds.values().next().value;
+      if (oldest !== undefined) {
+        this.deletedSessionIds.delete(oldest);
+      }
+    }
+  }
+
+  private async resolveSessionCwdAuthoritative(sessionId: string): Promise<string | null> {
+    if (this.deletedSessionIds.has(sessionId)) return null;
+    const cachedState = this.sessions.get(sessionId);
+    if (cachedState?.cwd) return cachedState.cwd;
+    const knownCwd = this.knownSessionCwds.get(sessionId);
+    if (knownCwd) return knownCwd;
+    await this.listSessions(undefined, true);
+    return this.sessions.get(sessionId)?.cwd ?? this.knownSessionCwds.get(sessionId) ?? null;
+  }
+
+  async updateSessionMeta(
+    sessionId: string,
+    patch: SessionMetaPatch,
+    opts?: { assertNotMaintenance?: () => void }
+  ): Promise<SessionMetaUpdateResponse> {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanId || cleanId.length > 128 || /[\s\0/\\]/.test(cleanId)) {
+      throw new SessionOperationError('无效的会话 ID', 400);
+    }
+    if (!this.sessionMeta) {
+      throw new SessionOperationError('当前服务端未启用会话元数据存储', 501);
+    }
+    this.assertNotDeletingOrDeleted(cleanId);
+
+    this.activeSessionMutationCount += 1;
+    try {
+      opts?.assertNotMaintenance?.();
+      return await this.runSessionControlSerialized(cleanId, async () => {
+        opts?.assertNotMaintenance?.();
+        this.assertNotDeletingOrDeleted(cleanId);
+        const cwd = await this.resolveSessionCwdAuthoritative(cleanId);
+        if (!cwd) {
+          throw new SessionOperationError(`Session not found: ${cleanId}`, 404);
+        }
+        this.workspaces.assertTrusted(cwd);
+        opts?.assertNotMaintenance?.();
+
+        const saved = this.sessionMeta!.patch(cleanId, patch);
+        const metaVersion = ++this.metaVersionSeq;
+        this.sessionMetaVersions.set(cleanId, metaVersion);
+        const originalTitle = this.knownTitles.get(cleanId)?.trim() || undefined;
+        const fallbackTitle = this.forkFallbackTitles.get(cleanId)?.trim() || undefined;
+        const effectiveTitle = saved.title || originalTitle || fallbackTitle || 'Untitled session';
+        const active = this.sessions.get(cleanId);
+        if (active && active.title !== effectiveTitle) {
+          active.title = effectiveTitle;
+          this.broadcastSession(active, {
+            type: 'session_delta',
+            sessionId: cleanId,
+            patch: { kind: 'metadata_update', title: effectiveTitle, metaVersion },
+          });
+        }
+
+        const payload: SessionMetaUpdateResponse = {
+          ok: true,
+          sessionId: cleanId,
+          title: effectiveTitle,
+          customTitle: saved.title ?? null,
+          ...(originalTitle ? { originalTitle } : {}),
+          pinned: saved.pinned,
+          archived: saved.archived,
+          metaVersion,
+          ...(this.bootId ? { bootId: this.bootId } : {}),
+        };
+        this.broadcastGlobal({
+          type: 'session_meta_updated',
+          sessionId: cleanId,
+          title: effectiveTitle,
+          customTitle: saved.title ?? null,
+          ...(originalTitle ? { originalTitle } : {}),
+          pinned: saved.pinned,
+          archived: saved.archived,
+          metaVersion,
+        });
+        return payload;
+      });
+    } finally {
+      this.activeSessionMutationCount = Math.max(0, this.activeSessionMutationCount - 1);
+    }
+  }
+
+  private hasConflictingSessionIdInText(text: string, expectedSessionId?: string): boolean {
+    if (!expectedSessionId || typeof text !== 'string' || !text.trim()) return false;
+
+    // 1) Short-circuit exact ID-less phrases so English auxiliaries/verbs (e.g. "Session is not loaded",
+    //    "Session is not active", "Session is already closed") are never misparsed as conflicting IDs.
+    const normalizedWhole = text
+      .trim()
+      .replace(/^error\s*:\s*/i, '')
+      .replace(/[.!]+$/, '')
+      .trim();
+    if (
+      /^(?:(?:the\s+)?resource(?:\s+(?:is|was))?\s+not\s+found|(?:the\s+)?session(?:\s+(?:id|identifier))?(?:\s+(?:is|was|has\s+been))?(?:\s+(?:currently|already|no\s+longer))?\s+(?:not\s+found|not\s+loaded|not\s+active|inactive|already\s+closed|closed|does\s+not\s+exist|doesn't\s+exist|unavailable|expired|removed|deleted|terminated|stopped|ended|gone|evicted|unloaded)|(?:unknown|missing|invalid)\s+session(?:\s+(?:id|identifier))?|no\s+such\s+session(?:\s+(?:id|identifier))?)$/i.test(
+        normalizedWhole
+      )
+    ) {
+      return false;
+    }
+
+    // Words that can appear unquoted in English prose immediately after "session" and are NOT session IDs.
+    // Paired-quote tokens (e.g. `"is"`) bypass this set and are always compared strictly.
+    const nonIdProseWords = new Set([
+      'is',
+      'was',
+      'are',
+      'were',
+      'be',
+      'been',
+      'being',
+      'has',
+      'have',
+      'had',
+      'do',
+      'does',
+      'did',
+      'can',
+      'could',
+      'cannot',
+      "can't",
+      "isn't",
+      "wasn't",
+      "hasn't",
+      "doesn't",
+      'may',
+      'might',
+      'must',
+      'shall',
+      'should',
+      'will',
+      'would',
+      'not',
+      'no',
+      'never',
+      'none',
+      'already',
+      'currently',
+      'still',
+      'now',
+      'yet',
+      'the',
+      'a',
+      'an',
+      'this',
+      'that',
+      'such',
+      'in',
+      'on',
+      'at',
+      'for',
+      'to',
+      'of',
+      'by',
+      'from',
+      'with',
+      'into',
+      'unknown',
+      'missing',
+      'invalid',
+      'session',
+      'resource',
+      'id',
+      'identifier',
+      'provided',
+      'specified',
+      'requested',
+      'given',
+      'supplied',
+      'received',
+      'found',
+      'loaded',
+      'unloaded',
+      'active',
+      'inactive',
+      'closed',
+      'unavailable',
+      'expired',
+      'removed',
+      'deleted',
+      'terminated',
+      'stopped',
+      'ended',
+      'gone',
+      'evicted',
+      'exist',
+      'exists',
+    ]);
+
+    const isConflictingCandidate = (raw: string, quoted: boolean): boolean => {
+      if (quoted) {
+        return raw !== expectedSessionId;
+      }
+      if (!raw) return false;
+      if (raw === expectedSessionId) return false;
+      // Unquoted prose token may carry a trailing sentence period/colon (e.g. "Unknown session <id>.")
+      const withoutTrailingPunct = raw.replace(/[.:]+$/, '');
+      if (!withoutTrailingPunct) return false;
+      if (withoutTrailingPunct === expectedSessionId) return false;
+      if (nonIdProseWords.has(withoutTrailingPunct.toLowerCase())) return false;
+      return true;
+    };
+
+    const extractQuotedOrBare = (match: RegExpExecArray): { value: string; quoted: boolean } | null => {
+      if (match[1] !== undefined) return { value: match[1], quoted: true };
+      if (match[2] !== undefined) return { value: match[2], quoted: true };
+      if (match[3] !== undefined) return { value: match[3], quoted: true };
+      if (match[4] !== undefined) return { value: match[4], quoted: false };
+      return null;
+    };
+
+    // Match either a paired-quote literal (`"..."`, `'...'`, `` `...` ``) or a bare token that does
+    // not start with a delimiter punctuation character (or `{`, since JSON objects are parsed by key),
+    // bounded by end-of-string or an explicit delimiter (never `\b` after a closing quote).
+    // Unpaired/mismatched quotes fall into the bare branch and fail closed against expectedSessionId.
+    const tokenPattern =
+      '(?:"([^"\\r\\n]*)"|\'([^\'\\r\\n]*)\'|`([^`\\r\\n]*)`|([^\\s,;:=(\\]\\}\\)\\{][^\\s,;\\)\\]}=]*))';
+    const delimiterLookahead = '(?=$|[\\s,.;:=)\\]}])';
+    const optionalLabelPrefix = '(?:(?:session(?:Id|_id|\\s+id)|session|id)(?:\\s*[:=]\\s*|\\s+))?';
+    const diagnosticKeyTokenRe =
+      /^(?:x-)?(?:request|trace|correlation|span|event|job|call|rpc|op|operation|debug)(?:[-_]?id)?[:=]?$/i;
+
+    // Decouple explicit session-ID extraction from trailing status wording ("not loaded",
+    // "not active", "already closed", etc.) so any phrasing naming another session is caught,
+    // without mistaking independent diagnostic fields (e.g. "Request ID: R", "Trace ID: R",
+    // `{"requestId":"R"}`) for a conflicting session ID.
+    const patterns: Array<{ re: RegExp; allowDiagnosticKeySkip?: boolean }> = [
+      // 1) Token directly after `session` / `session id` regardless of following status phrase:
+      //    e.g. `Session "B" is not active`, `Session "B" is already closed`, `Unknown session "B".`,
+      //         `No such session 'B'`, `Failed to close session B`, `Session: "B"`, `Session id: B`
+      {
+        re: new RegExp(
+          `\\bsession(?:\\s+(?:id|identifier))?(?:\\s*[:=]\\s*|\\s+)${tokenPattern}${delimiterLookahead}`,
+          'gi'
+        ),
+      },
+      // 2) Parenthesized session ID right after `session`: e.g. `Session ("B") is already closed`, `Unknown session (B)`
+      {
+        re: new RegExp(
+          `\\bsession(?:\\s+(?:id|identifier))?\\s*\\(\\s*${optionalLabelPrefix}${tokenPattern}${delimiterLookahead}`,
+          'gi'
+        ),
+        allowDiagnosticKeySkip: true,
+      },
+      // 3) Delimited suffix after a session/resource status phrase:
+      //    e.g. `Session not found: "B".`, `Session is not active: "B"`, `Session is already closed (B)`,
+      //         `Resource not found: session "B"`, `Session not found (sessionId: "B")`
+      {
+        re: new RegExp(
+          `(?:(?:unknown|missing|invalid|no\\s+such)\\s+session(?:\\s+(?:id|identifier))?|session(?:\\s+(?:id|identifier))?(?:\\s+(?:(?:is|was|has\\s+been)\\s+)?(?:(?:currently|already|no\\s+longer)\\s+)?(?:not\\s+found|not\\s+loaded|not\\s+active|inactive|already\\s+closed|closed|does\\s+not\\s+exist|doesn't\\s+exist|unavailable|expired|removed|deleted|terminated|stopped|ended|gone|evicted|unloaded))?|resource\\s+not\\s+found)\\s*(?:[:=]|\\()\\s*${optionalLabelPrefix}${tokenPattern}${delimiterLookahead}`,
+          'gi'
+        ),
+        allowDiagnosticKeySkip: true,
+      },
+      // 4) Explicit key-value field anywhere in text: `sessionId=<id>`, `"sessionId": "<id>"`, `session_id='<id>'`
+      {
+        re: new RegExp(
+          `(?:["'\`])?\\b(?:sessionId|session_id|session\\s+id)\\b(?:["'\`])?\\s*[:=]\\s*${tokenPattern}${delimiterLookahead}`,
+          'gi'
+        ),
+      },
+      // 5) Session-scoped prepositional ID clauses (without scanning unrelated diagnostic fields):
+      //    e.g. `Session with ID B not found`, `No session found with ID B`,
+      //         `Session with ID "B" not found. Request ID: R`, `Session not found for ID "B"`
+      {
+        re: new RegExp(
+          `\\bsession\\b[^.;\\r\\n]{0,60}?\\b(?:with|for|of|by|having|matching)\\s+(?:the\\s+)?(?:session(?:Id|_id|\\s+id)|id|identifier)(?:\\s*[:=]\\s*|\\s+)${tokenPattern}${delimiterLookahead}`,
+          'gi'
+        ),
+      },
+    ];
+
+    for (const { re, allowDiagnosticKeySkip } of patterns) {
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        const extracted = extractQuotedOrBare(m);
+        if (!extracted) continue;
+        if (allowDiagnosticKeySkip && !extracted.quoted) {
+          const after = text.slice(m.index + m[0].length);
+          if (
+            diagnosticKeyTokenRe.test(extracted.value) &&
+            (/[:=]$/.test(extracted.value) || /^\s*(?:(?:id|identifier)\s*)?[:=]/i.test(after))
+          ) {
+            continue;
+          }
+        }
+        if (isConflictingCandidate(extracted.value, extracted.quoted)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private hasConflictingRpcErrorData(data: unknown, expectedSessionId?: string): boolean {
+    if (data === undefined || data === null) return false;
+    const nonSessionTextRe = /\b(?:workspace|file|directory|path|uri|method|tool|model|config|checkpoint|attachment)\b|file:\/\//i;
+    if (typeof data === 'string') {
+      const trimmed = data.trim();
+      if (!trimmed) return false;
+      if (nonSessionTextRe.test(trimmed)) return true;
+      if (this.hasConflictingSessionIdInText(trimmed, expectedSessionId)) return true;
+      if (expectedSessionId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(trimmed) && trimmed !== expectedSessionId) {
+        return true;
+      }
+      return false;
+    }
+    if (typeof data !== 'object') return false;
+    const obj = data as Record<string, unknown>;
+    const nonSessionKeys = new Set([
+      'uri',
+      'url',
+      'path',
+      'file',
+      'filepath',
+      'filename',
+      'dir',
+      'directory',
+      'workspace',
+      'workspacepath',
+      'cwd',
+      'method',
+      'tool',
+      'toolcallid',
+      'model',
+      'configid',
+      'checkpoint',
+      'attachment',
+      'attachmentid',
+      'mcp',
+      'plugin',
+    ]);
+    for (const [k, v] of Object.entries(obj)) {
+      const lowerKey = k.toLowerCase();
+      if (lowerKey === 'sessionid' || lowerKey === 'session_id') {
+        if (typeof v !== 'string' || !v.trim()) return true;
+        if (expectedSessionId && v !== expectedSessionId) return true;
+        continue;
+      }
+      if (nonSessionKeys.has(lowerKey) && v !== undefined && v !== null) {
+        return true;
+      }
+      if ((lowerKey === 'resource' || lowerKey === 'resourcetype' || lowerKey === 'kind' || lowerKey === 'type') && typeof v === 'string') {
+        const trimmedVal = v.trim();
+        if (trimmedVal && !/session/i.test(trimmedVal)) {
+          return true;
+        }
+      }
+      if ((lowerKey === 'message' || lowerKey === 'detail' || lowerKey === 'reason') && typeof v === 'string') {
+        if (nonSessionTextRe.test(v) || this.hasConflictingSessionIdInText(v, expectedSessionId)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /**
-   * Re-reads live in-memory running and pending approval/elicitation counts after slow
+   * Returns true ONLY when an ACP `session/close` error explicitly proves the target session
+   * is not loaded / does not exist on the ACP server.
+   * - For structured `AcpRpcError` or `ACP session/close error (<code>): <detail>` responses:
+   *   only JSON-RPC `-32002` (Resource / Session not found) is accepted, and any explicit
+   *   conflict in `data` (e.g. different `sessionId`, `uri`, non-session resource) or message
+   *   text (e.g. `Session not found: other-id`, `workspace`) is strictly fail-closed.
+   * - For plain text-only errors without an RPC code: requires an exact whole-message
+   *   session-absence phrase (never allows omitting `session` or matching prefixes like
+   *   `Unknown session state`).
+   */
+  private isAcpSessionAlreadyGoneError(err: unknown, sessionId?: string): boolean {
+    if (!err) return false;
+    const errRec = typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    if (err instanceof AcpRpcError && err.malformed) {
+      return false;
+    }
+    if (errRec) {
+      if (errRec.malformed === true) return false;
+      if (
+        'code' in errRec &&
+        errRec.code !== undefined &&
+        (typeof errRec.code !== 'number' || !Number.isInteger(errRec.code))
+      ) {
+        return false;
+      }
+      if ('rpcMessage' in errRec && errRec.rpcMessage !== undefined && typeof errRec.rpcMessage !== 'string') {
+        return false;
+      }
+    }
+
+    const rawMsg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err);
+    const msg = typeof rawMsg === 'string' ? rawMsg.trim() : '';
+    if (!msg) return false;
+    const nonSessionTextRe = /\b(?:workspace|file|directory|path|uri|method|tool|model|config|checkpoint|attachment)\b|file:\/\//i;
+
+    const structured =
+      err instanceof AcpRpcError
+        ? { code: err.code, detail: err.rpcMessage, data: err.data }
+        : errRec && ('code' in errRec || 'data' in errRec)
+          ? {
+              code: typeof errRec.code === 'number' ? errRec.code : undefined,
+              detail: typeof errRec.rpcMessage === 'string' ? errRec.rpcMessage : undefined,
+              data: errRec.data,
+            }
+          : null;
+
+    const acpPrefixMatch = /^ACP\s+session\/close\s+error\s+\(([^)]+)\):\s*(.*)$/i.exec(msg);
+    if (err instanceof AcpRpcError || acpPrefixMatch || structured?.code !== undefined) {
+      const resolvedCode =
+        structured?.code !== undefined
+          ? String(structured.code)
+          : acpPrefixMatch
+            ? acpPrefixMatch[1].trim()
+            : '';
+      if (resolvedCode !== '-32002') {
+        return false;
+      }
+      if (this.hasConflictingRpcErrorData(structured?.data, sessionId)) {
+        return false;
+      }
+      const rawDetail = structured?.detail ?? acpPrefixMatch?.[2] ?? msg;
+      const detail = typeof rawDetail === 'string' ? rawDetail.trim() : '';
+      if (nonSessionTextRe.test(detail)) {
+        return false;
+      }
+      if (this.hasConflictingSessionIdInText(detail, sessionId)) {
+        return false;
+      }
+      return true;
+    }
+
+    const genericRpcCode = /\((-32\d{3})\)/.exec(msg);
+    if (genericRpcCode) {
+      if (genericRpcCode[1] !== '-32002') {
+        return false;
+      }
+      if (this.hasConflictingRpcErrorData(structured?.data, sessionId)) {
+        return false;
+      }
+      return !nonSessionTextRe.test(msg) && !this.hasConflictingSessionIdInText(msg, sessionId);
+    }
+
+    const normalized = msg.replace(/^error:\s*/i, '').replace(/\.$/, '').trim();
+    if (
+      /^(?:session\s+(?:(?:is|was)\s+)?(?:not\s+found|not\s+loaded|not\s+active|already\s+closed|does\s+not\s+exist)|unknown\s+session|no\s+such\s+session)$/i.test(
+        normalized
+      )
+    ) {
+      return true;
+    }
+    if (sessionId) {
+      const escapedId = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const quotedOrBareId = `(?:"${escapedId}"|'${escapedId}'|\`${escapedId}\`|${escapedId})`;
+      const withIdPrefix = new RegExp(
+        `^(?:session\\s+(?:(?:is|was)\\s+)?(?:not\\s+found|not\\s+loaded|not\\s+active|already\\s+closed|does\\s+not\\s+exist)|(?:unknown|missing|no\\s+such)\\s+session)(?:\\s*[:=]\\s*|\\s+)${quotedOrBareId}$`,
+        'i'
+      );
+      const withInlineId = new RegExp(
+        `^session\\s+${quotedOrBareId}\\s+(?:(?:is|was)\\s+)?(?:not\\s+found|not\\s+loaded|not\\s+active|already\\s+closed|does\\s+not\\s+exist)$`,
+        'i'
+      );
+      if (withIdPrefix.test(normalized) || withInlineId.test(normalized)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recordAcpCloseError(sessionId: string, err: unknown): boolean {
+    try {
+      if (this.isAcpSessionAlreadyGoneError(err, sessionId)) {
+        this.acpCloseFailedSessions.delete(sessionId);
+        return true;
+      }
+    } catch {
+      // Fail closed on unexpected/malformed error objects so close handlers never throw
+    }
+    this.acpCloseFailedSessions.add(sessionId);
+    return false;
+  }
+
+  /**
+   * Closes only the ACP-side session handle prior to permanent CLI deletion without destroying
+   * WebUI in-memory state, subscribers, attachments, or prompt idempotency records.
+   * Distinguishes confirmed-unloaded (`'not_loaded'` / `'closed'`) from uncertain (`'unknown'`)
+   * so irreversible deletion never runs while ACP may still hold the session.
+   */
+  private isAcpConnected(): boolean {
+    return typeof this.acp.getStatus === 'function' ? this.acp.getStatus().connected : true;
+  }
+
+  private async closeAcpForDeletion(sessionId: string): Promise<'not_loaded' | 'closed' | 'unknown'> {
+    const pendingClose = this.closingPromises.get(sessionId);
+    if (pendingClose) {
+      await pendingClose;
+    }
+    const needsClose =
+      this.loadedInCurrentAcp.has(sessionId) || this.acpCloseFailedSessions.has(sessionId);
+    if (!needsClose) {
+      return 'not_loaded';
+    }
+    if (!this.isAcpConnected()) {
+      return 'unknown';
+    }
+
+    let closeOutcome: 'not_loaded' | 'closed' | 'unknown' = 'unknown';
+    const rawClose = this.acp.request('session/close', { sessionId }, 10_000);
+    const tracked = rawClose
+      .then(() => {
+        this.acpCloseFailedSessions.delete(sessionId);
+        this.markSessionUnloadedInAcp(sessionId);
+        closeOutcome = 'closed';
+      })
+      .catch((err) => {
+        if (this.recordAcpCloseError(sessionId, err)) {
+          this.markSessionUnloadedInAcp(sessionId);
+          closeOutcome = 'not_loaded';
+        } else {
+          closeOutcome = 'unknown';
+        }
+      })
+      .finally(() => {
+        if (this.closingPromises.get(sessionId) === tracked) {
+          this.closingPromises.delete(sessionId);
+        }
+      });
+    this.closingPromises.set(sessionId, tracked);
+    await tracked;
+    return closeOutcome;
+  }
+
+  /**
+   * Destroys all WebUI in-memory state, subscribers, attachments, idempotency entries, and
+   * local stores ONLY after CLI permanent deletion has been confirmed.
+   */
+  private destroyDeletedSessionState(sessionId: string): void {
+    this.sessionCloseSeq.set(sessionId, (this.sessionCloseSeq.get(sessionId) ?? 0) + 1);
+    this.clearTextIdleTimer(sessionId);
+    this.acpCloseFailedSessions.delete(sessionId);
+    this.markSessionUnloadedInAcp(sessionId);
+
+    const state = this.sessions.get(sessionId);
+    if (state) {
+      state.turnEpoch = (state.turnEpoch ?? 0) + 1;
+      state.activePromptTokens?.clear();
+      state.activePromptCount = 0;
+
+      for (const [reqId, entry] of state.pendingPermissions.entries()) {
+        state.pendingPermissions.delete(reqId);
+        try {
+          entry.respond({ outcome: { outcome: 'cancelled' } });
+        } finally {
+          this.broadcastGlobal({ type: 'permission_resolved', sessionId, requestId: reqId });
+        }
+      }
+      for (const [reqId, entry] of state.pendingElicitations.entries()) {
+        state.pendingElicitations.delete(reqId);
+        try {
+          entry.respond({ action: 'cancel' });
+        } finally {
+          this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
+        }
+      }
+
+      for (const ws of Array.from(state.subscribers)) {
+        this.socketDesiredSubs.get(ws)?.delete(sessionId);
+        this.subscriberLimits.get(ws)?.delete(sessionId);
+        this.lastReloadSnapshotSent.get(ws)?.delete(sessionId);
+        this.skipReloadSnapshotSubs.get(ws)?.delete(sessionId);
+        this.bumpSocketSubSeq(ws, sessionId);
+      }
+      state.subscribers.clear();
+      this.sessions.delete(sessionId);
+    }
+
+    this.recentTurnFinishes.delete(sessionId);
+    this.recentSessionReads.delete(sessionId);
+    this.sessionPreferredConfig.delete(sessionId);
+    this.attachments?.revokeBySession(sessionId);
+    const promptPrefix = `${sessionId}:`;
+    for (const key of Array.from(this.promptIdempotency.keys())) {
+      if (key.startsWith(promptPrefix)) {
+        this.promptIdempotency.delete(key);
+      }
+    }
+    for (const [key, entry] of Array.from(this.createSessionIdempotency.entries())) {
+      if (entry.status === 'created' && entry.sessionId === sessionId) {
+        this.createSessionIdempotency.delete(key);
+      }
+    }
+    for (const [key, entry] of Array.from(this.forkSessionIdempotency.entries())) {
+      if (
+        key.startsWith(promptPrefix) ||
+        ((entry.status === 'forked' || entry.status === 'fork_created') && entry.sessionId === sessionId)
+      ) {
+        this.forkSessionIdempotency.delete(key);
+      }
+    }
+
+    this.recordDeletedTombstone(sessionId);
+    this.sessionMeta?.delete(sessionId);
+    this.sessionDirs?.delete(sessionId);
+    this.turnMetrics?.deleteSession(sessionId);
+    this.knownTitles.delete(sessionId);
+    this.knownTitleLiveEpochs.delete(sessionId);
+    this.forkFallbackTitles.delete(sessionId);
+    this.knownSessionCwds.delete(sessionId);
+    this.lastSessionStateVersion.delete(sessionId);
+    this.lastSessionDirsVersion.delete(sessionId);
+    this.sessionMetaVersions.delete(sessionId);
+  }
+
+  private isAmbiguousDeleteError(err: unknown): boolean {
+    if (err && typeof err === 'object') {
+      const e = err as { statusCode?: unknown; code?: unknown; killed?: unknown; cause?: unknown };
+      if (e.statusCode === 504) return true;
+      if (e.killed === true) return true;
+      if (e.code === 'ETIMEDOUT' || e.code === 'ABORT_ERR') return true;
+      if (e.cause && e.cause !== err && this.isAmbiguousDeleteError(e.cause)) return true;
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /timeout|timed out|etimedout|aborted|sigterm|sigkill|killed|超时/i.test(msg);
+  }
+
+  /**
+   * Queries ACP `session/list` across ALL pages (`nextCursor`) to prove `sessionId` is absent
+   * after an ambiguous/timed-out CLI deletion. Strictly fail-closed on malformed pages,
+   * repeated cursors, page-cap exhaustion, or transport/query errors.
+   */
+  private async verifySessionAbsentInAcpList(sessionId: string): Promise<boolean> {
+    if (!this.isAcpConnected()) return false;
+    const MAX_PAGES = 50;
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      if (!this.isAcpConnected()) return false;
+      const params = cursor !== undefined ? { cursor } : {};
+      const resp = await this.acp
+        .request<{ sessions?: unknown; nextCursor?: unknown }>('session/list', params, 15_000)
+        .catch(() => null);
+      if (!resp || !Array.isArray(resp.sessions)) {
+        return false;
+      }
+      for (const item of resp.sessions) {
+        if (!item || typeof item !== 'object') {
+          return false;
+        }
+        const sid = (item as { sessionId?: unknown }).sessionId;
+        if (
+          typeof sid !== 'string' ||
+          sid.length === 0 ||
+          sid.length > 128 ||
+          sid.trim() !== sid ||
+          /[\s\0/\\]/.test(sid)
+        ) {
+          return false;
+        }
+        if (sid === sessionId) {
+          return false;
+        }
+      }
+      const rawNext = resp.nextCursor;
+      // Per ACP v1 ListSessionsResponse, only absence (undefined) or null signals end of list.
+      // Any explicit string (including "") is forwarded verbatim as an opaque cursor; whitespace-only
+      // non-empty strings (e.g. "   ") and repeated cursors fail closed.
+      if (rawNext === undefined || rawNext === null) {
+        return true;
+      }
+      if (typeof rawNext !== 'string' || (rawNext.length > 0 && rawNext.trim().length === 0)) {
+        return false;
+      }
+      if (seenCursors.has(rawNext)) {
+        return false;
+      }
+      seenCursors.add(rawNext);
+      cursor = rawNext;
+    }
+
+    return false;
+  }
+
+  async deleteSessionPermanently(
+    sessionId: string,
+    confirmSessionId: unknown,
+    opts?: { assertNotMaintenance?: () => void }
+  ): Promise<DeleteSessionResponse> {
+    if (!isValidConversationId(sessionId)) {
+      throw new SessionOperationError('无效的会话 ID 格式', 400);
+    }
+    if (typeof confirmSessionId !== 'string' || confirmSessionId !== sessionId) {
+      throw new SessionOperationError('确认输入的会话 ID 与目标会话不一致，已阻止删除', 400);
+    }
+    if (!this.deleteConversationFn) {
+      throw new SessionOperationError('当前服务端未启用会话删除能力', 501);
+    }
+    this.assertNotDeletingOrDeleted(sessionId);
+
+    this.activeSessionMutationCount += 1;
+    try {
+      opts?.assertNotMaintenance?.();
+      return await this.runSessionControlSerialized(sessionId, async () => {
+        opts?.assertNotMaintenance?.();
+        this.assertNotDeletingOrDeleted(sessionId);
+
+        const assertIdleForDeletion = () => {
+          if (this.loadingPromises.has(sessionId) || this.rehydratePromises.has(sessionId)) {
+            throw new SessionOperationError('会话正在加载或恢复中，请稍候完成后再删除', 409);
+          }
+          const st = this.sessions.get(sessionId);
+          if (
+            st &&
+            (st.isRunning ||
+              (st.activePromptTokens?.size ?? st.activePromptCount) > 0 ||
+              st.pendingPermissions.size > 0 ||
+              st.pendingElicitations.size > 0)
+          ) {
+            throw new SessionOperationError('会话正在运行或存在待审批请求，请先停止后再删除', 409);
+          }
+        };
+
+        assertIdleForDeletion();
+
+        const cwd = await this.resolveSessionCwdAuthoritative(sessionId);
+        if (!cwd) {
+          throw new SessionOperationError(`Session not found: ${sessionId}`, 404);
+        }
+        this.workspaces.assertTrusted(cwd);
+        opts?.assertNotMaintenance?.();
+        assertIdleForDeletion();
+
+        this.deletingSessionIds.add(sessionId);
+        try {
+          const closeOutcome = await this.closeAcpForDeletion(sessionId);
+          if (closeOutcome === 'unknown') {
+            throw new SessionOperationError(
+              '无法确认 ACP 已关闭该会话（关闭超时或连接异常），已中止永久删除以保护数据',
+              503
+            );
+          }
+
+          // Re-verify live workspace trust, maintenance state, and idle invariants AFTER awaiting ACP close
+          // and immediately before invoking the irreversible CLI clean command (P1-01).
+          opts?.assertNotMaintenance?.();
+          this.workspaces.assertTrusted(cwd);
+          assertIdleForDeletion();
+
+          let confirmedDeleted = false;
+          try {
+            await this.deleteConversationFn!(sessionId);
+            confirmedDeleted = true;
+          } catch (deleteErr) {
+            if (this.isAmbiguousDeleteError(deleteErr)) {
+              const verifiedAbsent = await this.verifySessionAbsentInAcpList(sessionId);
+              if (verifiedAbsent) {
+                confirmedDeleted = true;
+              }
+            }
+            if (!confirmedDeleted) {
+              throw deleteErr;
+            }
+          }
+
+          this.destroyDeletedSessionState(sessionId);
+
+          this.broadcastGlobal({
+            type: 'session_deleted',
+            sessionId,
+          });
+          return {
+            ok: true,
+            deleted: true,
+            sessionId,
+            ...(this.bootId ? { bootId: this.bootId } : {}),
+          };
+        } finally {
+          this.deletingSessionIds.delete(sessionId);
+        }
+      });
+    } finally {
+      this.activeSessionMutationCount = Math.max(0, this.activeSessionMutationCount - 1);
+    }
+  }
+
+  /**
+   * Re-reads live in-memory running, approval, deletion, trust, and metadata state after slow
    * sibling operations (such as CLI disk-size enrichment) finish so `/api/sessions` never
-   * returns stale `isRunning` flags from before a turn completed.
+   * returns stale flags, outdated titles/pins/archives, or resurrected deleted sessions.
    */
   refreshLiveSessionListFlags(list: SessionSummary[]): SessionSummary[] {
-    return list.map((s) => {
+    const trustedNorms = new Set(this.workspaces.listTrusted().map((w) => w.normalizedPath));
+    const results: SessionSummary[] = [];
+    for (const s of list) {
+      if (this.deletedSessionIds.has(s.sessionId) || this.deletingSessionIds.has(s.sessionId)) {
+        continue;
+      }
+      if (s.normalizedCwd && !trustedNorms.has(s.normalizedCwd)) {
+        continue;
+      }
       const active = this.sessions.get(s.sessionId);
       const isRunning = active?.isRunning || false;
       const pendingPermissionCount = active?.pendingPermissions.size || 0;
       const pendingElicitationCount = active?.pendingElicitations.size || 0;
-      if (
-        s.isRunning === isRunning &&
-        s.pendingPermissionCount === pendingPermissionCount &&
-        s.pendingElicitationCount === pendingElicitationCount
-      ) {
-        return s;
-      }
-      return {
+      const meta = this.sessionMeta?.get(s.sessionId) ?? null;
+      const customTitle = meta?.title || undefined;
+      const originalTitle = this.knownTitles.get(s.sessionId)?.trim() || s.originalTitle || undefined;
+      const fallbackTitle = this.forkFallbackTitles.get(s.sessionId)?.trim() || undefined;
+      const resolvedTitle = customTitle || originalTitle || fallbackTitle || active?.title || s.title || 'Untitled session';
+      const pinned = meta?.pinned ? true : undefined;
+      const archived = meta?.archived ? true : undefined;
+      const metaVersion = this.sessionMetaVersions.get(s.sessionId) ?? s.metaVersion ?? 0;
+
+      const next: SessionSummary = {
         ...s,
+        title: resolvedTitle,
+        metaVersion,
         isRunning,
         pendingPermissionCount,
         pendingElicitationCount,
       };
-    });
+      if (customTitle) next.customTitle = customTitle;
+      else delete next.customTitle;
+      if (originalTitle) next.originalTitle = originalTitle;
+      else delete next.originalTitle;
+      if (pinned) next.pinned = true;
+      else delete next.pinned;
+      if (archived) next.archived = true;
+      else delete next.archived;
+      results.push(next);
+    }
+    return results;
   }
 
   /**
@@ -2090,6 +2959,7 @@ export class SessionManager {
     if (!cleanId) {
       throw new SessionOperationError('缺少会话 ID', 400);
     }
+    this.assertNotDeletingOrDeleted(cleanId);
     if (!this.supportsAcpAdditionalDirectories() || !this.supportsAcpResume()) {
       throw new SessionOperationError(
         '当前本机 agy CLI 版本暂不支持运行时调整附加目录，请先升级 agy CLI 后重试',
@@ -2103,6 +2973,7 @@ export class SessionManager {
     this.activeDirUpdateCount += 1;
     try {
       return await this.runSessionControlSerialized(cleanId, async () => {
+        this.assertNotDeletingOrDeleted(cleanId);
         if ((this.sessionCloseSeq.get(cleanId) ?? 0) !== enqueueCloseSeq) {
           throw new SessionOperationError('Session was closed before directory update started', 409);
         }
@@ -2360,6 +3231,7 @@ export class SessionManager {
     if (!cleanSourceId) {
       throw new SessionOperationError('缺少源会话 ID', 400);
     }
+    this.assertNotDeletingOrDeleted(cleanSourceId);
     const rawMsgId = opts?.messageId !== undefined ? opts.messageId.trim() : '';
     if (rawMsgId && (rawMsgId.length > 128 || /[\s\0]/.test(rawMsgId))) {
       throw new SessionOperationError('分叉目标回合 ID 格式无效', 400);
@@ -2502,13 +3374,17 @@ export class SessionManager {
   }
 
   private closeAcpSessionTracked(sessionId: string, timeoutMs = 5_000): Promise<void> {
-    if (!this.acp.getStatus().connected) return Promise.resolve();
+    if (!this.isAcpConnected()) return Promise.resolve();
     const existing = this.closingPromises.get(sessionId);
     if (existing) return existing;
     const closeTask = this.acp
       .request('session/close', { sessionId }, timeoutMs)
-      .then(() => undefined)
-      .catch(() => undefined)
+      .then(() => {
+        this.acpCloseFailedSessions.delete(sessionId);
+      })
+      .catch((err) => {
+        this.recordAcpCloseError(sessionId, err);
+      })
       .finally(() => {
         if (this.closingPromises.get(sessionId) === closeTask) {
           this.closingPromises.delete(sessionId);
@@ -2590,7 +3466,9 @@ export class SessionManager {
       sourceTitle &&
       sourceTitle !== 'Untitled session'
     ) {
-      newState.title = sourceTitle.endsWith(' (分支)') ? sourceTitle : `${sourceTitle} (分支)`;
+      const forkFallbackTitle = sourceTitle.endsWith(' (分支)') ? sourceTitle : `${sourceTitle} (分支)`;
+      newState.title = forkFallbackTitle;
+      this.forkFallbackTitles.set(newSessionId, forkFallbackTitle);
     }
 
     const baseMessageCount = newState.messages.length;
@@ -2659,6 +3537,7 @@ export class SessionManager {
       fallbackMeta?: { configOptions?: AcpConfigOption[]; modes?: AcpModesState };
     }) => void
   ): Promise<ForkSessionResponse> {
+    this.assertNotDeletingOrDeleted(sourceSessionId);
     if (this.loadingPromises.has(sourceSessionId) || !this.sessions.has(sourceSessionId)) {
       await this.loadOrGetSession(sourceSessionId, opts?.cwd, false);
     }
@@ -2717,6 +3596,7 @@ export class SessionManager {
 
     this.activeCreateSessionCount += 1;
     try {
+      this.assertNotDeletingOrDeleted(sourceSessionId);
       await this.ensureSessionLoadedInAcp(initialSourceState);
       const sourceState = this.sessions.get(sourceSessionId);
       if (!sourceState) {
@@ -2879,9 +3759,11 @@ export class SessionManager {
   hasAnyActiveWork(excludeSessionId?: string): boolean {
     if (
       this.activeCreateSessionCount > 0 ||
+      this.activeSessionMutationCount > 0 ||
       this.rehydratePromises.size > 0 ||
       this.activeDirUpdateCount > 0 ||
-      this.activePromptStartCount > 0
+      this.activePromptStartCount > 0 ||
+      this.deletingSessionIds.size > 0
     ) {
       return true;
     }
@@ -2908,6 +3790,7 @@ export class SessionManager {
     preferredConfig?: PreferredSessionConfig,
     messageLimit?: SessionMessageLimit
   ): Promise<SessionSnapshot> {
+    this.assertNotDeletingOrDeleted(sessionId);
     // Check single-flight in-flight load FIRST so concurrent callers share the exact same reload/load lifecycle
     const inFlight = this.loadingPromises.get(sessionId);
     if (inFlight) {
@@ -3304,11 +4187,12 @@ export class SessionManager {
         await this.acp.recycle();
       } else if (previousState && preservedSubscribers) {
         try {
-          await this.acp.request('session/close', { sessionId }, 5_000);
-        } catch {
-          // Best-effort close before re-loading
+          if (this.loadedInCurrentAcp.has(sessionId) || this.acpCloseFailedSessions.has(sessionId)) {
+            await this.closeAcpSessionTracked(sessionId, 5_000);
+          }
         } finally {
-          // Always clear registration after attempting close so a failed reload still rehydrates on next op (R01-07)
+          // Always clear registration after attempting close so a failed reload still rehydrates on next op (R01-07),
+          // while `closeAcpSessionTracked` retains `acpCloseFailedSessions` whenever close outcome is unknown.
           this.markSessionUnloadedInAcp(sessionId);
         }
       }
@@ -3324,7 +4208,7 @@ export class SessionManager {
               thoughtLevel: preservedPrefs?.thoughtLevel || preferredConfig?.thoughtLevel,
             }
           : undefined;
-      return await this.loadSessionFromAcp(
+      const loaded = await this.loadSessionFromAcp(
         sessionId,
         rawCwd ?? previousState?.cwd,
         preservedSubscribers,
@@ -3333,6 +4217,10 @@ export class SessionManager {
         preservedModeId,
         previousState ? previousState.stateVersion + 1 : 0
       );
+      if (previousState && previousState !== loaded) {
+        previousState.subscribers.clear();
+      }
+      return loaded;
     } catch (err) {
       // Restore previous healthy in-memory state & subscribers on reload/recycle failure ONLY if
       // the session was not explicitly closed while reloading.
@@ -3344,12 +4232,14 @@ export class SessionManager {
   }
 
   private async ensureSessionLoadedInAcp(state: ManagedSessionState): Promise<void> {
+    this.assertNotDeletingOrDeleted(state.sessionId);
     this.assertSessionTrusted(state);
     await this.waitForInFlightLoad(state.sessionId);
     const pendingClose = this.closingPromises.get(state.sessionId);
     if (pendingClose) {
       await pendingClose;
     }
+    this.assertNotDeletingOrDeleted(state.sessionId);
     if (this.sessions.get(state.sessionId) !== state) {
       throw new SessionOperationError(`Session was closed or replaced: ${state.sessionId}`, 409);
     }
@@ -3359,6 +4249,7 @@ export class SessionManager {
 
     const startCloseSeq = this.sessionCloseSeq.get(state.sessionId) ?? 0;
     const task = (async () => {
+      this.assertNotDeletingOrDeleted(state.sessionId);
       const ws = this.assertSessionTrusted(state);
       const prevModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
       const prevThought = state.configOptions.find(
@@ -3367,6 +4258,8 @@ export class SessionManager {
       const prevModeId = state.modes?.currentModeId;
       const assertRehydrateStillAlive = () => {
         if (
+          this.deletingSessionIds.has(state.sessionId) ||
+          this.deletedSessionIds.has(state.sessionId) ||
           this.sessions.get(state.sessionId) !== state ||
           (this.sessionCloseSeq.get(state.sessionId) ?? 0) !== startCloseSeq
         ) {
@@ -3501,6 +4394,7 @@ export class SessionManager {
     if (pendingClose) {
       await pendingClose;
     }
+    this.assertNotDeletingOrDeleted(sessionId);
     if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq) {
       throw new SessionOperationError('Session was closed while loading', 409);
     }
@@ -3509,6 +4403,7 @@ export class SessionManager {
     let knownTitle = this.knownTitles.get(sessionId) || '';
     if (!authoritativeCwd || !knownTitle) {
       const all = await this.listSessions(undefined, true);
+      this.assertNotDeletingOrDeleted(sessionId);
       if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq) {
         throw new SessionOperationError('Session was closed while loading', 409);
       }
@@ -3561,6 +4456,8 @@ export class SessionManager {
 
     const assertStillAlive = (acpLoaded: boolean) => {
       if (
+        this.deletingSessionIds.has(sessionId) ||
+        this.deletedSessionIds.has(sessionId) ||
         (this.sessionCloseSeq.get(sessionId) ?? 0) !== startCloseSeq ||
         this.sessions.get(sessionId) !== state
       ) {
@@ -3720,17 +4617,8 @@ export class SessionManager {
       this.recordSessionStateVersion(st.sessionId, st.stateVersion);
       this.sessions.delete(st.sessionId);
       const wasLoadedInAcp = this.markSessionUnloadedInAcp(st.sessionId);
-      if (wasLoadedInAcp) {
-        const closeTask = this.acp
-          .request('session/close', { sessionId: st.sessionId }, 5_000)
-          .then(() => undefined)
-          .catch(() => undefined)
-          .finally(() => {
-            if (this.closingPromises.get(st.sessionId) === closeTask) {
-              this.closingPromises.delete(st.sessionId);
-            }
-          });
-        this.closingPromises.set(st.sessionId, closeTask);
+      if (wasLoadedInAcp || this.acpCloseFailedSessions.has(st.sessionId)) {
+        void this.closeAcpSessionTracked(st.sessionId, 5_000);
       }
     }
   }
@@ -3831,12 +4719,16 @@ export class SessionManager {
     }
 
     const wasLoaded = this.markSessionUnloadedInAcp(sessionId);
-    if (!state && !wasLoaded) return;
+    if (!state && !wasLoaded && !this.acpCloseFailedSessions.has(sessionId)) return;
 
     const closeTask = this.acp
       .request('session/close', { sessionId }, 10_000)
-      .then(() => undefined)
-      .catch(() => undefined)
+      .then(() => {
+        this.acpCloseFailedSessions.delete(sessionId);
+      })
+      .catch((err) => {
+        this.recordAcpCloseError(sessionId, err);
+      })
       .finally(() => {
         if (this.closingPromises.get(sessionId) === closeTask) {
           this.closingPromises.delete(sessionId);
@@ -3854,6 +4746,21 @@ export class SessionManager {
     messageLimit: SessionMessageLimit = 'auto'
   ): Promise<void> {
     if (ws.readyState !== ws.OPEN) return;
+    if (this.deletedSessionIds.has(sessionId)) {
+      this.sendWs(ws, {
+        type: 'session_deleted',
+        sessionId,
+      });
+      return;
+    }
+    if (this.deletingSessionIds.has(sessionId)) {
+      this.sendWs(ws, {
+        type: 'error',
+        sessionId,
+        message: '该会话正在删除中，请稍候',
+      });
+      return;
+    }
     const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
     let limitMap = this.subscriberLimits.get(ws);
     if (!limitMap) {
@@ -4113,7 +5020,12 @@ export class SessionManager {
     } else if (turnStatus) {
       this.recordTurnFinish(state.sessionId, state.cwd, turnStatus, updatedAt);
     }
-    const resolvedTitle = (state.title || this.knownTitles.get(state.sessionId) || '').trim();
+    const resolvedTitle = (
+      this.sessionMeta?.get(state.sessionId)?.title ||
+      state.title ||
+      this.knownTitles.get(state.sessionId) ||
+      ''
+    ).trim();
     const workspaceName = state.cwd ? path.basename(state.cwd) || state.cwd : '';
     this.broadcastGlobal({
       type: 'session_run_state',
@@ -4194,6 +5106,7 @@ export class SessionManager {
     clientMessageId?: string,
     preferredMode?: string
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
+    this.assertNotDeletingOrDeleted(sessionId);
     const cleanIdemId = clientMessageId?.trim() || undefined;
     if (cleanIdemId) {
       this.prunePromptIdempotency(Date.now());
@@ -4295,6 +5208,7 @@ export class SessionManager {
     preferredMode?: string
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
+    this.assertNotDeletingOrDeleted(sessionId);
     const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
     const pinnedAttachmentIds: string[] = [];
     let unpinned = false;
@@ -4363,6 +5277,7 @@ export class SessionManager {
       // while releasing the critical section immediately after dispatching `session/prompt` so
       // mid-turn steering remains unblocked when directories have not changed.
       const started = await this.runSessionControlSerialized(sessionId, async () => {
+          this.assertNotDeletingOrDeleted(sessionId);
           if ((this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq) {
             throw new SessionOperationError(`Session was closed before prompt started: ${sessionId}`, 409);
           }
@@ -4430,7 +5345,7 @@ export class SessionManager {
                 if (!state.modes.availableModes.some((m) => m.id === preferredMode)) {
                   throw new SessionOperationError(`当前会话不支持请求的安全模式：${preferredMode}`, 400);
                 }
-                await this.applyModeOnAcp(state, preferredMode, true);
+                await this.applyModeOnAcp(state, preferredMode, true, assertPromptSessionAlive);
                 assertPromptSessionAlive();
               }
             }
@@ -4908,41 +5823,60 @@ export class SessionManager {
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
-    await this.waitForInFlightLoad(sessionId);
-    const state = this.sessions.get(sessionId);
-    if (!state) throw new Error(`Session not loaded: ${sessionId}`);
-    this.assertSessionTrusted(state);
-    await this.ensureSessionLoadedInAcp(state);
-    const prevThought =
-      this.sessionPreferredConfig.get(sessionId)?.thoughtLevel ||
-      state.configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level')?.currentValue;
+    this.assertNotDeletingOrDeleted(sessionId);
+    const enqueueCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
+    await this.runSessionControlSerialized(sessionId, async () => {
+      const assertNotClosed = (expectedState?: ManagedSessionState) => {
+        this.assertNotDeletingOrDeleted(sessionId);
+        if (
+          (this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq ||
+          (expectedState && this.sessions.get(sessionId) !== expectedState)
+        ) {
+          throw new SessionOperationError(`Session was closed before config update completed: ${sessionId}`, 409);
+        }
+      };
+      assertNotClosed();
+      await this.waitForInFlightLoad(sessionId);
+      assertNotClosed();
+      const state = this.sessions.get(sessionId);
+      if (!state) throw new SessionOperationError(`Session not loaded: ${sessionId}`, 404);
+      this.assertSessionTrusted(state);
+      await this.ensureSessionLoadedInAcp(state);
+      assertNotClosed(state);
+      const prevThought =
+        this.sessionPreferredConfig.get(sessionId)?.thoughtLevel ||
+        state.configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level')?.currentValue;
 
-    await this.applySingleConfigOptionOnAcp(state, configId, value);
-    const updatedOpt = state.configOptions.find((o) => o.id === configId);
-    const resolvedVal = updatedOpt?.currentValue || value;
-    const isModelChange = updatedOpt?.category === 'model' || configId === 'model';
-    if (isModelChange) {
-      this.recordSessionPref(sessionId, { model: resolvedVal });
-      // If switching models reset thought_level on ACP, replay THIS session's thought_level when supported
-      const thoughtOpt = state.configOptions.find(
-        (o) => o.id === 'thought_level' || o.category === 'thought_level'
-      );
-      if (
-        prevThought &&
-        thoughtOpt &&
-        thoughtOpt.currentValue !== prevThought &&
-        thoughtOpt.options.some((c) => c.value === prevThought)
-      ) {
-        await this.applySingleConfigOptionOnAcp(state, thoughtOpt.id, prevThought).catch(() => {});
+      await this.applySingleConfigOptionOnAcp(state, configId, value);
+      assertNotClosed(state);
+      const updatedOpt = state.configOptions.find((o) => o.id === configId);
+      const resolvedVal = updatedOpt?.currentValue || value;
+      const isModelChange = updatedOpt?.category === 'model' || configId === 'model';
+      if (isModelChange) {
+        this.recordSessionPref(sessionId, { model: resolvedVal });
+        // If switching models reset thought_level on ACP, replay THIS session's thought_level when supported
+        const thoughtOpt = state.configOptions.find(
+          (o) => o.id === 'thought_level' || o.category === 'thought_level'
+        );
+        if (
+          prevThought &&
+          thoughtOpt &&
+          thoughtOpt.currentValue !== prevThought &&
+          thoughtOpt.options.some((c) => c.value === prevThought)
+        ) {
+          assertNotClosed(state);
+          await this.applySingleConfigOptionOnAcp(state, thoughtOpt.id, prevThought).catch(() => {});
+          assertNotClosed(state);
+        }
+      } else if (updatedOpt?.category === 'thought_level' || configId === 'thought_level') {
+        this.recordSessionPref(sessionId, { thoughtLevel: resolvedVal });
       }
-    } else if (updatedOpt?.category === 'thought_level' || configId === 'thought_level') {
-      this.recordSessionPref(sessionId, { thoughtLevel: resolvedVal });
-    }
-    state.lastActiveAt = Date.now();
-    this.broadcastSession(state, {
-      type: 'session_delta',
-      sessionId,
-      patch: { kind: 'metadata_update', configOptions: state.configOptions },
+      state.lastActiveAt = Date.now();
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId,
+        patch: { kind: 'metadata_update', configOptions: state.configOptions },
+      });
     });
   }
 
@@ -5067,8 +6001,20 @@ export class SessionManager {
     });
   }
 
-  private async applyModeOnAcp(state: ManagedSessionState, modeId: string, broadcast = true): Promise<void> {
+  private async applyModeOnAcp(
+    state: ManagedSessionState,
+    modeId: string,
+    broadcast = true,
+    assertStillValid?: () => void
+  ): Promise<void> {
     await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId });
+    assertStillValid?.();
+    if (this.sessions.get(state.sessionId) !== state) {
+      throw new SessionOperationError(
+        `Session was closed or replaced before mode update completed: ${state.sessionId}`,
+        409
+      );
+    }
     state.lastActiveAt = Date.now();
     state.acpConfirmedModeId = modeId;
     if (state.modes) {
@@ -5084,19 +6030,35 @@ export class SessionManager {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<AcpModesState | null> {
-    await this.waitForInFlightLoad(sessionId);
-    const state = this.sessions.get(sessionId);
-    if (!state) throw new SessionOperationError(`Session not loaded: ${sessionId}`, 404);
-    this.assertSessionTrusted(state);
-    if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
-      throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
-    }
-    await this.ensureSessionLoadedInAcp(state);
-    if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
-      throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
-    }
-    await this.applyModeOnAcp(state, modeId, true);
-    return state.modes ? { ...state.modes, availableModes: [...state.modes.availableModes] } : null;
+    this.assertNotDeletingOrDeleted(sessionId);
+    const enqueueCloseSeq = this.sessionCloseSeq.get(sessionId) ?? 0;
+    return await this.runSessionControlSerialized(sessionId, async () => {
+      const assertNotClosed = (expectedState?: ManagedSessionState) => {
+        this.assertNotDeletingOrDeleted(sessionId);
+        if (
+          (this.sessionCloseSeq.get(sessionId) ?? 0) !== enqueueCloseSeq ||
+          (expectedState && this.sessions.get(sessionId) !== expectedState)
+        ) {
+          throw new SessionOperationError(`Session was closed before mode update completed: ${sessionId}`, 409);
+        }
+      };
+      assertNotClosed();
+      await this.waitForInFlightLoad(sessionId);
+      assertNotClosed();
+      const state = this.sessions.get(sessionId);
+      if (!state) throw new SessionOperationError(`Session not loaded: ${sessionId}`, 404);
+      this.assertSessionTrusted(state);
+      if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
+        throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
+      }
+      await this.ensureSessionLoadedInAcp(state);
+      assertNotClosed(state);
+      if (state.modes && !state.modes.availableModes.some((m) => m.id === modeId)) {
+        throw new SessionOperationError(`Unsupported mode: ${modeId}`, 400);
+      }
+      await this.applyModeOnAcp(state, modeId, true, () => assertNotClosed(state));
+      return state.modes ? { ...state.modes, availableModes: [...state.modes.availableModes] } : null;
+    });
   }
 
   respondPermission(
@@ -5189,11 +6151,54 @@ export class SessionManager {
     }
 
     const prevUsageUsed = state.usage?.used ?? 0;
-    const patches = applyAcpSessionUpdate(state, updateObj, this.attachments);
+    const isSessionInfoUpdate = String(updateObj.sessionUpdate || '') === 'session_info_update';
+    const incomingAcpTitle =
+      isSessionInfoUpdate && typeof updateObj.title === 'string' ? updateObj.title.trim() : '';
+    const prevKnownTitle = incomingAcpTitle ? this.knownTitles.get(sessionId)?.trim() || '' : '';
+    const prevActiveTitle = state.title;
+    if (incomingAcpTitle) {
+      this.knownTitles.set(sessionId, incomingAcpTitle);
+      if (!state.isReplaying && !state.silentRehydrate) {
+        this.liveTitleEpoch += 1;
+        this.knownTitleLiveEpochs.set(sessionId, this.liveTitleEpoch);
+      }
+    }
+    const rawPatches = applyAcpSessionUpdate(state, updateObj, this.attachments);
+    const meta = this.sessionMeta?.get(sessionId) ?? null;
+    const customTitle = meta?.title || undefined;
+    let patches = rawPatches;
+    if (isSessionInfoUpdate && customTitle) {
+      // Preserve user's WebUI custom title when ACP pushes an automatic title update
+      state.title = customTitle;
+      const filteredPatches: SessionDeltaPatch[] = [];
+      for (const p of rawPatches) {
+        if (p.kind !== 'metadata_update') {
+          filteredPatches.push(p);
+          continue;
+        }
+        const copy = { ...p };
+        delete copy.title;
+        if (Object.keys(copy).length > 1) {
+          filteredPatches.push(copy);
+        }
+      }
+      patches = filteredPatches;
+    }
     if (state.isReplaying || state.silentRehydrate) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.revokeUntrustedSession(state);
       return;
+    }
+
+    let bumpedMetaVersion: number | undefined;
+    if (incomingAcpTitle && (incomingAcpTitle !== prevKnownTitle || (!customTitle && incomingAcpTitle !== prevActiveTitle))) {
+      bumpedMetaVersion = ++this.metaVersionSeq;
+      this.sessionMetaVersions.set(sessionId, bumpedMetaVersion);
+      if (!customTitle) {
+        patches = patches.map((p) =>
+          p.kind === 'metadata_update' && p.title ? { ...p, metaVersion: bumpedMetaVersion } : p
+        );
+      }
     }
 
     for (const patch of patches) {
@@ -5201,6 +6206,19 @@ export class SessionManager {
         type: 'session_delta',
         sessionId,
         patch,
+      });
+    }
+
+    if (bumpedMetaVersion !== undefined) {
+      this.broadcastGlobal({
+        type: 'session_meta_updated',
+        sessionId,
+        title: customTitle || incomingAcpTitle || state.title,
+        customTitle: customTitle ?? null,
+        originalTitle: incomingAcpTitle,
+        pinned: Boolean(meta?.pinned),
+        archived: Boolean(meta?.archived),
+        metaVersion: bumpedMetaVersion,
       });
     }
 
@@ -6889,6 +7907,12 @@ export class SessionManager {
     }
     const hasMoreMessages = sliced.length < totalMessages;
     const effectiveAdditionalDirs = this.getEffectiveAdditionalDirs(state);
+    const meta = this.sessionMeta?.get(state.sessionId) ?? null;
+    const originalTitle = this.knownTitles.get(state.sessionId)?.trim() || undefined;
+    const fallbackTitle = this.forkFallbackTitles.get(state.sessionId)?.trim() || undefined;
+    const customTitle = meta?.title || undefined;
+    const resolvedTitle = customTitle || state.title || originalTitle || fallbackTitle || 'Untitled session';
+    const metaVersion = this.sessionMetaVersions.get(state.sessionId) ?? 0;
     return {
       sessionId: state.sessionId,
       cwd: state.cwd,
@@ -6896,7 +7920,12 @@ export class SessionManager {
       ...(typeof state.additionalDirectoriesVersion === 'number'
         ? { additionalDirectoriesVersion: state.additionalDirectoriesVersion }
         : {}),
-      title: state.title,
+      title: resolvedTitle,
+      ...(customTitle ? { customTitle } : {}),
+      ...(originalTitle ? { originalTitle } : {}),
+      ...(meta?.pinned ? { pinned: true } : {}),
+      ...(meta?.archived ? { archived: true } : {}),
+      metaVersion,
       isRunning: state.isRunning,
       turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
       activeTurnStartMessageId: state.isRunning ? (state.activeTurn?.userMessageIds[0] ?? null) : null,
@@ -6924,7 +7953,9 @@ export class SessionManager {
       payload.type === 'session_snapshot' ||
       payload.type === 'session_run_state' ||
       payload.type === 'session_run_sync' ||
-      payload.type === 'session_read'
+      payload.type === 'session_read' ||
+      payload.type === 'session_meta_updated' ||
+      payload.type === 'session_deleted'
     ) {
       return { ...payload, bootId: payload.bootId ?? this.bootId };
     }
@@ -6951,6 +7982,7 @@ export class SessionManager {
   }
 
   private broadcastSession(state: ManagedSessionState, payload: ServerWsMessage): void {
+    if (this.sessions.get(state.sessionId) !== state) return;
     if (state.subscribers.size === 0) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.revokeUntrustedSession(state);

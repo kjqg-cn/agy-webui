@@ -15,6 +15,7 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion, resolveProjectRoot } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SESSION_DIRS_FILE_NAME, SessionDirsStore } from './session-dirs-store.js';
+import { SESSION_META_FILE_NAME, SessionMetaStore } from './session-meta-store.js';
 import { SessionManager } from './session-manager.js';
 import { RunningQuotaRefresher } from './running-quota-refresher.js';
 import { SNIPPETS_FILE_NAME, SnippetStore } from './snippet-store.js';
@@ -73,6 +74,9 @@ const turnMetrics = new TurnMetricsStore({
 const sessionDirs = new SessionDirsStore({
   filePath: path.join(config.projectRoot, SESSION_DIRS_FILE_NAME),
 });
+const sessionMeta = new SessionMetaStore({
+  filePath: path.join(config.projectRoot, SESSION_META_FILE_NAME),
+});
 const snippets = new SnippetStore({
   filePath: path.join(config.projectRoot, SNIPPETS_FILE_NAME),
 });
@@ -93,6 +97,8 @@ const sessions = new SessionManager(acp, workspaces, {
   attachments,
   turnMetrics,
   sessionDirs,
+  sessionMeta,
+  deleteConversationFn: (sessionId) => cli.deleteConversation(sessionId),
   bootId,
   isSocketAuthorized: (ws) => wsSessionGuard.isSocketAuthorized(ws),
   onTurnFinished: (sessionId) => {

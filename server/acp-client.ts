@@ -3,6 +3,49 @@ import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import type { AcpSessionCapabilities } from '../shared/protocol.js';
 
+function safeJsonStringify(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value);
+    return typeof serialized === 'string' ? serialized : String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export class AcpRpcError extends Error {
+  readonly method: string;
+  readonly code: number | undefined;
+  readonly rpcMessage: string;
+  readonly data: unknown;
+  readonly malformed: boolean;
+
+  constructor(
+    method: string,
+    code: number | undefined,
+    rpcMessage: unknown,
+    data?: unknown,
+    malformed = false,
+    displayDetailOverride?: string
+  ) {
+    const normalizedCode = typeof code === 'number' && Number.isInteger(code) ? code : undefined;
+    const messageIsString = typeof rpcMessage === 'string';
+    const normalizedMessage = messageIsString ? rpcMessage : safeJsonStringify(rpcMessage);
+    const isMalformed =
+      malformed || (code !== undefined && normalizedCode === undefined) || !messageIsString;
+    const displayDetail =
+      typeof displayDetailOverride === 'string' && displayDetailOverride.length > 0
+        ? displayDetailOverride
+        : normalizedMessage;
+    super(`ACP ${method} error (${normalizedCode ?? 'unknown'}): ${displayDetail}`);
+    this.name = 'AcpRpcError';
+    this.method = method;
+    this.code = normalizedCode;
+    this.rpcMessage = normalizedMessage;
+    this.data = data;
+    this.malformed = isMalformed;
+  }
+}
+
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -446,12 +489,16 @@ export class AcpClient extends EventEmitter {
   private handleStdoutLine(line: string, child: ChildProcessWithoutNullStreams | null = this.proc): void {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let msg: Record<string, unknown>;
+    let parsedMsg: unknown;
     try {
-      msg = JSON.parse(trimmed) as Record<string, unknown>;
+      parsedMsg = JSON.parse(trimmed);
     } catch {
       return;
     }
+    if (!parsedMsg || typeof parsedMsg !== 'object' || Array.isArray(parsedMsg)) {
+      return;
+    }
+    const msg = parsedMsg as Record<string, unknown>;
 
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined && msg.id !== null;
     const hasMethod = typeof msg.method === 'string';
@@ -463,10 +510,45 @@ export class AcpClient extends EventEmitter {
       if (!pending) return;
       this.pending.delete(idNum);
       if (pending.timer) clearTimeout(pending.timer);
-      if (msg.error && typeof msg.error === 'object') {
-        const errObj = msg.error as { code?: number; message?: string; data?: unknown };
-        const detail = errObj.message || JSON.stringify(errObj);
-        pending.reject(new Error(`ACP ${pending.method} error (${errObj.code ?? 'unknown'}): ${detail}`));
+      const hasErrorProp = Object.prototype.hasOwnProperty.call(msg, 'error') && msg.error !== undefined;
+      const hasNonNullError = hasErrorProp && msg.error !== null;
+      const hasResultProp = Object.prototype.hasOwnProperty.call(msg, 'result') && msg.result !== undefined;
+
+      // JSON-RPC 2.0 response must contain either `result` or `error` (never neither, and never
+      // both `result` and a non-null `error`).
+      if (!hasResultProp && !hasErrorProp) {
+        pending.reject(
+          new AcpRpcError(
+            pending.method,
+            undefined,
+            'Malformed JSON-RPC response: missing result and error',
+            undefined,
+            true
+          )
+        );
+        return;
+      }
+
+      if (hasNonNullError || !hasResultProp) {
+        if (hasNonNullError && typeof msg.error === 'object' && !Array.isArray(msg.error)) {
+          const errObj = msg.error as Record<string, unknown>;
+          const rawCode = errObj.code;
+          const rawMessage = errObj.message;
+          const validCode = typeof rawCode === 'number' && Number.isInteger(rawCode) ? rawCode : undefined;
+          const hasValidMessage = typeof rawMessage === 'string';
+          const malformed = hasResultProp || validCode === undefined || !hasValidMessage;
+          const detail = hasValidMessage ? rawMessage : safeJsonStringify(errObj);
+          const displayOverride = hasValidMessage && rawMessage === '' ? safeJsonStringify(errObj) : undefined;
+          pending.reject(new AcpRpcError(pending.method, validCode, detail, errObj.data, malformed, displayOverride));
+        } else {
+          const detail =
+            msg.error === null
+              ? 'Malformed JSON-RPC error: null'
+              : typeof msg.error === 'string'
+                ? msg.error
+                : safeJsonStringify(msg.error);
+          pending.reject(new AcpRpcError(pending.method, undefined, detail, undefined, true));
+        }
       } else {
         pending.resolve(msg.result);
       }

@@ -29,9 +29,11 @@ import {
   parseStoredWorkspacePanelTab,
   promoteSideChatSession,
   recordSideChatBinding,
+  removeDeletedSessionFromSideChatStore,
   resolvePlanToggleTarget,
   resolveWorkspaceLightboxTarget,
   shouldAllowTreeDirectoryRecursion,
+  sortSidebarSessions,
   unbindSideChatForParent,
 } from '../client/lib/workspacePanel.js';
 import { api, ApiError } from '../client/lib/api.js';
@@ -11711,4 +11713,363 @@ test('P3-4 (P2-05): client sessionWindow rejects stale additionalDirectoriesVers
   assert.equal(tracker.isActiveGeneration('boot-A'), false);
   assert.equal(tracker.isRetiredBootId('boot-A'), true);
   assert.equal(tracker.isActiveGeneration('boot-B'), true);
+});
+
+test('P3-5: SessionMetaStore atomic persistence, validation, pinned LRU preservation, and write-failure rollback', async () => {
+  const { SessionMetaStore, SessionMetaStoreError, SESSION_META_FILE_NAME } = await import(
+    '../server/session-meta-store.js'
+  );
+  const { MAX_SESSION_CUSTOM_TITLE_CHARS } = await import('../shared/protocol.js');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p35-meta-'));
+  const filePath = path.join(tmpDir, SESSION_META_FILE_NAME);
+  try {
+    const store = new SessionMetaStore({ filePath, maxEntries: 3 });
+
+    // Validation errors
+    assert.throws(
+      () => store.patch('sess-1', {}),
+      (err: unknown) => err instanceof SessionMetaStoreError && err.statusCode === 400
+    );
+    assert.throws(
+      () => store.patch('sess-1', { title: 'bad\0title' }),
+      (err: unknown) => err instanceof SessionMetaStoreError && err.statusCode === 400
+    );
+    assert.throws(
+      () => store.patch('sess-1', { title: 'a'.repeat(MAX_SESSION_CUSTOM_TITLE_CHARS + 1) }),
+      (err: unknown) => err instanceof SessionMetaStoreError && err.statusCode === 400
+    );
+    assert.throws(
+      () => store.patch('sess-1', { pinned: 'yes' as unknown as boolean }),
+      (err: unknown) => err instanceof SessionMetaStoreError && err.statusCode === 400
+    );
+
+    // Control characters stripped & newlines collapsed; persists cleanly across restart
+    const saved = store.patch('sess-1', { title: '  主线\r\n任务\x07  ', pinned: true });
+    assert.equal(saved.title, '主线 任务');
+    assert.equal(saved.pinned, true);
+    assert.equal(saved.archived, false);
+
+    store.patch('sess-2', { title: '普通会话 2' });
+    store.patch('sess-3', { archived: true });
+    // Trigger LRU eviction (maxEntries = 3): unpinned oldest (sess-2) is evicted while pinned sess-1 survives
+    store.patch('sess-4', { title: '最新会话 4' });
+    assert.ok(store.get('sess-1')?.pinned, 'pinned entry must be preserved over older unpinned entries');
+    assert.equal(store.get('sess-2'), null, 'oldest unpinned entry should be evicted');
+    assert.equal(store.get('sess-4')?.title, '最新会话 4');
+
+    // Reload from disk verifies persistence
+    const reloaded = new SessionMetaStore({ filePath, maxEntries: 3 });
+    assert.equal(reloaded.get('sess-1')?.title, '主线 任务');
+    assert.equal(reloaded.get('sess-1')?.pinned, true);
+    assert.equal(reloaded.get('sess-3')?.archived, true);
+
+    // Clearing title & flags removes entry cleanly
+    reloaded.patch('sess-1', { title: '   ', pinned: false });
+    assert.equal(reloaded.get('sess-1'), null);
+
+    // Disk write failure does not mutate memory
+    const blockerDir = path.join(tmpDir, 'occupied-file');
+    await fs.mkdir(blockerDir, { recursive: true });
+    const unwritable = new SessionMetaStore({ filePath: blockerDir });
+    assert.throws(
+      () => unwritable.patch('sess-fail', { title: 'should-rollback' }),
+      (err: unknown) => err instanceof SessionMetaStoreError && err.statusCode === 500
+    );
+    assert.equal(unwritable.get('sess-fail'), null, 'failed disk write must not leave diverged in-memory state');
+
+    // Corrupt JSON on disk degrades gracefully without crashing
+    const corruptPath = path.join(tmpDir, 'corrupt-meta.json');
+    await fs.writeFile(corruptPath, '{not-valid-json', 'utf8');
+    const degraded = new SessionMetaStore({ filePath: corruptPath });
+    assert.equal(degraded.size(), 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-5: sidebar sorting, deleted side-chat cleanup, TurnMetricsStore.deleteSession, and conversation ID validation', async () => {
+  const { isValidConversationId } = await import('../server/cli-bridge.js');
+  const { TurnMetricsStore, TURN_METRICS_FILE_NAME } = await import('../server/turn-metrics-store.js');
+
+  // 1. Conversation ID validation rejects flag injection, traversal, whitespace, NUL
+  assert.equal(isValidConversationId('5b87be64-1234-5678-9abc-def012345678'), true);
+  assert.equal(isValidConversationId('sess_01-ok'), true);
+  assert.equal(isValidConversationId('-y'), false);
+  assert.equal(isValidConversationId('--all'), false);
+  assert.equal(isValidConversationId('../secret'), false);
+  assert.equal(isValidConversationId('a/b'), false);
+  assert.equal(isValidConversationId('abc def'), false);
+  assert.equal(isValidConversationId('abc\0def'), false);
+  assert.equal(isValidConversationId(''), false);
+
+  // 2. Sidebar sorting puts pinned first, then updatedAt descending
+  const sorted = sortSidebarSessions([
+    {
+      sessionId: 's-old-unpinned',
+      cwd: '/ws',
+      normalizedCwd: '/ws',
+      workspaceName: 'ws',
+      title: 'Old Unpinned',
+      updatedAt: '2026-12-20T00:00:00Z',
+      isTrustedWorkspace: true,
+    },
+    {
+      sessionId: 's-new-unpinned',
+      cwd: '/ws',
+      normalizedCwd: '/ws',
+      workspaceName: 'ws',
+      title: 'New Unpinned',
+      updatedAt: '2026-12-28T00:00:00Z',
+      isTrustedWorkspace: true,
+    },
+    {
+      sessionId: 's-old-pinned',
+      cwd: '/ws',
+      normalizedCwd: '/ws',
+      workspaceName: 'ws',
+      title: 'Old Pinned',
+      pinned: true,
+      updatedAt: '2026-12-21T00:00:00Z',
+      isTrustedWorkspace: true,
+    },
+    {
+      sessionId: 's-new-pinned',
+      cwd: '/ws',
+      normalizedCwd: '/ws',
+      workspaceName: 'ws',
+      title: 'New Pinned',
+      pinned: true,
+      updatedAt: '2026-12-27T00:00:00Z',
+      isTrustedWorkspace: true,
+    },
+  ]);
+  assert.deepEqual(
+    sorted.map((s) => s.sessionId),
+    ['s-new-pinned', 's-old-pinned', 's-new-unpinned', 's-old-unpinned']
+  );
+
+  // 3. removeDeletedSessionFromSideChatStore clears both parent and child references
+  const initialStore = {
+    byParent: {
+      'parent-1': {
+        parentSessionId: 'parent-1',
+        sideSessionId: 'side-1',
+        cwd: '/ws',
+        forkBoundaryMessageId: null,
+        baseMessageCount: 2,
+        baseTurnCount: 1,
+        createdAt: '2026-12-28T00:00:00Z',
+      },
+      'parent-2': {
+        parentSessionId: 'parent-2',
+        sideSessionId: 'side-2',
+        cwd: '/ws',
+        forkBoundaryMessageId: null,
+        baseMessageCount: 2,
+        baseTurnCount: 1,
+        createdAt: '2026-12-28T00:00:00Z',
+      },
+    },
+    sideSessionIds: {
+      'side-1': { parentSessionId: 'parent-1', createdAt: '2026-12-28T00:00:00Z' },
+      'side-2': { parentSessionId: 'parent-2', createdAt: '2026-12-28T00:00:00Z' },
+    },
+  };
+  const afterDeleteChild = removeDeletedSessionFromSideChatStore('side-1', initialStore);
+  assert.equal(afterDeleteChild.byParent['parent-1'], undefined);
+  assert.equal(afterDeleteChild.sideSessionIds['side-1'], undefined);
+  assert.ok(afterDeleteChild.byParent['parent-2']);
+  const afterDeleteParent = removeDeletedSessionFromSideChatStore('parent-2', afterDeleteChild);
+  assert.equal(afterDeleteParent.byParent['parent-2'], undefined);
+  assert.ok(afterDeleteParent.sideSessionIds['side-2'], 'deleting parent must not erase surviving side session badge');
+
+  // 4. TurnMetricsStore.deleteSession deletes only the target session and persists
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p35-tm-'));
+  try {
+    const tmPath = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+    const tm = new TurnMetricsStore({ filePath: tmPath });
+    tm.recordTurn({
+      sessionId: 'sess-a',
+      userTurnIndex: 0,
+      textHash: 'h1',
+      sentAt: '2026-12-28T00:00:00Z',
+      completedAt: '2026-12-28T00:00:05Z',
+      durationMs: 5000,
+      waitMs: 0,
+      status: 'completed',
+      textBlocks: [],
+    });
+    tm.recordTurn({
+      sessionId: 'sess-a',
+      userTurnIndex: 1,
+      textHash: 'h2',
+      sentAt: '2026-12-28T00:01:00Z',
+      completedAt: '2026-12-28T00:01:05Z',
+      durationMs: 5000,
+      waitMs: 0,
+      status: 'completed',
+      textBlocks: [],
+    });
+    tm.recordTurn({
+      sessionId: 'sess-b',
+      userTurnIndex: 0,
+      textHash: 'h3',
+      sentAt: '2026-12-28T00:02:00Z',
+      completedAt: '2026-12-28T00:02:05Z',
+      durationMs: 5000,
+      waitMs: 0,
+      status: 'completed',
+      textBlocks: [],
+    });
+    assert.equal(tm.deleteSession('sess-a'), 2);
+    assert.equal(tm.getSessionMetrics('sess-a').length, 0);
+    assert.equal(tm.getSessionMetrics('sess-b').length, 1);
+    const tmReloaded = new TurnMetricsStore({ filePath: tmPath });
+    assert.equal(tmReloaded.getSessionMetrics('sess-a').length, 0);
+    assert.equal(tmReloaded.getSessionMetrics('sess-b').length, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-5: desktop sidebar & right workspace panel resize clamping, auto-collapse thresholds, and storage persistence', async () => {
+  const {
+    clampSidebarWidth,
+    clampWorkspacePanelWidth,
+    DESKTOP_MIN_CHAT_WIDTH,
+    evaluateSidebarDrag,
+    evaluateWorkspacePanelDrag,
+    getWorkspacePanelWideThreshold,
+    isWorkspacePanelEffectivelyWide,
+    parseStoredPanelWidth,
+    readStoredSidebarCollapsed,
+    readStoredSidebarWidth,
+    readStoredWorkspacePanelWidth,
+    resolveDesktopPanelLayout,
+    SIDEBAR_COLLAPSE_THRESHOLD,
+    SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH,
+    WORKSPACE_PANEL_COLLAPSE_THRESHOLD,
+    WORKSPACE_PANEL_MAX_WIDTH,
+    WORKSPACE_PANEL_MIN_WIDTH,
+    writeStoredSidebarCollapsed,
+    writeStoredSidebarWidth,
+    writeStoredWorkspacePanelWidth,
+  } = await import('../client/lib/panelLayout.js');
+
+  // 1. Sidebar clamping respects [MIN, MAX] and preserves >= DESKTOP_MIN_CHAT_WIDTH
+  assert.equal(clampSidebarWidth(100, 1440, 0), SIDEBAR_MIN_WIDTH);
+  assert.equal(clampSidebarWidth(900, 1440, 0), SIDEBAR_MAX_WIDTH);
+  assert.equal(clampSidebarWidth(400, 1024, 384), Math.max(SIDEBAR_MIN_WIDTH, 1024 - 384 - DESKTOP_MIN_CHAT_WIDTH));
+
+  // 2. Sidebar drag triggers auto-collapse below threshold and clamps smoothly above
+  const sideCollapse = evaluateSidebarDrag(SIDEBAR_COLLAPSE_THRESHOLD - 1, 1440, 0);
+  assert.equal(sideCollapse.willCollapse, true);
+  assert.equal(sideCollapse.width, SIDEBAR_MIN_WIDTH);
+  const sideKeep = evaluateSidebarDrag(280, 1440, 0);
+  assert.equal(sideKeep.willCollapse, false);
+  assert.equal(sideKeep.width, 280);
+
+  // 3. Right workspace panel clamping respects [MIN, MAX] and preserves >= DESKTOP_MIN_CHAT_WIDTH
+  assert.equal(clampWorkspacePanelWidth(200, 1440, 304), WORKSPACE_PANEL_MIN_WIDTH);
+  assert.equal(clampWorkspacePanelWidth(1200, 1440, 304), 1440 - 304 - DESKTOP_MIN_CHAT_WIDTH);
+  assert.equal(clampWorkspacePanelWidth(1200, 2000, 56), WORKSPACE_PANEL_MAX_WIDTH);
+
+  // 4. Right panel drag triggers auto-collapse when dragged narrower than threshold
+  const rightCollapse = evaluateWorkspacePanelDrag(1440 - (WORKSPACE_PANEL_COLLAPSE_THRESHOLD - 5), 1440, 304);
+  assert.equal(rightCollapse.willCollapse, true);
+  assert.equal(rightCollapse.width, WORKSPACE_PANEL_MIN_WIDTH);
+  const rightKeep = evaluateWorkspacePanelDrag(1440 - 480, 1440, 304);
+  assert.equal(rightKeep.willCollapse, false);
+  assert.equal(rightKeep.width, 480);
+
+  // 5. Storage read/write & invalid-value resilience
+  const mem = new Map<string, string>();
+  const store = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, v); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  assert.equal(readStoredSidebarWidth(store), SIDEBAR_DEFAULT_WIDTH);
+  assert.equal(readStoredSidebarCollapsed(store), false);
+  assert.equal(readStoredWorkspacePanelWidth(store), null);
+
+  writeStoredSidebarWidth(360, store);
+  assert.equal(readStoredSidebarWidth(store), 360);
+  writeStoredSidebarWidth(null, store);
+  assert.equal(readStoredSidebarWidth(store), SIDEBAR_DEFAULT_WIDTH);
+
+  writeStoredSidebarCollapsed(true, store);
+  assert.equal(readStoredSidebarCollapsed(store), true);
+  writeStoredSidebarCollapsed(false, store);
+  assert.equal(readStoredSidebarCollapsed(store), false);
+
+  writeStoredWorkspacePanelWidth(520, store);
+  assert.equal(readStoredWorkspacePanelWidth(store), 520);
+  writeStoredWorkspacePanelWidth(null, store);
+  assert.equal(readStoredWorkspacePanelWidth(store), null);
+
+  assert.equal(parseStoredPanelWidth('NaN', 220, 420), null);
+  assert.equal(parseStoredPanelWidth('50', 220, 420), null);
+  assert.equal(parseStoredPanelWidth('999', 220, 420), null);
+  assert.equal(parseStoredPanelWidth('300.4', 220, 420), 300);
+
+  // 6. Effective wide-panel threshold guarantees "widen" never shrinks and "restore standard" activates once dragged wide
+  const th1440 = getWorkspacePanelWideThreshold(1440);
+  assert.equal(th1440, 462);
+  assert.equal(isWorkspacePanelEffectivelyWide(false, null, 1440), false);
+  assert.equal(isWorkspacePanelEffectivelyWide(true, null, 1440), true);
+  assert.equal(isWorkspacePanelEffectivelyWide(false, th1440 - 1, 1440), false);
+  assert.equal(isWorkspacePanelEffectivelyWide(false, th1440, 1440), true);
+  assert.equal(isWorkspacePanelEffectivelyWide(false, 800, 1440), true);
+  assert.equal(isWorkspacePanelEffectivelyWide(true, 360, 1440), false);
+  // Narrow lg viewport (1180px): standard 356px, wide floor 420px -> midpoint 388px
+  assert.equal(getWorkspacePanelWideThreshold(1180), 388);
+  assert.equal(isWorkspacePanelEffectivelyWide(false, 400, 1180), true);
+
+  // 7. Coordinated dual-panel layout resolution (REVIEW_20261229_01 P2-07)
+  // Ultrawide 1920px: both saved preferences fit natively
+  const wide1920 = resolveDesktopPanelLayout({
+    viewportWidth: 1920,
+    sidebarCollapsed: false,
+    sidebarPreferredWidth: 410,
+    workspacePanelOpen: true,
+    workspacePanelWide: false,
+    workspacePanelCustomWidth: 950,
+  });
+  assert.equal(wide1920.sidebarWidth, 410);
+  assert.equal(wide1920.workspacePanelWidth, 950);
+  assert.equal(wide1920.chatWidth, 560);
+  assert.equal(wide1920.sidebarCompressed, false);
+  assert.equal(wide1920.workspacePanelCompressed, false);
+
+  // Shrinking to 1440px shares budget cleanly without double-clamping dead space (left + right = 1020, chat = 420)
+  const shrunk1440 = resolveDesktopPanelLayout({
+    viewportWidth: 1440,
+    sidebarCollapsed: false,
+    sidebarPreferredWidth: 410,
+    workspacePanelOpen: true,
+    workspacePanelWide: false,
+    workspacePanelCustomWidth: 950,
+  });
+  assert.equal(shrunk1440.sidebarWidth + shrunk1440.workspacePanelWidth, 1440 - DESKTOP_MIN_CHAT_WIDTH);
+  assert.equal(shrunk1440.chatWidth, DESKTOP_MIN_CHAT_WIDTH);
+  assert.ok(shrunk1440.sidebarWidth > SIDEBAR_MIN_WIDTH, 'left sidebar must not be crushed to 220px');
+
+  // Dragging left narrower on 1440px while latching opposite right cap keeps right panel steady (no jump to 800px)
+  const afterLeftDrag = resolveDesktopPanelLayout({
+    viewportWidth: 1440,
+    sidebarCollapsed: false,
+    sidebarPreferredWidth: 260,
+    workspacePanelOpen: true,
+    workspacePanelWide: false,
+    workspacePanelCustomWidth: 950,
+    prioritySide: 'left',
+    workspacePanelTransientCap: shrunk1440.workspacePanelWidth,
+  });
+  assert.equal(afterLeftDrag.sidebarWidth, 260);
+  assert.equal(afterLeftDrag.workspacePanelWidth, shrunk1440.workspacePanelWidth);
+  assert.ok(afterLeftDrag.chatWidth > DESKTOP_MIN_CHAT_WIDTH);
 });

@@ -35,6 +35,7 @@ import { evaluateCliPermission } from '../server/permission-policy.js';
 import { RunningQuotaRefresher } from '../server/running-quota-refresher.js';
 import { createApiRouter } from '../server/routes.js';
 import { SESSION_DIRS_FILE_NAME, SessionDirsStore } from '../server/session-dirs-store.js';
+import { SESSION_META_FILE_NAME, SessionMetaStore } from '../server/session-meta-store.js';
 import {
   applyAcpSessionUpdate,
   clampToolOutput,
@@ -13124,6 +13125,3688 @@ test('P3-4 (R08 P2-01, P2-02, P2-03): rollback preserves pre-update mounts & res
     assert.equal(mgr.hasAnyActiveWork(), false);
   } finally {
     attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-5: PATCH /api/sessions/:id/meta enforces CSRF, live trust, custom-title precedence, restore, and WS broadcast', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p35-meta-route-'));
+  const trustedDir = path.join(tmpDir, 'trusted-ws');
+  const untrustedDir = path.join(tmpDir, 'untrusted-ws');
+  await fs.mkdir(trustedDir, { recursive: true });
+  await fs.mkdir(untrustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const sessionMeta = new SessionMetaStore({ filePath: path.join(tmpDir, SESSION_META_FILE_NAME) });
+  const emitter = new EventEmitter();
+  const acpSessions = [
+    { sessionId: 'sess-meta-trusted-01', cwd: trustedDir, title: 'Original ACP Title', updatedAt: '2026-12-28T10:00:00Z' },
+    { sessionId: 'sess-meta-untrusted-02', cwd: untrustedDir, title: 'Secret Untrusted', updatedAt: '2026-12-28T09:00:00Z' },
+  ];
+  const fakeAcp = Object.assign(emitter, {
+    getStatus: () => ({
+      connected: true,
+      serverName: 'Fake ACP',
+      version: '1.6.4',
+      capabilities: { additionalDirectories: true, resume: true, fork: true },
+    }),
+    async recycle() {},
+    notifyIfConnected() {
+      return true;
+    },
+    async request(method: string, params?: Record<string, unknown>) {
+      if (method === 'session/list') {
+        return { sessions: acpSessions };
+      }
+      if (method === 'session/load') {
+        const sid = String(params?.sessionId || '');
+        return { sessionId: sid, configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+      }
+      return {};
+    },
+  });
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'p35-meta-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const auth = new AuthService(config.authToken, 'off');
+  const workspaces = new WorkspaceService(config);
+  const mgr = new SessionManager(fakeAcp as never, workspaces, {
+    initialMetaWaitMs: 0,
+    sessionMeta,
+    bootId: 'boot-p35-meta',
+  });
+
+  const wsMessages: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: WebSocket.OPEN,
+    readyState: WebSocket.OPEN,
+    on() {},
+    send(payload: string) {
+      wsMessages.push(JSON.parse(payload) as ServerWsMessage);
+    },
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: fakeAcp as never,
+      cli: { getConversationSizes: async () => new Map() } as never,
+      workspaces,
+      sessions: mgr,
+      bootId: 'boot-p35-meta',
+    })
+  );
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Login to get HttpOnly session cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: config.authToken }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieHeader);
+
+    // 1. Cookie write with cross-origin is rejected by CSRF guard (403)
+    const csrfRes = await fetch(`${baseUrl}/api/sessions/sess-meta-trusted-01/meta`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ title: 'Hacked' }),
+    });
+    assert.equal(csrfRes.status, 403);
+
+    // 2. Untrusted workspace session returns 403; unknown session returns 404
+    const untrustedRes = await fetch(`${baseUrl}/api/sessions/sess-meta-untrusted-02/meta`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.authToken}`,
+      },
+      body: JSON.stringify({ title: 'Nope' }),
+    });
+    assert.equal(untrustedRes.status, 403);
+
+    const missingRes = await fetch(`${baseUrl}/api/sessions/sess-does-not-exist/meta`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.authToken}`,
+      },
+      body: JSON.stringify({ pinned: true }),
+    });
+    assert.equal(missingRes.status, 404);
+
+    // 3. Load session, then rename + pin + archive via same-origin cookie
+    await mgr.loadOrGetSession('sess-meta-trusted-01', trustedDir);
+    const patchRes = await fetch(`${baseUrl}/api/sessions/sess-meta-trusted-01/meta`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ title: '我的主线会话', pinned: true, archived: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchJson = (await patchRes.json()) as {
+      ok: boolean;
+      title: string;
+      customTitle: string | null;
+      originalTitle?: string;
+      pinned: boolean;
+      archived: boolean;
+    };
+    assert.equal(patchJson.ok, true);
+    assert.equal(patchJson.title, '我的主线会话');
+    assert.equal(patchJson.customTitle, '我的主线会话');
+    assert.equal(patchJson.originalTitle, 'Original ACP Title');
+    assert.equal(patchJson.pinned, true);
+    assert.equal(patchJson.archived, true);
+
+    const metaWsEvt = wsMessages.find((m) => m.type === 'session_meta_updated');
+    assert.ok(metaWsEvt && metaWsEvt.type === 'session_meta_updated');
+    assert.equal(metaWsEvt.title, '我的主线会话');
+    assert.equal(metaWsEvt.pinned, true);
+    assert.equal(metaWsEvt.archived, true);
+
+    // 4. Subsequent ACP session_info_update updates originalTitle WITHOUT overwriting customTitle
+    wsMessages.length = 0;
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-meta-trusted-01',
+        update: { sessionUpdate: 'session_info_update', title: 'Auto Renamed By ACP' },
+      },
+    });
+    const snapAfterAcpUpdate = mgr.getCachedSnapshot('sess-meta-trusted-01');
+    assert.equal(snapAfterAcpUpdate?.title, '我的主线会话', 'ACP auto title must not overwrite user custom title');
+    assert.equal(snapAfterAcpUpdate?.originalTitle, 'Auto Renamed By ACP');
+    assert.equal(
+      wsMessages.some((m) => m.type === 'session_delta' && m.patch.kind === 'metadata_update' && 'title' in m.patch),
+      false
+    );
+
+    // 5. GET /api/sessions merges customTitle, originalTitle, pinned, archived
+    const listRes = await fetch(`${baseUrl}/api/sessions`, {
+      headers: { Authorization: `Bearer ${config.authToken}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      sessions: Array<{
+        sessionId: string;
+        title: string;
+        customTitle?: string;
+        originalTitle?: string;
+        pinned?: boolean;
+        archived?: boolean;
+      }>;
+    };
+    const item = listJson.sessions.find((s) => s.sessionId === 'sess-meta-trusted-01');
+    assert.ok(item);
+    assert.equal(item.title, '我的主线会话');
+    assert.equal(item.customTitle, '我的主线会话');
+    assert.equal(item.originalTitle, 'Original ACP Title');
+    assert.equal(item.pinned, true);
+    assert.equal(item.archived, true);
+
+    // 6. Clearing title restores latest ACP title cleanly
+    const clearRes = await fetch(`${baseUrl}/api/sessions/sess-meta-trusted-01/meta`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.authToken}`,
+      },
+      body: JSON.stringify({ title: null, archived: false }),
+    });
+    assert.equal(clearRes.status, 200);
+    const clearJson = (await clearRes.json()) as { title: string; customTitle: string | null; archived: boolean };
+    assert.equal(clearJson.title, 'Original ACP Title');
+    assert.equal(clearJson.customTitle, null);
+    assert.equal(clearJson.archived, false);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3-5: DELETE /api/sessions/:id/permanent enforces exact confirmSessionId, CSRF, running/permission 409, cleanup, failure rollback, and tombstone', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { ConversationCliError } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-p35-del-route-'));
+  const trustedDir = path.join(tmpDir, 'trusted-ws');
+  const untrustedDir = path.join(tmpDir, 'untrusted-ws');
+  await fs.mkdir(trustedDir, { recursive: true });
+  await fs.mkdir(untrustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const sessionMeta = new SessionMetaStore({ filePath: path.join(tmpDir, SESSION_META_FILE_NAME) });
+  const sessionDirs = new SessionDirsStore({ filePath: path.join(tmpDir, SESSION_DIRS_FILE_NAME) });
+  const turnMetrics = new TurnMetricsStore({ filePath: path.join(tmpDir, TURN_METRICS_FILE_NAME) });
+  const attachments = new AttachmentStore();
+
+  const sidIdle = '55555555-aaaa-4bbb-8ccc-111111111111';
+  const sidRunning = '66666666-aaaa-4bbb-8ccc-222222222222';
+  const sidUntrusted = '77777777-aaaa-4bbb-8ccc-333333333333';
+
+  const eventsTimeline: string[] = [];
+  let releasePrompt: (() => void) | null = null;
+  let releaseDeleteCli: (() => void) | null = null;
+  let failDeleteOnce = true;
+
+  const emitter = new EventEmitter();
+  // Fake ACP intentionally keeps deleted session in `session/list` to test RAM-cache tombstone filtering!
+  const fakeAcpSessions = [
+    { sessionId: sidIdle, cwd: trustedDir, title: 'Idle To Delete', updatedAt: '2026-12-28T10:00:00Z' },
+    { sessionId: sidRunning, cwd: trustedDir, title: 'Running Session', updatedAt: '2026-12-28T11:00:00Z' },
+    { sessionId: sidUntrusted, cwd: untrustedDir, title: 'Untrusted Session', updatedAt: '2026-12-28T09:00:00Z' },
+  ];
+  const fakeAcp = Object.assign(emitter, {
+    getStatus: () => ({
+      connected: true,
+      serverName: 'Fake ACP',
+      version: '1.6.4',
+      capabilities: { additionalDirectories: true, resume: true, fork: true },
+    }),
+    async recycle() {},
+    notifyIfConnected() {
+      return true;
+    },
+    async request(method: string, params?: Record<string, unknown>) {
+      if (method === 'session/list') {
+        return { sessions: fakeAcpSessions };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params?.sessionId || ''),
+          configOptions: [],
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+        };
+      }
+      if (method === 'session/close') {
+        eventsTimeline.push(`close:${String(params?.sessionId || '')}`);
+        return {};
+      }
+      if (method === 'session/prompt') {
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  });
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'p35-del-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const auth = new AuthService(config.authToken, 'off');
+  const workspaces = new WorkspaceService(config);
+  const mgr = new SessionManager(fakeAcp as never, workspaces, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta,
+    sessionDirs,
+    turnMetrics,
+    bootId: 'boot-p35-del',
+    deleteConversationFn: async (sid: string) => {
+      eventsTimeline.push(`cli-delete:${sid}`);
+      if (failDeleteOnce) {
+        failDeleteOnce = false;
+        throw new ConversationCliError('模拟磁盘锁定失败', 502);
+      }
+      await new Promise<void>((resolve) => {
+        releaseDeleteCli = resolve;
+      });
+    },
+  });
+
+  const wsMessages: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: WebSocket.OPEN,
+    readyState: WebSocket.OPEN,
+    on() {},
+    send(payload: string) {
+      wsMessages.push(JSON.parse(payload) as ServerWsMessage);
+    },
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: fakeAcp as never,
+      cli: { getConversationSizes: async () => new Map() } as never,
+      workspaces,
+      sessions: mgr,
+      attachments,
+      bootId: 'boot-p35-del',
+    })
+  );
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: config.authToken }),
+    });
+    const cookieHeader = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    // Seed metadata, dirs, turn metrics, and load idle session
+    sessionMeta.patch(sidIdle, { title: 'Custom Idle Title', pinned: true });
+    sessionDirs.set(sidIdle, [trustedDir]);
+    turnMetrics.recordTurn({
+      sessionId: sidIdle,
+      userTurnIndex: 0,
+      textHash: 'abc',
+      sentAt: '2026-12-28T10:00:00Z',
+      completedAt: '2026-12-28T10:00:05Z',
+      durationMs: 5000,
+      waitMs: 0,
+      status: 'completed',
+      textBlocks: [],
+    });
+    await mgr.loadOrGetSession(sidIdle, trustedDir);
+
+    // 1. CSRF check on Cookie DELETE
+    const csrfDel = await fetch(`${baseUrl}/api/sessions/${sidIdle}/permanent`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ confirmSessionId: sidIdle }),
+    });
+    assert.equal(csrfDel.status, 403);
+
+    // 2. Mismatched or missing confirmSessionId is blocked (400)
+    const badConfirm = await fetch(`${baseUrl}/api/sessions/${sidIdle}/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ confirmSessionId: sidIdle.slice(0, 8) }),
+    });
+    assert.equal(badConfirm.status, 400);
+
+    // 3. Flag-injection ID is blocked (400)
+    const flagId = await fetch(`${baseUrl}/api/sessions/-y/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ confirmSessionId: '-y' }),
+    });
+    assert.equal(flagId.status, 400);
+
+    // 4. Untrusted workspace session is blocked (403)
+    const untrustedDel = await fetch(`${baseUrl}/api/sessions/${sidUntrusted}/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ confirmSessionId: sidUntrusted }),
+    });
+    assert.equal(untrustedDel.status, 403);
+
+    // 5. Running session cannot be deleted (409)
+    const runningTurn = await mgr.acceptAndStartPrompt(sidRunning, 'keep running');
+    const runningDel = await fetch(`${baseUrl}/api/sessions/${sidRunning}/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ confirmSessionId: sidRunning }),
+    });
+    assert.equal(runningDel.status, 409);
+    (releasePrompt as (() => void) | null)?.();
+    await runningTurn.completion;
+
+    // 6. CLI failure returns 502 and preserves SessionMetaStore/SessionDirsStore without tombstone
+    const failRes = await fetch(`${baseUrl}/api/sessions/${sidIdle}/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ confirmSessionId: sidIdle }),
+    });
+    assert.equal(failRes.status, 502);
+    assert.equal(sessionMeta.get(sidIdle)?.title, 'Custom Idle Title', 'failed delete must not wipe session meta');
+    assert.equal(sessionDirs.get(sidIdle).length, 1, 'failed delete must not wipe session dirs');
+
+    // 7. Successful delete: forceReload re-attaches ACP after Step 6 unloaded it, then delete closes ACP first, marks hasAnyActiveWork during delete, cleans all stores, sets tombstone, broadcasts WS
+    await mgr.loadOrGetSession(sidIdle, trustedDir, true);
+    eventsTimeline.length = 0;
+    const delPromise = fetch(`${baseUrl}/api/sessions/${sidIdle}/permanent`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader, Origin: baseUrl },
+      body: JSON.stringify({ confirmSessionId: sidIdle }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mgr.hasAnyActiveWork(), true, 'in-flight deletion must report active work');
+    assert.deepEqual(eventsTimeline, [`close:${sidIdle}`, `cli-delete:${sidIdle}`]);
+
+    // Concurrent load/meta while deleting fails fast with 409
+    const midDelLoad = await fetch(`${baseUrl}/api/sessions/${sidIdle}`, {
+      headers: { Authorization: `Bearer ${config.authToken}` },
+    });
+    assert.equal(midDelLoad.status, 409);
+
+    (releaseDeleteCli as (() => void) | null)?.();
+    const okDel = await delPromise;
+    assert.equal(okDel.status, 200);
+    const okJson = (await okDel.json()) as { ok: boolean; deleted?: boolean; sessionId: string };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.deleted, true);
+    assert.equal(okJson.sessionId, sidIdle);
+
+    // Stores cleaned up & WS broadcast emitted
+    assert.equal(sessionMeta.get(sidIdle), null);
+    assert.deepEqual(sessionDirs.get(sidIdle), []);
+    assert.equal(turnMetrics.getSessionMetrics(sidIdle).length, 0);
+    assert.equal(wsMessages.some((m) => m.type === 'session_deleted' && m.sessionId === sidIdle), true);
+    assert.equal(mgr.hasAnyActiveWork(), false);
+
+    // Tombstone hides deleted session from GET /api/sessions even though fake ACP still returns it, and blocks reload/meta
+    const listAfter = await fetch(`${baseUrl}/api/sessions`, {
+      headers: { Authorization: `Bearer ${config.authToken}` },
+    });
+    const listAfterJson = (await listAfter.json()) as { sessions: Array<{ sessionId: string }> };
+    assert.equal(listAfterJson.sessions.some((s) => s.sessionId === sidIdle), false);
+
+    const loadAfter = await fetch(`${baseUrl}/api/sessions/${sidIdle}`, {
+      headers: { Authorization: `Bearer ${config.authToken}` },
+    });
+    assert.equal(loadAfter.status, 404);
+
+    const metaAfter = await fetch(`${baseUrl}/api/sessions/${sidIdle}/meta`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` },
+      body: JSON.stringify({ pinned: true }),
+    });
+    assert.equal(metaAfter.status, 404);
+  } finally {
+    (releasePrompt as (() => void) | null)?.();
+    (releaseDeleteCli as (() => void) | null)?.();
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_01 (P1-01/P1-02/P2-01/P2-02/P2-09/P3-01/P3-04): delete safety, failure preservation, list freshness, maintenance lock, route split, and fork title', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { ConversationCliError } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-'));
+  const trustedDir = path.join(tmpDir, 'ws-trusted');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const sidA = '20261229-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const sidB = '20261229-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const sidFork = '20261229-cccc-4ccc-8ccc-cccccccccccc';
+  const sidTimeout = '20261229-dddd-4ddd-8ddd-dddddddddddd';
+
+  let pauseCloseFor: string | null = null;
+  let releasePausedClose: (() => void) | null = null;
+  let closeShouldTimeoutFor: string | null = null;
+  let pauseListOnce = false;
+  let releasePausedList: (() => void) | null = null;
+  let pauseSizeOnce = false;
+  let releasePausedSize: (() => void) | null = null;
+  let failDeleteWith: Error | null = null;
+  let promptCalls = 0;
+  let maintenanceActive = false;
+  const deletedCalls: string[] = [];
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>([
+    [sidA, { sessionId: sidA, cwd: trustedDir, title: 'Original A', updatedAt: '2026-12-29T00:00:00Z' }],
+    [sidB, { sessionId: sidB, cwd: trustedDir, title: 'Original B', updatedAt: '2026-12-29T00:00:01Z' }],
+    [sidTimeout, { sessionId: sidTimeout, cwd: trustedDir, title: 'Timeout Session', updatedAt: '2026-12-29T00:00:02Z' }],
+  ]);
+
+  const fakeAcp = Object.assign(new EventEmitter(), {
+    getStatus: () => ({
+      connected: true,
+      version: '1.6.4',
+      capabilities: { additionalDirectories: true, resume: true, fork: true },
+    }),
+    getSessionCapabilities: () => ({ additionalDirectories: true, resume: true, fork: true }),
+    notify: async () => {},
+    notifyIfConnected: () => true,
+    request: async (method: string, params: Record<string, unknown>) => {
+      if (method === 'session/list') {
+        if (pauseListOnce) {
+          pauseListOnce = false;
+          await new Promise<void>((resolve) => {
+            releasePausedList = resolve;
+          });
+        }
+        return { sessions: Array.from(acpSessions.values()) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: params.sessionId,
+          configOptions: [],
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+        };
+      }
+      if (method === 'session/fork') {
+        acpSessions.set(sidFork, { sessionId: sidFork, cwd: trustedDir, title: '', updatedAt: '2026-12-29T00:01:00Z' });
+        return { sessionId: sidFork };
+      }
+      if (method === 'session/close') {
+        const target = String(params.sessionId || '');
+        if (closeShouldTimeoutFor === target) {
+          throw new Error('ACP request session/close timed out');
+        }
+        if (pauseCloseFor === target) {
+          pauseCloseFor = null;
+          await new Promise<void>((resolve) => {
+            releasePausedClose = resolve;
+          });
+        }
+        return {};
+      }
+      if (method === 'session/prompt') {
+        promptCalls += 1;
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  });
+
+  const sessionMeta = new SessionMetaStore({ filePath: path.join(tmpDir, '.meta.json') });
+  const sessionDirs = new SessionDirsStore({ filePath: path.join(tmpDir, '.dirs.json') });
+  const turnMetrics = new TurnMetricsStore({ filePath: path.join(tmpDir, '.metrics.json') });
+  const attachments = new AttachmentStore();
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const auth = new AuthService(config.authToken, 'off');
+  const workspaces = new WorkspaceService(config);
+  const mgr = new SessionManager(fakeAcp as never, workspaces, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta,
+    sessionDirs,
+    turnMetrics,
+    bootId: 'boot-rev-29',
+    deleteConversationFn: async (sid: string) => {
+      deletedCalls.push(sid);
+      if (failDeleteWith) {
+        const err = failDeleteWith;
+        failDeleteWith = null;
+        throw err;
+      }
+    },
+  });
+
+  const makeFakeWs = () => {
+    const msgs: ServerWsMessage[] = [];
+    const ws = {
+      OPEN: WebSocket.OPEN,
+      readyState: WebSocket.OPEN,
+      on() {},
+      send(payload: string) {
+        msgs.push(JSON.parse(payload) as ServerWsMessage);
+      },
+    } as unknown as WebSocket;
+    mgr.registerSocket(ws);
+    return { ws, msgs };
+  };
+  const sub1 = makeFakeWs();
+  const sub2 = makeFakeWs();
+
+  const fakeUpdates = {
+    isUpdating: () => maintenanceActive,
+    isCliMaintenanceActive: () => maintenanceActive,
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: fakeAcp as never,
+      cli: {
+        getConversationSizes: async () => {
+          if (pauseSizeOnce) {
+            pauseSizeOnce = false;
+            await new Promise<void>((resolve) => {
+              releasePausedSize = resolve;
+            });
+          }
+          return new Map<string, string>([[sidA, '12 KB'], [sidB, '8 KB']]);
+        },
+      } as never,
+      workspaces,
+      sessions: mgr,
+      attachments,
+      updates: fakeUpdates as never,
+      bootId: 'boot-rev-29',
+    })
+  );
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${config.authToken}` };
+
+  try {
+    // --- P1-01 (a): Revoking workspace while awaiting session/close aborts BEFORE CLI delete ---
+    await mgr.loadOrGetSession(sidA, trustedDir);
+    pauseCloseFor = sidA;
+    const revokeDelPromise = fetch(`${baseUrl}/api/sessions/${sidA}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidA }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [] }), 'utf8');
+    (releasePausedClose as (() => void) | null)?.();
+    const revokeDelRes = await revokeDelPromise;
+    assert.equal(revokeDelRes.status, 403, 'P1-01: workspace revoked during close must abort with 403');
+    assert.deepEqual(deletedCalls, [], 'P1-01: CLI delete must NOT be called when workspace revoked during close');
+    assert.equal(sub1.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+    // Restore trust for remaining tests
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+    // --- P1-01 (b): ACP session/close timeout aborts permanent deletion (503) ---
+    await mgr.loadOrGetSession(sidTimeout, trustedDir);
+    closeShouldTimeoutFor = sidTimeout;
+    const timeoutDelRes = await fetch(`${baseUrl}/api/sessions/${sidTimeout}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidTimeout }),
+    });
+    assert.equal(timeoutDelRes.status, 503, 'P1-01: unknown ACP close outcome must abort with 503');
+    assert.deepEqual(deletedCalls, [], 'P1-01: CLI delete must NOT be called when session/close times out');
+    assert.equal(sub1.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidTimeout), false);
+    closeShouldTimeoutFor = null;
+
+    // --- P1-02: Definite CLI failure (502) preserves attachments, BOTH subscribers, and prompt idempotency ---
+    await mgr.loadOrGetSession(sidA, trustedDir);
+    await mgr.subscribe(sub1.ws, sidA, true);
+    await mgr.subscribe(sub2.ws, sidA, true);
+    const att = attachments.saveTextSync('hello-att', 'note.txt', 'text/plain', {
+      workspacePath: trustedDir,
+      sessionId: sidA,
+    });
+    assert.ok(att, 'attachment should be saved');
+    const idemId = 'idem-msg-20261229';
+    const firstTurn = await mgr.acceptAndStartPrompt(sidA, 'run once', [], [], trustedDir, undefined, idemId);
+    await firstTurn.completion;
+    assert.equal(promptCalls, 1);
+
+    failDeleteWith = new ConversationCliError('simulated 502', 502);
+    const failedDel = await fetch(`${baseUrl}/api/sessions/${sidA}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidA }),
+    });
+    assert.equal(failedDel.status, 502);
+    assert.ok(attachments.get(att.attachmentId), 'P1-02: session attachment must survive failed delete');
+
+    // Update metadata -> BOTH original subscribers still receive session_delta without re-subscribing
+    sub1.msgs.length = 0;
+    sub2.msgs.length = 0;
+    const afterFailMeta = await mgr.updateSessionMeta(sidA, { title: 'Survived Title' });
+    assert.equal(afterFailMeta.title, 'Survived Title');
+    assert.equal(
+      sub1.msgs.some((m) => m.type === 'session_delta' && m.sessionId === sidA && m.patch.kind === 'metadata_update'),
+      true,
+      'P1-02: subscriber 1 must still receive deltas after failed delete'
+    );
+    assert.equal(
+      sub2.msgs.some((m) => m.type === 'session_delta' && m.sessionId === sidA && m.patch.kind === 'metadata_update'),
+      true,
+      'P1-02: subscriber 2 must still receive deltas after failed delete'
+    );
+
+    // Retrying same clientMessageId must deduplicate without executing session/prompt a second time
+    const dupTurn = await mgr.acceptAndStartPrompt(sidA, 'run once', [], [], trustedDir, undefined, idemId);
+    await dupTurn.completion;
+    assert.equal(promptCalls, 1, 'P1-02: prompt idempotency must survive failed delete');
+    assert.equal(dupTurn.message.id, firstTurn.message.id);
+
+    // --- P3-04: Pinning an untitled fork preserves "(分支)" fallback title ---
+    const forked = await mgr.forkSession(sidA, { cwd: trustedDir });
+    assert.equal(forked.sessionId, sidFork);
+    assert.equal(forked.title, 'Survived Title (分支)');
+    const pinnedFork = await mgr.updateSessionMeta(sidFork, { pinned: true });
+    assert.equal(pinnedFork.title, 'Survived Title (分支)', 'P3-04: pinning untitled fork must keep fallback branch title');
+    assert.equal(pinnedFork.pinned, true);
+    const customFork = await mgr.updateSessionMeta(sidFork, { title: 'My Custom Branch' });
+    assert.equal(customFork.title, 'My Custom Branch');
+    const restoredFork = await mgr.updateSessionMeta(sidFork, { title: null });
+    assert.equal(restoredFork.title, 'Survived Title (分支)', 'P3-04: clearing custom title must restore branch fallback title');
+
+    // --- P2-01 (server): Slow GET /api/sessions refreshes latest metadata & filters out sessions deleted during size query ---
+    pauseSizeOnce = true;
+    const slowListPromise = fetch(`${baseUrl}/api/sessions`, { headers: authHeaders });
+    await new Promise((r) => setTimeout(r, 25));
+    const patchA = await fetch(`${baseUrl}/api/sessions/${sidA}/meta`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Fresh Title A', pinned: true }),
+    });
+    assert.equal(patchA.status, 200);
+    const patchAJson = (await patchA.json()) as { metaVersion?: number };
+    assert.ok(typeof patchAJson.metaVersion === 'number' && patchAJson.metaVersion >= 1);
+
+    const delB = await fetch(`${baseUrl}/api/sessions/${sidB}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidB }),
+    });
+    assert.equal(delB.status, 200);
+    const delBJson = (await delB.json()) as { ok: boolean; deleted: boolean; sessionId: string };
+    assert.equal(delBJson.deleted, true);
+
+    (releasePausedSize as (() => void) | null)?.();
+    const slowListRes = await slowListPromise;
+    assert.equal(slowListRes.status, 200);
+    const slowListJson = (await slowListRes.json()) as {
+      bootId?: string;
+      sessions: Array<{ sessionId: string; title: string; pinned?: boolean; metaVersion?: number }>;
+    };
+    assert.equal(slowListJson.bootId, 'boot-rev-29');
+    assert.equal(slowListJson.sessions.some((s) => s.sessionId === sidB), false, 'P2-01: slow GET must filter deleted B');
+    const itemA = slowListJson.sessions.find((s) => s.sessionId === sidA);
+    assert.equal(itemA?.title, 'Fresh Title A', 'P2-01: slow GET must reflect latest title');
+    assert.equal(itemA?.pinned, true, 'P2-01: slow GET must reflect latest pinned flag');
+
+    // --- P2-02 (server): Reconnect subscribe on confirmed-deleted session emits session_deleted (not generic error) ---
+    sub1.msgs.length = 0;
+    await mgr.subscribe(sub1.ws, sidB, false);
+    assert.equal(
+      sub1.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidB),
+      true,
+      'P2-02: subscribing to confirmed-deleted session must emit session_deleted'
+    );
+    assert.equal(sub1.msgs.some((m) => m.type === 'error' && m.sessionId === sidB), false);
+
+    // --- P3-01: Legacy DELETE /api/sessions/:id only closes session (does not permanently delete) ---
+    const deletedCountBeforeClose = deletedCalls.length;
+    const legacyClose = await fetch(`${baseUrl}/api/sessions/${sidA}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(legacyClose.status, 200);
+    const legacyJson = (await legacyClose.json()) as { ok: boolean; deleted?: boolean };
+    assert.equal(legacyJson.ok, true);
+    assert.equal(legacyJson.deleted, undefined);
+    assert.equal(deletedCalls.length, deletedCountBeforeClose, 'P3-01: legacy DELETE /sessions/:id must NOT invoke permanent CLI delete');
+
+    // --- P2-09: Cold lookup during PATCH/DELETE reports hasAnyActiveWork() === true & clears on error; maintenance blocks writes ---
+    const sidCold = '20261229-eeee-4eee-8eee-eeeeeeeeeeee';
+    acpSessions.set(sidCold, { sessionId: sidCold, cwd: trustedDir, title: 'Cold Session', updatedAt: '2026-12-29T00:02:00Z' });
+    pauseListOnce = true;
+    const coldPatchPromise = fetch(`${baseUrl}/api/sessions/${sidCold}/meta`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ pinned: true }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mgr.hasAnyActiveWork(), true, 'P2-09: cold PATCH lookup must mark active work so updates get 409');
+    (releasePausedList as (() => void) | null)?.();
+    const coldPatchRes = await coldPatchPromise;
+    assert.equal(coldPatchRes.status, 200);
+    assert.equal(mgr.hasAnyActiveWork(), false, 'P2-09: active work must clear after PATCH finishes');
+
+    // When maintenance starts first, PATCH and DELETE reject with 503
+    maintenanceActive = true;
+    const maintPatch = await fetch(`${baseUrl}/api/sessions/${sidCold}/meta`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ pinned: false }),
+    });
+    assert.equal(maintPatch.status, 503);
+    const maintDel = await fetch(`${baseUrl}/api/sessions/${sidCold}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidCold }),
+    });
+    assert.equal(maintDel.status, 503);
+    maintenanceActive = false;
+    assert.equal(mgr.hasAnyActiveWork(), false);
+
+    // Cold DELETE lookup also reports active work and clears on 404 lookup failure
+    const sidMissing = '20261229-ffff-4fff-8fff-ffffffffffff';
+    pauseListOnce = true;
+    const coldDelPromise = fetch(`${baseUrl}/api/sessions/${sidMissing}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidMissing }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mgr.hasAnyActiveWork(), true, 'P2-09: cold DELETE lookup must mark active work');
+    (releasePausedList as (() => void) | null)?.();
+    const coldDelRes = await coldDelPromise;
+    assert.equal(coldDelRes.status, 404);
+    assert.equal(mgr.hasAnyActiveWork(), false, 'P2-09: failed cold DELETE lookup must release active work');
+
+    // Final confirmed permanent delete of sidA revokes attachment cleanly
+    const okDelA = await fetch(`${baseUrl}/api/sessions/${sidA}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidA }),
+    });
+    assert.equal(okDelA.status, 200);
+    assert.equal(attachments.get(att.attachmentId), undefined, 'P1-02: attachment must be revoked after confirmed permanent delete');
+  } finally {
+    (releasePausedClose as (() => void) | null)?.();
+    (releasePausedList as (() => void) | null)?.();
+    (releasePausedSize as (() => void) | null)?.();
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_02: close -32601/eviction/reload fail-closed, 504 paginated verify, mode/config delete mutex, live auto-title metaVersion', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { CliBridge, ConversationCliError } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-02-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-02-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  const sid32601 = '20261229-1001-4001-8001-000000000001';
+  const sid32002 = '20261229-1002-4002-8002-000000000002';
+  const sidEvict = '20261229-1003-4003-8003-000000000003';
+  const sidFiller1 = '20261229-1004-4004-8004-000000000004';
+  const sidFiller2 = '20261229-1005-4005-8005-000000000005';
+  const sidReload = '20261229-1006-4006-8006-000000000006';
+  const sidTimeoutOk = '20261229-1007-4007-8007-000000000007';
+  const sidPaged = '20261229-1008-4008-8008-000000000008';
+  const sidCyclic = '20261229-1009-4009-8009-000000000009';
+  const sidMutex = '20261229-1010-4010-8010-000000000010';
+  const sidTitle = '20261229-1011-4011-8011-000000000011';
+
+  for (const [sid, title] of [
+    [sid32601, 'Close -32601 Target'],
+    [sid32002, 'Close -32002 Target'],
+    [sidEvict, 'Evict Target'],
+    [sidFiller1, 'Filler 1'],
+    [sidFiller2, 'Filler 2'],
+    [sidReload, 'Reload Target'],
+    [sidTimeoutOk, 'Timeout Confirmed Target'],
+    [sidPaged, 'Paged Target'],
+    [sidCyclic, 'Cyclic Target'],
+    [sidMutex, 'Mutex Target'],
+    [sidTitle, 'Initial List Title'],
+  ]) {
+    acpSessions.set(sid, { sessionId: sid, cwd: trustedDir, title, updatedAt: '2026-12-29T00:00:00Z' });
+  }
+
+  const closeErrorsBySid = new Map<string, string[]>();
+  const closeAttemptCounts = new Map<string, number>();
+  const loadAttemptCounts = new Map<string, number>();
+  let failLoadForSid: string | null = null;
+  let setModeCalls = 0;
+  let setConfigCalls = 0;
+  let pagedListMode: 'none' | 'two-page-present' | 'cyclic-cursor' = 'none';
+  let pauseListOnce = false;
+  let releasePausedList: (() => void) | null = null;
+  let listCallCount = 0;
+
+  class MockAcpR2 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        listCallCount += 1;
+        if (pauseListOnce) {
+          pauseListOnce = false;
+          const snapshot = Array.from(acpSessions.values()).map((s) => ({ ...s }));
+          await new Promise<void>((r) => {
+            releasePausedList = r;
+          });
+          return { sessions: snapshot };
+        }
+        if (pagedListMode === 'two-page-present') {
+          const cursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+          if (!cursor) {
+            return {
+              sessions: [{ sessionId: sidFiller1, cwd: trustedDir, title: 'Filler 1', updatedAt: '2026-12-29T00:00:00Z' }],
+              nextCursor: 'page-2',
+            };
+          }
+          return {
+            sessions: [{ sessionId: sidPaged, cwd: trustedDir, title: 'Paged Target', updatedAt: '2026-12-29T00:00:00Z' }],
+            nextCursor: null,
+          };
+        }
+        if (pagedListMode === 'cyclic-cursor') {
+          return {
+            sessions: [{ sessionId: sidFiller1, cwd: trustedDir, title: 'Filler 1', updatedAt: '2026-12-29T00:00:00Z' }],
+            nextCursor: 'stuck-cursor',
+          };
+        }
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        const sid = String(params.sessionId || '');
+        loadAttemptCounts.set(sid, (loadAttemptCounts.get(sid) ?? 0) + 1);
+        if (failLoadForSid === sid) {
+          throw new Error('ACP session/load temporary failure');
+        }
+        return {
+          sessionId: sid,
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              name: 'Model',
+              currentValue: 'm1',
+              options: [
+                { value: 'm1', name: 'Model 1' },
+                { value: 'm2', name: 'Model 2' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        closeAttemptCounts.set(sid, (closeAttemptCounts.get(sid) ?? 0) + 1);
+        const queue = closeErrorsBySid.get(sid);
+        if (queue && queue.length > 0) {
+          const nextErr = queue.shift()!;
+          if (nextErr !== 'OK') {
+            throw new Error(nextErr);
+          }
+        }
+        return {};
+      }
+      if (method === 'session/set_mode') {
+        setModeCalls += 1;
+        return {};
+      }
+      if (method === 'session/set_config_option') {
+        setConfigCalls += 1;
+        return {
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              name: 'Model',
+              currentValue: String(params.value || 'm2'),
+              options: [
+                { value: 'm1', name: 'Model 1' },
+                { value: 'm2', name: 'Model 2' },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR2();
+
+  // Real CliBridge.deleteConversation with stubbed execAgy for authentic ConversationCliError(504) testing
+  const realCliBridge = new CliBridge(config);
+
+  const deletedCalls: string[] = [];
+  let deleteBehavior: 'ok' | 'cli-timeout-removed' | 'cli-timeout-kept' | 'pause-then-502' | 'pause-then-ok' = 'ok';
+  let releasePausedDelete: (() => void) | null = null;
+  let onDeletePaused: (() => void) | null = null;
+
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      deletedCalls.push(sid);
+      if (deleteBehavior === 'cli-timeout-removed') {
+        acpSessions.delete(sid);
+        const err = new Error('Command timed out') as Error & { killed?: boolean };
+        err.killed = true;
+        throw err;
+      }
+      if (deleteBehavior === 'cli-timeout-kept') {
+        const err = new Error('Command timed out') as Error & { killed?: boolean };
+        err.killed = true;
+        throw err;
+      }
+      if (deleteBehavior === 'pause-then-502' || deleteBehavior === 'pause-then-ok') {
+        const mode = deleteBehavior;
+        await new Promise<void>((r) => {
+          releasePausedDelete = r;
+          onDeletePaused?.();
+        });
+        if (mode === 'pause-then-502') {
+          throw new ConversationCliError('删除本地会话失败：disk busy', 502);
+        }
+      }
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    maxIdleSessions: 2,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-02',
+  });
+
+  const makeSocket = () => {
+    const msgs: ServerWsMessage[] = [];
+    const ws = {
+      OPEN: 1,
+      readyState: 1,
+      send(raw: string) {
+        msgs.push(JSON.parse(raw) as ServerWsMessage);
+      },
+      on() {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(ws);
+    return { ws, msgs };
+  };
+  const sub = makeSocket();
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-02',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    // --- 上轮 P1-01 (1): ACP -32601 Method not found must NOT be misclassified as session-not-found ---
+    await mgr.loadOrGetSession(sid32601, trustedDir, false);
+    closeErrorsBySid.set(sid32601, ['ACP session/close error (-32601): Method not found']);
+    sub.msgs.length = 0;
+    const del32601 = await fetch(`${baseUrl}/sessions/${sid32601}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sid32601 }),
+    });
+    assert.equal(del32601.status, 503, 'P1-01: -32601 Method not found must abort delete with 503');
+    assert.equal(deletedCalls.includes(sid32601), false, 'P1-01: -32601 must not invoke CLI delete');
+    assert.equal(
+      sub.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sid32601),
+      false,
+      'P1-01: -32601 must not broadcast session_deleted'
+    );
+    const listAfter32601 = await mgr.listSessions(trustedDir, false);
+    assert.equal(
+      listAfter32601.some((s) => s.sessionId === sid32601),
+      true,
+      'P1-01: -32601 must not record a deletion tombstone'
+    );
+
+    // Contrast: ACP -32002 Session not found IS treated as already unloaded and allows CLI delete
+    await mgr.loadOrGetSession(sid32002, trustedDir, false);
+    closeErrorsBySid.set(sid32002, ['ACP session/close error (-32002): Session not found']);
+    const del32002 = await fetch(`${baseUrl}/sessions/${sid32002}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sid32002 }),
+    });
+    assert.equal(del32002.status, 200, 'P1-01: explicit -32002 session-not-found must proceed to CLI delete');
+    assert.equal(deletedCalls.includes(sid32002), true);
+
+    // --- 上轮 P1-01 (2): Idle eviction close timeout retains unknown close status ---
+    closeErrorsBySid.set(sidEvict, ['Request timeout: session/close', 'Request timeout: session/close', 'OK']);
+    await mgr.loadOrGetSession(sidEvict, trustedDir, false);
+    // Load 2 more sessions exceeding maxIdleSessions (2) so sidEvict (oldest) is evicted & closed
+    await mgr.loadOrGetSession(sidFiller1, trustedDir, false);
+    await mgr.loadOrGetSession(sidFiller2, trustedDir, false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(closeAttemptCounts.get(sidEvict), 1, 'P1-01: idle eviction should have attempted first close');
+
+    // Permanent delete MUST re-attempt close (2nd attempt times out -> 503, ZERO CLI deletes)
+    sub.msgs.length = 0;
+    const delEvictFail = await fetch(`${baseUrl}/sessions/${sidEvict}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidEvict }),
+    });
+    assert.equal(delEvictFail.status, 503, 'P1-01: post-eviction failed close must block delete with 503');
+    assert.equal(closeAttemptCounts.get(sidEvict), 2, 'P1-01: delete must retry close after failed eviction close');
+    assert.equal(deletedCalls.includes(sidEvict), false);
+    assert.equal(sub.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidEvict), false);
+
+    // 3rd close succeeds -> delete succeeds
+    const delEvictOk = await fetch(`${baseUrl}/sessions/${sidEvict}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidEvict }),
+    });
+    assert.equal(delEvictOk.status, 200);
+    assert.equal(closeAttemptCounts.get(sidEvict), 3);
+
+    // --- 上轮 P1-01 (3): Force reload close timeout retains unknown close status ---
+    await mgr.loadOrGetSession(sidFiller1, trustedDir, false);
+    const fillerState = (mgr as unknown as { sessions: Map<string, { isRunning: boolean }> }).sessions.get(sidFiller1);
+    assert.ok(fillerState, 'sidFiller1 should be loaded to exercise non-recycle reload close branch');
+    fillerState.isRunning = true;
+    await mgr.loadOrGetSession(sidReload, trustedDir, false);
+    await mgr.subscribe(sub.ws, sidReload, true);
+    closeErrorsBySid.set(sidReload, ['Request timeout: session/close', 'Request timeout: session/close']);
+    failLoadForSid = sidReload;
+    await assert.rejects(() => mgr.loadOrGetSession(sidReload, trustedDir, true), /temporary failure/);
+    failLoadForSid = null;
+    fillerState.isRunning = false;
+    assert.equal(closeAttemptCounts.get(sidReload), 1, 'P1-01: reload should attempt first close');
+
+    const delReloadFail = await fetch(`${baseUrl}/sessions/${sidReload}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidReload }),
+    });
+    assert.equal(delReloadFail.status, 503, 'P1-01: post-reload failed close must block delete with 503');
+    assert.equal(closeAttemptCounts.get(sidReload), 2);
+    assert.equal(deletedCalls.includes(sidReload), false);
+
+    // --- 上轮 P1-02 (1): Real CliBridge ConversationCliError(504) triggers session/list verification & cleans up ---
+    await mgr.loadOrGetSession(sidTimeoutOk, trustedDir, false);
+    await mgr.updateSessionMeta(sidTimeoutOk, { title: 'Timeout Meta', pinned: true });
+    const attTimeout = attachments.saveTextSync('data', 't.txt', 'text/plain', {
+      workspacePath: trustedDir,
+      sessionId: sidTimeoutOk,
+    });
+    assert.ok(attTimeout);
+    deleteBehavior = 'cli-timeout-removed';
+    const listBefore504 = listCallCount;
+    sub.msgs.length = 0;
+    const delTimeoutOk = await fetch(`${baseUrl}/sessions/${sidTimeoutOk}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidTimeoutOk }),
+    });
+    deleteBehavior = 'ok';
+    assert.equal(delTimeoutOk.status, 200, 'P1-02: real CliBridge 504 with verified absence must complete deletion');
+    assert.equal(listCallCount > listBefore504, true, 'P1-02: 504 must trigger verification session/list');
+    assert.equal(attachments.get(attTimeout.attachmentId), undefined, 'P1-02: verified timeout deletion must revoke attachments');
+    assert.equal(metaStore.get(sidTimeoutOk), null, 'P1-02: verified timeout deletion must clear metadata');
+    assert.equal(sub.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidTimeoutOk), true);
+
+    // --- 上轮 P1-02 (2): Paginated session/list with target on page 2 fails closed (no premature cleanup) ---
+    await mgr.loadOrGetSession(sidPaged, trustedDir, false);
+    await mgr.updateSessionMeta(sidPaged, { title: 'Paged Keep Me', pinned: true });
+    const attPaged = attachments.saveTextSync('paged-data', 'p.txt', 'text/plain', {
+      workspacePath: trustedDir,
+      sessionId: sidPaged,
+    });
+    assert.ok(attPaged);
+    deleteBehavior = 'cli-timeout-kept';
+    pagedListMode = 'two-page-present';
+    sub.msgs.length = 0;
+    const delPaged = await fetch(`${baseUrl}/sessions/${sidPaged}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidPaged }),
+    });
+    pagedListMode = 'none';
+    deleteBehavior = 'ok';
+    assert.equal(delPaged.status, 504, 'P1-02: target on page 2 must NOT be misclassified as deleted');
+    assert.notEqual(attachments.get(attPaged.attachmentId), undefined, 'P1-02: attachments must stay intact');
+    assert.equal(metaStore.get(sidPaged)?.title, 'Paged Keep Me', 'P1-02: metadata must stay intact');
+    assert.equal(sub.msgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidPaged), false);
+    assert.equal(
+      (await mgr.listSessions(trustedDir, false)).some((s) => s.sessionId === sidPaged),
+      true,
+      'P1-02: target must not be tombstoned when still present on page 2'
+    );
+
+    // --- 上轮 P1-02 (3): Cyclic nextCursor fails closed ---
+    await mgr.loadOrGetSession(sidCyclic, trustedDir, false);
+    deleteBehavior = 'cli-timeout-kept';
+    pagedListMode = 'cyclic-cursor';
+    const delCyclic = await fetch(`${baseUrl}/sessions/${sidCyclic}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidCyclic }),
+    });
+    pagedListMode = 'none';
+    deleteBehavior = 'ok';
+    assert.equal(delCyclic.status, 504, 'P1-02: cyclic nextCursor must fail closed');
+    assert.equal((await mgr.listSessions(trustedDir, false)).some((s) => s.sessionId === sidCyclic), true);
+
+    // --- 本轮 P1-01: setMode & setConfigOption rejected during paused CLI delete (no session/load), then recover after 502 ---
+    await mgr.loadOrGetSession(sidMutex, trustedDir, false);
+    const loadsBeforeMutexDel = loadAttemptCounts.get(sidMutex) ?? 0;
+    setModeCalls = 0;
+    setConfigCalls = 0;
+    deleteBehavior = 'pause-then-502';
+    const deletePausedReady = new Promise<void>((resolve) => {
+      onDeletePaused = resolve;
+    });
+    const delMutex502Promise = fetch(`${baseUrl}/sessions/${sidMutex}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidMutex }),
+    });
+    await deletePausedReady;
+    onDeletePaused = null;
+
+    // While CLI delete is paused (after ACP close), both HTTP POST /mode and WS setConfigOption MUST reject with 409 without loading ACP
+    const modeDuringDel = await fetch(`${baseUrl}/sessions/${sidMutex}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    assert.equal(modeDuringDel.status, 409, '本轮 P1-01: POST /mode during deletion must fail with 409');
+    await assert.rejects(
+      () => mgr.setConfigOption(sidMutex, 'model', 'm2'),
+      (err: unknown) => err instanceof SessionOperationError && err.statusCode === 409,
+      '本轮 P1-01: setConfigOption during deletion must fail with 409'
+    );
+    assert.equal(
+      loadAttemptCounts.get(sidMutex),
+      loadsBeforeMutexDel,
+      '本轮 P1-01: mode/config during deletion must NOT trigger session/load'
+    );
+    assert.equal(setModeCalls, 0);
+    assert.equal(setConfigCalls, 0);
+
+    // Release CLI delete with explicit 502 failure -> session recovers cleanly for mode & config operations
+    (releasePausedDelete as (() => void) | null)?.();
+    releasePausedDelete = null;
+    deleteBehavior = 'ok';
+    const delMutex502 = await delMutex502Promise;
+    assert.equal(delMutex502.status, 502);
+
+    const modeAfterFail = await fetch(`${baseUrl}/sessions/${sidMutex}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    assert.equal(modeAfterFail.status, 200, '本轮 P1-01: POST /mode must recover after failed delete');
+    await mgr.setConfigOption(sidMutex, 'model', 'm2');
+    assert.equal(setModeCalls, 1);
+    assert.equal(setConfigCalls, 1);
+
+    // Confirmed deletion -> subsequent mode/config fail with 404 and ZERO extra loads
+    const delMutexOk = await fetch(`${baseUrl}/sessions/${sidMutex}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidMutex }),
+    });
+    assert.equal(delMutexOk.status, 200);
+    const loadsAfterMutexDel = loadAttemptCounts.get(sidMutex) ?? 0;
+    const modeAfterDel = await fetch(`${baseUrl}/sessions/${sidMutex}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'default' }),
+    });
+    assert.equal(modeAfterDel.status, 404);
+    assert.equal(loadAttemptCounts.get(sidMutex), loadsAfterMutexDel);
+
+    // --- 上轮 P2-01 (server): live ACP session_info_update bumps metaVersion & resists older in-flight session/list ---
+    await mgr.loadOrGetSession(sidTitle, trustedDir, false);
+    await mgr.subscribe(sub.ws, sidTitle, true);
+    const pinMeta = await mgr.updateSessionMeta(sidTitle, { pinned: true });
+    const pinVer = pinMeta.metaVersion ?? 0;
+
+    // Pause an older session/list carrying "Initial List Title"
+    pauseListOnce = true;
+    const staleListPromise = mgr.listSessions(trustedDir, false);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Push live ACP auto-title update while old session/list is in flight
+    sub.msgs.length = 0;
+    acp.emit('notification', {
+      method: 'session/update',
+      params: {
+        sessionId: sidTitle,
+        update: { sessionUpdate: 'session_info_update', title: 'Live Auto Title' },
+      },
+    });
+    const deltaMsg = sub.msgs.find(
+      (m) => m.type === 'session_delta' && m.sessionId === sidTitle && m.patch.kind === 'metadata_update'
+    );
+    const metaEvent = sub.msgs.find(
+      (m) => m.type === 'session_meta_updated' && m.sessionId === sidTitle
+    );
+    assert.ok(deltaMsg && deltaMsg.type === 'session_delta' && deltaMsg.patch.kind === 'metadata_update');
+    assert.equal(deltaMsg.patch.title, 'Live Auto Title');
+    assert.equal(typeof deltaMsg.patch.metaVersion, 'number');
+    assert.ok((deltaMsg.patch.metaVersion ?? 0) > pinVer, 'P2-01: live auto-title must advance metaVersion');
+    assert.ok(metaEvent && metaEvent.type === 'session_meta_updated');
+    assert.equal(metaEvent.title, 'Live Auto Title');
+    assert.equal(metaEvent.pinned, true, 'P2-01: auto-title broadcast must preserve live pinned flag');
+    assert.equal(metaEvent.metaVersion, deltaMsg.patch.metaVersion);
+
+    // Release the older in-flight session/list -> MUST NOT rewind knownTitles or summary back to "Initial List Title"
+    (releasePausedList as (() => void) | null)?.();
+    releasePausedList = null;
+    const staleListRes = await staleListPromise;
+    const titleItemAfterStale = staleListRes.find((s) => s.sessionId === sidTitle);
+    assert.equal(
+      titleItemAfterStale?.title,
+      'Live Auto Title',
+      'P2-01: in-flight older session/list must not rewind newer live auto-title'
+    );
+
+    // Setting and clearing customTitle must restore "Live Auto Title", NOT "Initial List Title"
+    await mgr.updateSessionMeta(sidTitle, { title: 'Temp Custom' });
+    const restoredMeta = await mgr.updateSessionMeta(sidTitle, { title: null });
+    assert.equal(restoredMeta.title, 'Live Auto Title', 'P2-01: clearing custom title must restore live auto-title');
+
+    // A NEWER session/list started AFTER the live update MUST still reflect external CLI /rename
+    acpSessions.get(sidTitle)!.title = 'External CLI Renamed';
+    const freshListRes = await mgr.listSessions(trustedDir, false);
+    const titleItemAfterFresh = freshListRes.find((s) => s.sessionId === sidTitle);
+    assert.equal(
+      titleItemAfterFresh?.title,
+      'External CLI Renamed',
+      'P2-01: newer session/list must pick up external CLI rename'
+    );
+  } finally {
+    (releasePausedList as (() => void) | null)?.();
+    (releasePausedDelete as (() => void) | null)?.();
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_03: strict close error classification (-32603), whitespace cursor/ID fail-closed, and close-seq guard on queued mode/config', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-03-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  const extraDir = path.join(tmpDir, 'ws-extra');
+  await fs.mkdir(trustedDir, { recursive: true });
+  await fs.mkdir(extraDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir, extraDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-03-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const dirsStore = new SessionDirsStore({ filePath: path.join(tmpDir, 'session-dirs.json') });
+  const attachments = new AttachmentStore();
+
+  const sidWsErr = '20261229-2001-4001-8001-000000000001';
+  const sidStateErr = '20261229-2002-4002-8002-000000000002';
+  const sidPlainErr = '20261229-2003-4003-8003-000000000003';
+  const sidBlankCursor = '20261229-2004-4004-8004-000000000004';
+  const sidBlankId = '20261229-2005-4005-8005-000000000005';
+  const sidPaddedId = '20261229-2006-4006-8006-000000000006';
+  const sidVerbatimCur = '20261229-2007-4007-8007-000000000007';
+  const sidQueueRace = '20261229-2008-4008-8008-000000000008';
+  const sidOther = '20261229-2099-4099-8099-000000000099';
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  for (const [sid, title] of [
+    [sidWsErr, 'WS Err Target'],
+    [sidStateErr, 'State Err Target'],
+    [sidPlainErr, 'Plain Err Target'],
+    [sidBlankCursor, 'Blank Cursor Target'],
+    [sidBlankId, 'Blank ID Target'],
+    [sidPaddedId, 'Padded ID Target'],
+    [sidVerbatimCur, 'Verbatim Cursor Target'],
+    [sidQueueRace, 'Queue Race Target'],
+    [sidOther, 'Other Session'],
+  ]) {
+    acpSessions.set(sid, { sessionId: sid, cwd: trustedDir, title, updatedAt: '2026-12-29T00:00:00Z' });
+  }
+
+  const closeErrorsBySid = new Map<string, string[]>();
+  let listMode: 'normal' | 'blank-cursor' | 'blank-id' | 'padded-target-id' | 'verbatim-cursor' = 'normal';
+  let paddedTargetId = '';
+  const receivedCursors: Array<string | undefined> = [];
+  let pauseResumeOnce = false;
+  let releasePausedResume: (() => void) | null = null;
+  let onResumePaused: (() => void) | null = null;
+  let setModeCalls = 0;
+  let setConfigCalls = 0;
+
+  class MockAcpR3 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        const cur = typeof params.cursor === 'string' ? params.cursor : undefined;
+        receivedCursors.push(cur);
+        if (listMode === 'blank-cursor') {
+          return {
+            sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+            nextCursor: '   ',
+          };
+        }
+        if (listMode === 'blank-id') {
+          return {
+            sessions: [{ sessionId: '   ', cwd: trustedDir, title: 'Blank', updatedAt: '2026-12-29T00:00:00Z' }],
+          };
+        }
+        if (listMode === 'padded-target-id') {
+          return {
+            sessions: [
+              { sessionId: ` ${paddedTargetId} `, cwd: trustedDir, title: 'Padded', updatedAt: '2026-12-29T00:00:00Z' },
+            ],
+          };
+        }
+        if (listMode === 'verbatim-cursor') {
+          if (cur === undefined) {
+            return {
+              sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+              nextCursor: ' cursor-p2 ',
+            };
+          }
+          if (cur === ' cursor-p2 ') {
+            return {
+              sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+              nextCursor: null,
+            };
+          }
+          throw new Error(`Unexpected trimmed/altered cursor: ${JSON.stringify(cur)}`);
+        }
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              name: 'Model',
+              currentValue: 'm1',
+              options: [
+                { value: 'm1', name: 'Model 1' },
+                { value: 'm2', name: 'Model 2' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/resume') {
+        if (pauseResumeOnce) {
+          pauseResumeOnce = false;
+          await new Promise<void>((resolve) => {
+            releasePausedResume = resolve;
+            onResumePaused?.();
+          });
+        }
+        return {
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              name: 'Model',
+              currentValue: 'm1',
+              options: [
+                { value: 'm1', name: 'Model 1' },
+                { value: 'm2', name: 'Model 2' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        const queue = closeErrorsBySid.get(sid);
+        if (queue && queue.length > 0) {
+          throw new Error(queue.shift()!);
+        }
+        return {};
+      }
+      if (method === 'session/set_mode') {
+        setModeCalls += 1;
+        return {};
+      }
+      if (method === 'session/set_config_option') {
+        setConfigCalls += 1;
+        return {
+          configOptions: [
+            {
+              id: 'model',
+              category: 'model',
+              name: 'Model',
+              currentValue: String(params.value || 'm2'),
+              options: [
+                { value: 'm1', name: 'Model 1' },
+                { value: 'm2', name: 'Model 2' },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR3();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  let cliTimeoutMode: 'none' | 'timeout-kept' | 'timeout-removed' = 'none';
+
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      if (cliTimeoutMode === 'timeout-kept' || cliTimeoutMode === 'timeout-removed') {
+        if (cliTimeoutMode === 'timeout-removed') {
+          acpSessions.delete(sid);
+        }
+        const err = new Error('Command timed out') as Error & { killed?: boolean };
+        err.killed = true;
+        throw err;
+      }
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    sessionDirs: dirsStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-03',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-03',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    // --- 第 01 轮 P1-01: -32603 Internal error / partial-prefix text must NEVER be treated as unloaded ---
+    for (const [sid, errMsg, label] of [
+      [sidWsErr, 'ACP session/close error (-32603): Internal error: workspace not loaded', '-32603 workspace not loaded'],
+      [sidStateErr, 'ACP session/close error (-32603): Unknown session state', '-32603 Unknown session state'],
+      [sidPlainErr, 'Unknown session state', 'plain Unknown session state'],
+    ] as const) {
+      await mgr.loadOrGetSession(sid, trustedDir, false);
+      await mgr.updateSessionMeta(sid, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'k.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sid });
+      assert.ok(att);
+      closeErrorsBySid.set(sid, [errMsg]);
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sid}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sid }),
+      });
+      assert.equal(res.status, 503, `P1-01 (${label}): must abort with 503`);
+      assert.equal(cliDeleteCalls.includes(sid), false, `P1-01 (${label}): must NOT call CLI delete`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined, `P1-01 (${label}): attachments must stay intact`);
+      assert.equal(metaStore.get(sid)?.title, `Keep ${label}`, `P1-01 (${label}): metadata must stay intact`);
+      assert.equal(
+        wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sid),
+        false,
+        `P1-01 (${label}): must NOT broadcast session_deleted`
+      );
+    }
+
+    // --- 第 01 轮 P1-02: whitespace-only nextCursor, whitespace-only sessionId, and padded target sessionId fail closed ---
+    for (const [sid, mode, label] of [
+      [sidBlankCursor, 'blank-cursor', 'whitespace-only nextCursor'],
+      [sidBlankId, 'blank-id', 'whitespace-only sessionId'],
+      [sidPaddedId, 'padded-target-id', 'padded target sessionId'],
+    ] as const) {
+      await mgr.loadOrGetSession(sid, trustedDir, false);
+      await mgr.updateSessionMeta(sid, { title: `Preserve ${label}`, pinned: true });
+      const att = attachments.saveTextSync('preserve', 'p.txt', 'text/plain', {
+        workspacePath: trustedDir,
+        sessionId: sid,
+      });
+      assert.ok(att);
+      cliTimeoutMode = 'timeout-kept';
+      listMode = mode;
+      paddedTargetId = sid;
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sid}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sid }),
+      });
+      listMode = 'normal';
+      cliTimeoutMode = 'none';
+
+      assert.equal(res.status, 504, `P1-02 (${label}): must fail closed with 504`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined, `P1-02 (${label}): attachment must stay intact`);
+      assert.equal(metaStore.get(sid)?.title, `Preserve ${label}`, `P1-02 (${label}): metadata must stay intact`);
+      assert.equal(
+        wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sid),
+        false,
+        `P1-02 (${label}): must NOT broadcast session_deleted`
+      );
+    }
+
+    // Contrast: valid cursor with spaces is forwarded verbatim without trimming
+    await mgr.loadOrGetSession(sidVerbatimCur, trustedDir, false);
+    receivedCursors.length = 0;
+    cliTimeoutMode = 'timeout-removed';
+    listMode = 'verbatim-cursor';
+    const resVerbatim = await fetch(`${baseUrl}/sessions/${sidVerbatimCur}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidVerbatimCur }),
+    });
+    listMode = 'normal';
+    cliTimeoutMode = 'none';
+    assert.equal(resVerbatim.status, 200, 'P1-02: valid verbatim cursor pagination should confirm deletion');
+    assert.deepEqual(receivedCursors, [undefined, ' cursor-p2 '], 'P1-02: cursor must be forwarded verbatim');
+
+    // --- 本轮 P2-01: mode/config queued before normal closeSession must reject 409 & not mutate reopened session ---
+    await mgr.loadOrGetSession(sidQueueRace, trustedDir, false);
+    setModeCalls = 0;
+    setConfigCalls = 0;
+    pauseResumeOnce = true;
+    const resumePausedReady = new Promise<void>((resolve) => {
+      onResumePaused = resolve;
+    });
+    const putDirsPromise = fetch(`${baseUrl}/sessions/${sidQueueRace}/directories`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ additionalDirectories: [extraDir] }),
+    });
+    await resumePausedReady;
+    onResumePaused = null;
+
+    // Enqueue BOTH POST /mode and WS setConfigOption while PUT holds sessionControlChains
+    const queuedModePromise = fetch(`${baseUrl}/sessions/${sidQueueRace}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    const queuedConfigPromise = mgr.setConfigOption(sidQueueRace, 'model', 'm2').then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, err })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Normal close via DELETE /sessions/:id, then reopen the SAME sessionId via GET
+    const closeRes = await fetch(`${baseUrl}/sessions/${sidQueueRace}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(closeRes.status, 200);
+
+    const reopenRes = await fetch(`${baseUrl}/sessions/${sidQueueRace}`, {
+      method: 'GET',
+      headers: authHeaders,
+    });
+    assert.equal(reopenRes.status, 200);
+    const reopenedSnap = (await reopenRes.json()) as {
+      modes?: { currentModeId: string };
+      configOptions?: Array<{ id: string; currentValue: string }>;
+    };
+    assert.equal(reopenedSnap.modes?.currentModeId, 'default');
+    assert.equal(reopenedSnap.configOptions?.find((o) => o.id === 'model')?.currentValue, 'm1');
+
+    // Release the old PUT -> old PUT, queued POST /mode, and queued setConfigOption MUST ALL fail with 409!
+    (releasePausedResume as (() => void) | null)?.();
+    releasePausedResume = null;
+
+    const putDirsRes = await putDirsPromise;
+    assert.equal(putDirsRes.status, 409, 'P2-01: old PUT /directories must return 409');
+    const queuedModeRes = await queuedModePromise;
+    assert.equal(queuedModeRes.status, 409, 'P2-01: mode queued before closeSession must return 409');
+    const queuedConfigRes = await queuedConfigPromise;
+    assert.equal(queuedConfigRes.ok, false, 'P2-01: config queued before closeSession must reject');
+    assert.ok(
+      queuedConfigRes.err instanceof SessionOperationError && queuedConfigRes.err.statusCode === 409,
+      'P2-01: queued setConfigOption must fail with 409'
+    );
+    assert.equal(setModeCalls, 0, 'P2-01: stale queued mode must NOT send session/set_mode');
+    assert.equal(setConfigCalls, 0, 'P2-01: stale queued config must NOT send session/set_config_option');
+
+    // Verify reopened session kept default mode & m1 model (and sessionPreferredConfig was not polluted)
+    const snapAfterDrain = mgr.getCachedSnapshot(sidQueueRace);
+    assert.equal(snapAfterDrain?.modes?.currentModeId, 'default');
+    assert.equal(snapAfterDrain?.configOptions.find((o) => o.id === 'model')?.currentValue, 'm1');
+
+    // Fresh mode & config updates AFTER reopen MUST succeed normally
+    const freshModeRes = await fetch(`${baseUrl}/sessions/${sidQueueRace}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    assert.equal(freshModeRes.status, 200, 'P2-01: fresh POST /mode after reopen must succeed');
+    await mgr.setConfigOption(sidQueueRace, 'model', 'm2');
+    assert.equal(setModeCalls, 1);
+    assert.equal(setConfigCalls, 1);
+    const snapAfterFresh = mgr.getCachedSnapshot(sidQueueRace);
+    assert.equal(snapAfterFresh?.modes?.currentModeId, 'plan');
+    assert.equal(snapAfterFresh?.configOptions.find((o) => o.id === 'model')?.currentValue, 'm2');
+  } finally {
+    (releasePausedResume as (() => void) | null)?.();
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_04: force-reload mode broadcast guard, AcpClient structured -32002 conflicts, and empty-string nextCursor pagination', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { AcpClient } = await import('../server/acp-client.js');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-04-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-04-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  // Helper that parses a raw JSON-RPC error payload through the REAL AcpClient.handleLine implementation
+  const { AcpRpcError } = await import('../server/acp-client.js');
+  const parseThroughRealAcpClient = async (method: string, rpcError: Record<string, unknown>): Promise<Error> => {
+    const client = new AcpClient({ agyBin: 'agy' });
+    const fakeStdin = {
+      writable: true,
+      write: (chunk: string) => {
+        const parsed = JSON.parse(chunk.trim()) as { id: number };
+        queueMicrotask(() => {
+          (client as unknown as { handleStdoutLine: (line: string) => void }).handleStdoutLine(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, error: rpcError })
+          );
+        });
+        return true;
+      },
+    };
+    (client as unknown as { proc: unknown; connected: boolean }).proc = { stdin: fakeStdin, killed: false };
+    (client as unknown as { connected: boolean }).connected = true;
+    try {
+      await client.request(method, { sessionId: 'sample-session' }, 5_000);
+      throw new Error('Expected AcpClient.request to reject');
+    } catch (err) {
+      assert.ok(err instanceof AcpRpcError, `Expected AcpRpcError from AcpClient, got ${String(err)}`);
+      return err;
+    }
+  };
+
+  const sidReloadMode = '20261229-3001-4001-8001-000000000001';
+  const sidBusyOther = '20261229-3002-4002-8002-000000000002';
+  const sidAltData = '20261229-3003-4003-8003-000000000003';
+  const sidUriData = '20261229-3004-4004-8004-000000000004';
+  const sidAltText = '20261229-3005-4005-8005-000000000005';
+  const sidPlain32002 = '20261229-3006-4006-8006-000000000006';
+  const sidMatchData = '20261229-3007-4007-8007-000000000007';
+  const sidMatchText = '20261229-3008-4008-8008-000000000008';
+  const sidEmptyCurPresent = '20261229-3009-4009-8009-000000000009';
+  const sidEmptyCurRepeat = '20261229-3010-4010-8010-000000000010';
+  const sidEmptyCurReject = '20261229-3011-4011-8011-000000000011';
+  const sidEmptyCurAbsent = '20261229-3012-4012-8012-000000000012';
+  const sidOther = '20261229-3099-4099-8099-000000000099';
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  for (const sid of [
+    sidReloadMode,
+    sidBusyOther,
+    sidAltData,
+    sidUriData,
+    sidAltText,
+    sidPlain32002,
+    sidMatchData,
+    sidMatchText,
+    sidEmptyCurPresent,
+    sidEmptyCurRepeat,
+    sidEmptyCurReject,
+    sidEmptyCurAbsent,
+    sidOther,
+  ]) {
+    acpSessions.set(sid, { sessionId: sid, cwd: trustedDir, title: `Title ${sid.slice(-4)}`, updatedAt: '2026-12-29T00:00:00Z' });
+  }
+
+  let pauseSetModeOnce = false;
+  let releasePausedSetMode: (() => void) | null = null;
+  let onSetModePaused: (() => void) | null = null;
+  const closeRpcErrBySid = new Map<string, Record<string, unknown>>();
+  let emptyCursorMode: 'none' | 'present-page2' | 'repeat-empty' | 'reject-page2' | 'absent-page2' = 'none';
+  let emptyCursorTargetSid = '';
+  const receivedCursors: Array<string | undefined> = [];
+
+  class MockAcpR4 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        const cur = typeof params.cursor === 'string' ? params.cursor : undefined;
+        receivedCursors.push(cur);
+        if (emptyCursorMode !== 'none') {
+          if (cur === undefined) {
+            return {
+              sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+              nextCursor: '',
+            };
+          }
+          if (cur === '') {
+            if (emptyCursorMode === 'present-page2') {
+              return {
+                sessions: [{ sessionId: emptyCursorTargetSid, cwd: trustedDir, title: 'Found on P2', updatedAt: '2026-12-29T00:00:00Z' }],
+                nextCursor: null,
+              };
+            }
+            if (emptyCursorMode === 'repeat-empty') {
+              return {
+                sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+                nextCursor: '',
+              };
+            }
+            if (emptyCursorMode === 'reject-page2') {
+              throw new Error('ACP session/list error (-32602): Invalid cursor');
+            }
+            if (emptyCursorMode === 'absent-page2') {
+              return {
+                sessions: [{ sessionId: sidOther, cwd: trustedDir, title: 'Other', updatedAt: '2026-12-29T00:00:00Z' }],
+                nextCursor: null,
+              };
+            }
+          }
+        }
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'plan', name: 'Plan' },
+            ],
+          },
+          configOptions: [],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        const rpcErr = closeRpcErrBySid.get(sid);
+        if (rpcErr) {
+          throw await parseThroughRealAcpClient('session/close', rpcErr);
+        }
+        return {};
+      }
+      if (method === 'session/set_mode') {
+        if (pauseSetModeOnce) {
+          pauseSetModeOnce = false;
+          await new Promise<void>((resolve) => {
+            releasePausedSetMode = resolve;
+            onSetModePaused?.();
+          });
+        }
+        return {};
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR4();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  let cliTimeoutMode: 'none' | 'timeout-kept' | 'timeout-removed' = 'none';
+
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      if (cliTimeoutMode === 'timeout-kept' || cliTimeoutMode === 'timeout-removed') {
+        if (cliTimeoutMode === 'timeout-removed') acpSessions.delete(sid);
+        const err = new Error('Command timed out') as Error & { killed?: boolean };
+        err.killed = true;
+        throw err;
+      }
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-04',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-04',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    // --- 第 03 轮 P2-01: Force reload with preserved subscribers while POST /mode RPC is in flight ---
+    await mgr.loadOrGetSession(sidBusyOther, trustedDir, false);
+    const busyState = (mgr as unknown as { sessions: Map<string, { isRunning: boolean }> }).sessions.get(sidBusyOther);
+    assert.ok(busyState);
+    busyState.isRunning = true;
+
+    await mgr.loadOrGetSession(sidReloadMode, trustedDir, false);
+    await mgr.subscribe(fakeWs, sidReloadMode, true);
+
+    pauseSetModeOnce = true;
+    const setModePausedReady = new Promise<void>((resolve) => {
+      onSetModePaused = resolve;
+    });
+    const staleModePromise = fetch(`${baseUrl}/sessions/${sidReloadMode}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    await setModePausedReady;
+    onSetModePaused = null;
+
+    // Force reload while session/set_mode is paused -> preserves subscriber & returns default mode
+    wsMsgs.length = 0;
+    const reloadRes = await fetch(`${baseUrl}/sessions/${sidReloadMode}?reload=1`, {
+      method: 'GET',
+      headers: authHeaders,
+    });
+    assert.equal(reloadRes.status, 200);
+    const reloadedSnap = (await reloadRes.json()) as { modes?: { currentModeId: string } };
+    assert.equal(reloadedSnap.modes?.currentModeId, 'default');
+    assert.equal(
+      wsMsgs.some((m) => m.type === 'session_snapshot' && m.snapshot.sessionId === sidReloadMode && m.snapshot.modes?.currentModeId === 'default'),
+      true,
+      'P2-01: reload should push fresh default snapshot to preserved subscriber'
+    );
+
+    // Release old set_mode RPC -> POST returns 409 AND subscriber receives ZERO stale plan broadcast!
+    wsMsgs.length = 0;
+    (releasePausedSetMode as (() => void) | null)?.();
+    releasePausedSetMode = null;
+    const staleModeRes = await staleModePromise;
+    assert.equal(staleModeRes.status, 409, 'P2-01: pre-reload POST /mode must return 409');
+    assert.equal(
+      wsMsgs.some(
+        (m) => m.type === 'session_delta' && m.sessionId === sidReloadMode && m.patch.kind === 'metadata_update' && m.patch.modes
+      ),
+      false,
+      'P2-01: 409 pre-reload POST /mode must NOT broadcast stale plan mode to subscriber'
+    );
+    assert.equal(mgr.getCachedSnapshot(sidReloadMode)?.modes?.currentModeId, 'default');
+
+    // Fresh POST /mode after reload succeeds and broadcasts plan normally
+    const freshModeRes = await fetch(`${baseUrl}/sessions/${sidReloadMode}/mode`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ modeId: 'plan' }),
+    });
+    assert.equal(freshModeRes.status, 200);
+    assert.equal(
+      wsMsgs.some(
+        (m) =>
+          m.type === 'session_delta' &&
+          m.sessionId === sidReloadMode &&
+          m.patch.kind === 'metadata_update' &&
+          m.patch.modes?.currentModeId === 'plan'
+      ),
+      true,
+      'P2-01: fresh POST /mode after reload must broadcast plan to preserved subscriber'
+    );
+    busyState.isRunning = false;
+
+    // --- 第 01 轮 P1-01: Real AcpClient -32002 with conflicting data.sessionId / data.uri / message ID -> 503 ---
+    for (const [sid, rpcErr, label] of [
+      [sidAltData, { code: -32002, message: 'Resource not found', data: { sessionId: 'sample-alt' } }, 'data.sessionId conflict'],
+      [sidUriData, { code: -32002, message: 'Resource not found', data: { uri: 'file:///fake/checkpoint.json' } }, 'data.uri resource'],
+      [sidAltText, { code: -32002, message: 'Session not found: sample-alt' }, 'message sessionId conflict'],
+    ] as const) {
+      await mgr.loadOrGetSession(sid, trustedDir, false);
+      await mgr.updateSessionMeta(sid, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'k.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sid });
+      assert.ok(att);
+      closeRpcErrBySid.set(sid, rpcErr);
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sid}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sid }),
+      });
+      assert.equal(res.status, 503, `P1-01 (${label}): must abort with 503`);
+      assert.equal(cliDeleteCalls.includes(sid), false, `P1-01 (${label}): must NOT call CLI delete`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined, `P1-01 (${label}): attachment must remain`);
+      assert.equal(metaStore.get(sid)?.title, `Keep ${label}`, `P1-01 (${label}): metadata must remain`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sid), false);
+    }
+
+    // Positive controls: plain -32002, matching data.sessionId, and matching message sessionId all proceed to delete
+    for (const [sid, rpcErr, label] of [
+      [sidPlain32002, { code: -32002, message: 'Resource not found' }, 'plain -32002'],
+      [sidMatchData, { code: -32002, message: 'Resource not found', data: { sessionId: sidMatchData } }, 'matching data.sessionId'],
+      [sidMatchText, { code: -32002, message: `Session not found: ${sidMatchText}` }, 'matching message sessionId'],
+    ] as const) {
+      await mgr.loadOrGetSession(sid, trustedDir, false);
+      closeRpcErrBySid.set(sid, rpcErr);
+      const res = await fetch(`${baseUrl}/sessions/${sid}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sid }),
+      });
+      assert.equal(res.status, 200, `P1-01 (${label}): valid -32002 should proceed to delete`);
+      assert.equal(cliDeleteCalls.includes(sid), true);
+    }
+
+    // --- 第 01 轮 P1-02: Explicit nextCursor: "" must be forwarded as opaque cursor (never treated as end-of-list) ---
+    for (const [sid, mode, label] of [
+      [sidEmptyCurPresent, 'present-page2', 'target present behind empty-string cursor'],
+      [sidEmptyCurRepeat, 'repeat-empty', 'repeated empty-string cursor cycle'],
+      [sidEmptyCurReject, 'reject-page2', 'empty-string cursor rejected on page 2'],
+    ] as const) {
+      await mgr.loadOrGetSession(sid, trustedDir, false);
+      await mgr.updateSessionMeta(sid, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'e.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sid });
+      assert.ok(att);
+      receivedCursors.length = 0;
+      emptyCursorMode = mode;
+      emptyCursorTargetSid = sid;
+      cliTimeoutMode = 'timeout-kept';
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sid}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sid }),
+      });
+      emptyCursorMode = 'none';
+      cliTimeoutMode = 'none';
+
+      assert.equal(res.status, 504, `P1-02 (${label}): must fail closed with 504`);
+      assert.deepEqual(receivedCursors, [undefined, ''], `P1-02 (${label}): must forward "" cursor to page 2`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined);
+      assert.equal(metaStore.get(sid)?.title, `Keep ${label}`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sid), false);
+    }
+
+    // Positive control: empty-string cursor followed by page 2 ending in nextCursor: null with target absent -> 200
+    await mgr.loadOrGetSession(sidEmptyCurAbsent, trustedDir, false);
+    receivedCursors.length = 0;
+    emptyCursorMode = 'absent-page2';
+    emptyCursorTargetSid = sidEmptyCurAbsent;
+    cliTimeoutMode = 'timeout-removed';
+    const resAbsent = await fetch(`${baseUrl}/sessions/${sidEmptyCurAbsent}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidEmptyCurAbsent }),
+    });
+    emptyCursorMode = 'none';
+    cliTimeoutMode = 'none';
+    assert.equal(resAbsent.status, 200, 'P1-02: clean 2-page scan via "" cursor ending in null must confirm deletion');
+    assert.deepEqual(receivedCursors, [undefined, '']);
+  } finally {
+    (releasePausedSetMode as (() => void) | null)?.();
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_05: quoted session ID conflicts, "Session is not loaded" auxiliary verb, and malformed close RPC errors', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { AcpClient, AcpRpcError } = await import('../server/acp-client.js');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-05-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-05-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  const parseThroughRealAcpClient = async (method: string, rawError: unknown): Promise<Error> => {
+    const client = new AcpClient({ agyBin: 'agy' });
+    const fakeStdin = {
+      writable: true,
+      write: (chunk: string) => {
+        const parsed = JSON.parse(chunk.trim()) as { id: number };
+        queueMicrotask(() => {
+          (client as unknown as { handleStdoutLine: (line: string) => void }).handleStdoutLine(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, error: rawError })
+          );
+        });
+        return true;
+      },
+    };
+    (client as unknown as { proc: unknown; connected: boolean }).proc = { stdin: fakeStdin, killed: false };
+    (client as unknown as { connected: boolean }).connected = true;
+    try {
+      await client.request(method, { sessionId: 'target' }, 5_000);
+      throw new Error('Expected AcpClient.request to reject');
+    } catch (err) {
+      assert.ok(err instanceof AcpRpcError, `Expected AcpRpcError from AcpClient, got ${String(err)}`);
+      return err;
+    }
+  };
+
+  // Direct parser type-validation checks for malformed JSON-RPC error objects
+  const malformedObjMsg = await parseThroughRealAcpClient('session/close', {
+    code: -32002,
+    message: { text: 'Resource not found' },
+    data: { sessionId: '11111111-1111-4111-8111-111111111111' },
+  });
+  assert.ok(malformedObjMsg instanceof AcpRpcError);
+  assert.equal(malformedObjMsg.malformed, true);
+  assert.equal(typeof malformedObjMsg.rpcMessage, 'string');
+
+  const malformedStrCode = await parseThroughRealAcpClient('session/close', {
+    code: '-32002',
+    message: 'Resource not found',
+  });
+  assert.ok(malformedStrCode instanceof AcpRpcError);
+  assert.equal(malformedStrCode.malformed, true);
+  assert.equal(malformedStrCode.code, undefined);
+
+  const malformedPrimitiveErr = await parseThroughRealAcpClient('session/close', 'boom');
+  assert.ok(malformedPrimitiveErr instanceof AcpRpcError);
+  assert.equal(malformedPrimitiveErr.malformed, true);
+
+  const otherUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const makeUuid = (idx: number) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(idx).padStart(12, '0')}`;
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  const registerSession = (sid: string) => {
+    acpSessions.set(sid, {
+      sessionId: sid,
+      cwd: trustedDir,
+      title: `Session ${sid.slice(-4)}`,
+      updatedAt: '2026-12-29T00:00:00Z',
+    });
+  };
+
+  const closeQueueBySid = new Map<string, Array<unknown>>();
+  const closeCountBySid = new Map<string, number>();
+
+  class MockAcpR5 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+          configOptions: [],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        closeCountBySid.set(sid, (closeCountBySid.get(sid) ?? 0) + 1);
+        const queue = closeQueueBySid.get(sid);
+        if (queue && queue.length > 0) {
+          const next = queue.length > 1 ? queue.shift() : queue[0];
+          if (next !== 'OK') {
+            throw await parseThroughRealAcpClient('session/close', next);
+          }
+        }
+        return {};
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR5();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  // Use default maxIdleSessions (15) so loading 16 sessions triggers default idle eviction
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-05',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-05',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  try {
+    let nextIdx = 1;
+
+    // --- 第 01 轮 P1-01: Conflicting UUID B with quotes, bare form, and trailing periods -> ALWAYS 503 ---
+    const conflictMessages: Array<[string, string]> = [
+      [`Unknown session ${otherUuid}`, 'bare B'],
+      [`Unknown session "${otherUuid}"`, 'double-quoted B'],
+      [`Unknown session '${otherUuid}'`, 'single-quoted B'],
+      [`Unknown session "${otherUuid}".`, 'double-quoted B with trailing period'],
+      [`Unknown session '${otherUuid}'.`, 'single-quoted B with trailing period'],
+      [`Unknown session ${otherUuid}.`, 'bare B with trailing period'],
+      [`No such session "${otherUuid}"`, 'no such double-quoted B'],
+      [`Session "${otherUuid}" is not loaded`, 'inline double-quoted B'],
+      [`Session not found: "${otherUuid}".`, 'colon double-quoted B with period'],
+      [`Unknown session "${otherUuid}'`, 'mismatched quotes around B'],
+    ];
+    for (const [message, label] of conflictMessages) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'p1.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sidA });
+      assert.ok(att);
+      closeQueueBySid.set(sidA, [{ code: -32002, message }]);
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 503, `P1-01 (${label}): must fail closed with 503`);
+      assert.equal(cliDeleteCalls.includes(sidA), false, `P1-01 (${label}): must NOT call CLI delete`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined, `P1-01 (${label}): attachment must remain`);
+      assert.equal(metaStore.get(sidA)?.title, `Keep ${label}`, `P1-01 (${label}): metadata must remain`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+      // Clean up loaded state via successful close before moving on
+      closeQueueBySid.set(sidA, ['OK']);
+      await mgr.closeSession(sidA);
+    }
+
+    // Positive controls for target UUID A (bare, quoted, trailing period) -> ALWAYS 200
+    const matchingTemplates: Array<[(sid: string) => string, string]> = [
+      [(sid) => `Unknown session ${sid}`, 'bare A'],
+      [(sid) => `Unknown session "${sid}"`, 'double-quoted A'],
+      [(sid) => `Unknown session '${sid}'`, 'single-quoted A'],
+      [(sid) => `Unknown session "${sid}".`, 'double-quoted A with period'],
+      [(sid) => `Unknown session '${sid}'.`, 'single-quoted A with period'],
+      [(sid) => `Unknown session ${sid}.`, 'bare A with period'],
+      [(sid) => `Session "${sid}" is not loaded`, 'inline double-quoted A'],
+    ];
+    for (const [buildMsg, label] of matchingTemplates) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      closeQueueBySid.set(sidA, [{ code: -32002, message: buildMsg(sidA) }]);
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 200, `P1-01 (${label}): matching target UUID A must proceed to delete`);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+
+    // --- 本轮 P2-01: Matching data.sessionId + "Session not loaded" / "Session is not loaded" -> 200 ---
+    for (const [message, label] of [
+      ['Session not loaded', 'without is'],
+      ['Session is not loaded', 'with is'],
+      ['Session is not loaded.', 'with is and trailing period'],
+      ['Close failed: Session is not loaded', 'prefixed with is'],
+      ['Session was not found', 'with was'],
+    ] as const) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      closeQueueBySid.set(sidA, [{ code: -32002, message, data: { sessionId: sidA } }]);
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 200, `P2-01 (${label}): matching data.sessionId with English auxiliary must succeed`);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+
+    // Conflict guard still holds when data.sessionId conflicts or message names B alongside "is"
+    for (const [rpcErrBuilder, label] of [
+      [(_sid: string) => ({ code: -32002, message: 'Session is not loaded', data: { sessionId: otherUuid } }), 'is + conflicting data.sessionId'],
+      [(sid: string) => ({ code: -32002, message: `Session "${otherUuid}" is not loaded`, data: { sessionId: sid } }), 'is + conflicting message UUID B'],
+    ] as const) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `Guard ${label}` });
+      closeQueueBySid.set(sidA, [rpcErrBuilder(sidA)]);
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 503, `P2-01 (${label}): genuine ID conflict must still return 503`);
+      assert.equal(cliDeleteCalls.includes(sidA), false);
+      assert.equal(metaStore.get(sidA)?.title, `Guard ${label}`);
+      closeQueueBySid.set(sidA, ['OK']);
+      await mgr.closeSession(sidA);
+    }
+
+    // --- 本轮 P2-02 (a): Default idle eviction (16 sessions) with malformed object message -> no crash, retry on delete -> 503 ---
+    const evictBatch: string[] = [];
+    for (let i = 0; i < 16; i += 1) {
+      const sid = makeUuid(100 + i);
+      evictBatch.push(sid);
+      registerSession(sid);
+    }
+    const sidEvicted = evictBatch[0];
+    const malformedCloseErr = {
+      code: -32002,
+      message: { text: 'Resource not found' },
+      data: { sessionId: sidEvicted },
+    };
+    closeQueueBySid.set(sidEvicted, [malformedCloseErr, malformedCloseErr]);
+    await mgr.loadOrGetSession(sidEvicted, trustedDir, false);
+    await mgr.updateSessionMeta(sidEvicted, { title: 'Keep Evicted Malformed', pinned: true });
+    const attEvict = attachments.saveTextSync('keep-evict', 'evict.txt', 'text/plain', {
+      workspacePath: trustedDir,
+      sessionId: sidEvicted,
+    });
+    assert.ok(attEvict);
+
+    for (let i = 1; i < 16; i += 1) {
+      await mgr.loadOrGetSession(evictBatch[i], trustedDir, false);
+    }
+    // Wait for background eviction close promise to settle
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(unhandledRejections, [], 'P2-02: idle eviction with malformed close error must NOT cause unhandledRejection');
+    assert.equal(closeCountBySid.get(sidEvicted), 1, 'P2-02: idle eviction should have issued first session/close');
+
+    wsMsgs.length = 0;
+    const delAfterEvict = await fetch(`${baseUrl}/sessions/${sidEvicted}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidEvicted }),
+    });
+    assert.equal(delAfterEvict.status, 503, 'P2-02: delete after malformed eviction close must retry and fail closed with 503');
+    assert.equal(closeCountBySid.get(sidEvicted), 2, 'P2-02: delete must retry session/close because failure flag was persisted');
+    assert.equal(cliDeleteCalls.includes(sidEvicted), false);
+    assert.notEqual(attachments.get(attEvict.attachmentId), undefined);
+    assert.equal(metaStore.get(sidEvicted)?.title, 'Keep Evicted Malformed');
+    assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidEvicted), false);
+
+    // Once ACP returns a valid -32002 on retry, permanent delete succeeds
+    closeQueueBySid.set(sidEvicted, [{ code: -32002, message: 'Session is not loaded', data: { sessionId: sidEvicted } }]);
+    const delAfterEvictRecovered = await fetch(`${baseUrl}/sessions/${sidEvicted}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidEvicted }),
+    });
+    assert.equal(delAfterEvictRecovered.status, 200);
+    assert.equal(closeCountBySid.get(sidEvicted), 3);
+    assert.equal(cliDeleteCalls.includes(sidEvicted), true);
+
+    // --- 本轮 P2-02 (b): Normal closeSession with malformed error must NOT 500 and MUST persist close-failure flag ---
+    const sidNormalClose = makeUuid(200);
+    registerSession(sidNormalClose);
+    await mgr.loadOrGetSession(sidNormalClose, trustedDir, false);
+    await mgr.updateSessionMeta(sidNormalClose, { title: 'Keep After Malformed Close', pinned: true });
+    const malformedForClose = {
+      code: -32002,
+      message: { text: 'Resource not found' },
+      data: { sessionId: sidNormalClose },
+    };
+    closeQueueBySid.set(sidNormalClose, [malformedForClose, malformedForClose]);
+
+    const normalCloseRes = await fetch(`${baseUrl}/sessions/${sidNormalClose}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(normalCloseRes.status, 200, 'P2-02: normal close with malformed RPC error must not crash with 500');
+    assert.equal(closeCountBySid.get(sidNormalClose), 1);
+
+    wsMsgs.length = 0;
+    const permAfterNormalClose = await fetch(`${baseUrl}/sessions/${sidNormalClose}/permanent`, {
+      method: 'DELETE',
+      headers: authHeaders,
+      body: JSON.stringify({ confirmSessionId: sidNormalClose }),
+    });
+    assert.equal(permAfterNormalClose.status, 503, 'P2-02: permanent delete after malformed normal close must retry and return 503');
+    assert.equal(closeCountBySid.get(sidNormalClose), 2, 'P2-02: permanent delete must NOT skip session/close retry');
+    assert.equal(cliDeleteCalls.includes(sidNormalClose), false);
+    assert.equal(metaStore.get(sidNormalClose)?.title, 'Keep After Malformed Close');
+    assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidNormalClose), false);
+    assert.deepEqual(unhandledRejections, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_06: JSON-RPC missing/contradictory result+error responses and status-word-agnostic session ID conflict detection', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { AcpClient, AcpRpcError } = await import('../server/acp-client.js');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-06-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-06-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  // Sends a raw JSON-RPC response frame (arbitrary combination of result/error fields) through real AcpClient.request
+  const runRawAcpCloseFrame = async (
+    sessionId: string,
+    frameBody: Record<string, unknown>
+  ): Promise<unknown> => {
+    const client = new AcpClient({ agyBin: 'agy' });
+    const fakeStdin = {
+      writable: true,
+      write: (chunk: string) => {
+        const parsed = JSON.parse(chunk.trim()) as { id: number };
+        queueMicrotask(() => {
+          (client as unknown as { handleStdoutLine: (line: string) => void }).handleStdoutLine(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, ...frameBody })
+          );
+        });
+        return true;
+      },
+    };
+    (client as unknown as { proc: unknown; connected: boolean }).proc = { stdin: fakeStdin, killed: false };
+    (client as unknown as { connected: boolean }).connected = true;
+    return client.request('session/close', { sessionId }, 5_000);
+  };
+
+  // Direct AcpClient framing checks for missing result/error and contradictory result+error
+  await assert.rejects(
+    () => runRawAcpCloseFrame('target', {}),
+    (err: unknown) => err instanceof AcpRpcError && err.malformed === true
+  );
+  await assert.rejects(
+    () =>
+      runRawAcpCloseFrame('target', {
+        result: {},
+        error: { code: -32002, message: 'Resource not found' },
+      }),
+    (err: unknown) => err instanceof AcpRpcError && err.malformed === true
+  );
+  await assert.rejects(
+    () =>
+      runRawAcpCloseFrame('target', {
+        result: null,
+        error: { code: -32002, message: 'Resource not found' },
+      }),
+    (err: unknown) => err instanceof AcpRpcError && err.malformed === true
+  );
+  assert.deepEqual(await runRawAcpCloseFrame('target', { result: {} }), {});
+
+  const otherUuid = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const makeUuid = (idx: number) => `dddddddd-dddd-4ddd-8ddd-${String(idx).padStart(12, '0')}`;
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  const registerSession = (sid: string) => {
+    acpSessions.set(sid, {
+      sessionId: sid,
+      cwd: trustedDir,
+      title: `Session ${sid.slice(-4)}`,
+      updatedAt: '2026-12-29T00:00:00Z',
+    });
+  };
+
+  const closeFramesBySid = new Map<string, Array<Record<string, unknown>>>();
+  const closeCountBySid = new Map<string, number>();
+
+  class MockAcpR6 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+          configOptions: [],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        closeCountBySid.set(sid, (closeCountBySid.get(sid) ?? 0) + 1);
+        const queue = closeFramesBySid.get(sid);
+        const frame = queue && queue.length > 0 ? (queue.length > 1 ? queue.shift()! : queue[0]) : { result: {} };
+        return runRawAcpCloseFrame(sid, frame);
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR6();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-06',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-06',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    let nextIdx = 1;
+
+    // --- 1) Direct permanent delete: malformed frames + status-word-agnostic B conflicts -> ALWAYS 503 ---
+    const directFailCases: Array<[Record<string, unknown>, string]> = [
+      [{}, 'missing both result and error'],
+      [{ result: {}, error: { code: -32002, message: 'Resource not found' } }, 'contradictory result + -32002 error'],
+      [{ result: null, error: { code: -32002, message: 'Resource not found' } }, 'contradictory null result + -32002 error'],
+      [{ error: { code: -32002, message: `Session "${otherUuid}" is not active` } }, 'quoted B is not active'],
+      [{ error: { code: -32002, message: `Session "${otherUuid}" is already closed` } }, 'quoted B is already closed'],
+      [{ error: { code: -32002, message: `Session '${otherUuid}' is not active.` } }, 'single-quoted B is not active.'],
+      [{ error: { code: -32002, message: `Session ${otherUuid} is already closed` } }, 'bare B is already closed'],
+      [{ error: { code: -32002, message: 'Session "sample-alt" is not active' } }, 'non-UUID slug B is not active'],
+      [{ error: { code: -32002, message: 'Session sample-alt is already closed' } }, 'bare slug B is already closed'],
+      [{ error: { code: -32002, message: `Session is not active: "${otherUuid}"` } }, 'colon suffix quoted B is not active'],
+      [{ error: { code: -32002, message: `Session ("${otherUuid}") is already closed` } }, 'parenthesized quoted B is already closed'],
+    ];
+
+    for (const [frame, label] of directFailCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'r6.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sidA });
+      assert.ok(att);
+      closeFramesBySid.set(sidA, [frame]);
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 503, `R6 direct (${label}): must fail closed with 503`);
+      assert.equal(cliDeleteCalls.includes(sidA), false, `R6 direct (${label}): must NOT call CLI delete`);
+      assert.notEqual(attachments.get(att.attachmentId), undefined, `R6 direct (${label}): attachment must remain`);
+      assert.equal(metaStore.get(sidA)?.title, `Keep ${label}`, `R6 direct (${label}): metadata must remain`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+
+      // Clean recovery after valid close response
+      closeFramesBySid.set(sidA, [{ result: {} }]);
+      const recovered = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(recovered.status, 200, `R6 direct (${label}): valid retry response must allow deletion`);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+
+    // --- 2) Normal close followed by permanent delete: failure flag persisted -> retry -> 503 -> recover 200 ---
+    const closeThenDeleteCases: Array<[Record<string, unknown>, string]> = [
+      [{}, 'missing both result and error'],
+      [{ result: {}, error: { code: -32002, message: 'Resource not found' } }, 'contradictory result + -32002 error'],
+      [{ error: { code: -32002, message: `Session "${otherUuid}" is not active` } }, 'quoted B is not active'],
+      [{ error: { code: -32002, message: `Session "${otherUuid}" is already closed` } }, 'quoted B is already closed'],
+    ];
+
+    for (const [frame, label] of closeThenDeleteCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `CloseKeep ${label}`, pinned: true });
+      closeFramesBySid.set(sidA, [frame, frame, { result: {} }]);
+
+      const normalCloseRes = await fetch(`${baseUrl}/sessions/${sidA}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      assert.equal(normalCloseRes.status, 200, `R6 close-then-del (${label}): normal close must not throw 500`);
+      assert.equal(closeCountBySid.get(sidA), 1);
+
+      wsMsgs.length = 0;
+      const permBlocked = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(permBlocked.status, 503, `R6 close-then-del (${label}): permanent delete must retry and return 503`);
+      assert.equal(closeCountBySid.get(sidA), 2, `R6 close-then-del (${label}): must NOT skip session/close retry`);
+      assert.equal(cliDeleteCalls.includes(sidA), false);
+      assert.equal(metaStore.get(sidA)?.title, `CloseKeep ${label}`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+
+      // Next attempt receives valid `{ result: {} }` and proceeds to delete
+      const permRecovered = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(permRecovered.status, 200, `R6 close-then-del (${label}): valid recovery must succeed`);
+      assert.equal(closeCountBySid.get(sidA), 3);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+
+    // --- 3) Positive controls: valid empty result, ID-less phrases, and matching A with new status wording -> 200 ---
+    const positiveCases: Array<[(sid: string) => Record<string, unknown>, string]> = [
+      [() => ({ result: {} }), 'valid empty result'],
+      [() => ({ error: { code: -32002, message: 'Session is not active' } }), 'ID-less Session is not active'],
+      [() => ({ error: { code: -32002, message: 'Session is already closed' } }), 'ID-less Session is already closed'],
+      [
+        (sid) => ({ error: { code: -32002, message: 'Close failed: Session is not active', data: { sessionId: sid } } }),
+        'prefixed ID-less is not active + matching data.sessionId',
+      ],
+      [
+        (sid) => ({ error: { code: -32002, message: `Session "${sid}" is not active` } }),
+        'matching quoted A is not active',
+      ],
+      [
+        (sid) => ({ error: { code: -32002, message: `Session "${sid}" is already closed` } }),
+        'matching quoted A is already closed',
+      ],
+      [
+        (sid) => ({ error: { code: -32002, message: `Session ${sid} is already closed.` } }),
+        'matching bare A is already closed.',
+      ],
+      [
+        (sid) => ({ error: { code: -32002, message: `Session is not active: "${sid}"` } }),
+        'colon suffix matching quoted A is not active',
+      ],
+    ];
+
+    for (const [buildFrame, label] of positiveCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      closeFramesBySid.set(sidA, [buildFrame(sidA)]);
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 200, `R6 positive (${label}): valid close response must allow delete`);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+  } finally {
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_07: diagnostic request/trace IDs in close errors do not trigger false session conflicts', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { AcpClient } = await import('../server/acp-client.js');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-07-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-07-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  const runRawAcpCloseFrame = async (
+    sessionId: string,
+    frameBody: Record<string, unknown>
+  ): Promise<unknown> => {
+    const client = new AcpClient({ agyBin: 'agy' });
+    const fakeStdin = {
+      writable: true,
+      write: (chunk: string) => {
+        const parsed = JSON.parse(chunk.trim()) as { id: number };
+        queueMicrotask(() => {
+          (client as unknown as { handleStdoutLine: (line: string) => void }).handleStdoutLine(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, ...frameBody })
+          );
+        });
+        return true;
+      },
+    };
+    (client as unknown as { proc: unknown; connected: boolean }).proc = { stdin: fakeStdin, killed: false };
+    (client as unknown as { connected: boolean }).connected = true;
+    return client.request('session/close', { sessionId }, 5_000);
+  };
+
+  const diagUuidR = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const conflictUuidB = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const makeUuid = (idx: number) => `abababab-abab-4aba-8aba-${String(idx).padStart(12, '0')}`;
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  const registerSession = (sid: string) => {
+    acpSessions.set(sid, {
+      sessionId: sid,
+      cwd: trustedDir,
+      title: `Session ${sid.slice(-4)}`,
+      updatedAt: '2026-12-29T00:00:00Z',
+    });
+  };
+  const closeFrameBySid = new Map<string, Record<string, unknown>>();
+
+  class MockAcpR7 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+          configOptions: [],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        const frame = closeFrameBySid.get(sid) ?? { result: {} };
+        return runRawAcpCloseFrame(sid, frame);
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR7();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-07',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-07',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    let nextIdx = 1;
+
+    // 1) Matching A + independent diagnostic request/trace UUID R in various formats -> ALWAYS 200
+    const diagnosticAllowedCases: Array<[(sidA: string) => string, string]> = [
+      [(sidA) => `Session "${sidA}" is not active.`, 'no diagnostic suffix'],
+      [(sidA) => `Session "${sidA}" is not active. RequestID: ${diagUuidR}`, 'RequestID: R'],
+      [(sidA) => `Session "${sidA}" is not active. trace_id: ${diagUuidR}`, 'trace_id: R'],
+      [(sidA) => `Session "${sidA}" is not active. Request ID: ${diagUuidR}`, 'Request ID: R'],
+      [(sidA) => `Session "${sidA}" is not active. Request-ID: ${diagUuidR}`, 'Request-ID: R'],
+      [(sidA) => `Session "${sidA}" is not active. Trace ID: ${diagUuidR}`, 'Trace ID: R'],
+      [(sidA) => `Session "${sidA}" is not active. {"requestId":"${diagUuidR}"}`, 'JSON {"requestId":"R"}'],
+      [() => `Session is not active (Request ID: ${diagUuidR})`, 'parenthesized Request ID: R'],
+      [() => `Session is not active (Request-ID=${diagUuidR})`, 'parenthesized Request-ID=R'],
+      [() => `Session is not active (Trace ID: ${diagUuidR})`, 'parenthesized Trace ID: R'],
+      [() => `Session is not active ({"requestId":"${diagUuidR}"})`, 'parenthesized JSON requestId'],
+    ];
+
+    for (const [buildMessage, label] of diagnosticAllowedCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      closeFrameBySid.set(sidA, {
+        error: {
+          code: -32002,
+          message: buildMessage(sidA),
+          data: { sessionId: sidA },
+        },
+      });
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 200, `R7 P2-01 (${label}): diagnostic field must NOT cause false 503`);
+      assert.equal(cliDeleteCalls.includes(sidA), true);
+    }
+
+    // 2) Genuine session conflicts alongside diagnostic UUID R -> ALWAYS 503
+    const genuineConflictCases: Array<[(sidA: string) => Record<string, unknown>, string]> = [
+      [
+        (sidA) => ({
+          error: {
+            code: -32002,
+            message: `Session "${conflictUuidB}" is not active. Request ID: ${diagUuidR}`,
+            data: { sessionId: sidA },
+          },
+        }),
+        'body session B conflict + Request ID: R',
+      ],
+      [
+        (sidA) => ({
+          error: {
+            code: -32002,
+            message: `Session "${conflictUuidB}" is already closed. {"requestId":"${diagUuidR}"}`,
+            data: { sessionId: sidA },
+          },
+        }),
+        'body session B already closed + JSON requestId',
+      ],
+      [
+        (sidA) => ({
+          error: {
+            code: -32002,
+            message: `Session is not active ({"sessionId":"${conflictUuidB}","requestId":"${diagUuidR}"})`,
+            data: { sessionId: sidA },
+          },
+        }),
+        'JSON sessionId B conflict alongside requestId R',
+      ],
+      [
+        (sidA) => ({
+          error: {
+            code: -32002,
+            message: `Session "${sidA}" is not active. Request ID: ${diagUuidR}`,
+            data: { sessionId: conflictUuidB },
+          },
+        }),
+        'structured data.sessionId B conflict alongside Request ID: R',
+      ],
+    ];
+
+    for (const [buildFrame, label] of genuineConflictCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'r7.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sidA });
+      assert.ok(att);
+      closeFrameBySid.set(sidA, buildFrame(sidA));
+      wsMsgs.length = 0;
+
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 503, `R7 P2-01 (${label}): genuine conflict must still return 503`);
+      assert.equal(cliDeleteCalls.includes(sidA), false);
+      assert.notEqual(attachments.get(att.attachmentId), undefined);
+      assert.equal(metaStore.get(sidA)?.title, `Keep ${label}`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+    }
+  } finally {
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REVIEW_20261229_08: session-scoped "with ID" / "for ID" / "by ID" clauses catch conflicts without false-positiving diagnostic IDs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { AcpClient } = await import('../server/acp-client.js');
+  const { CliBridge } = await import('../server/cli-bridge.js');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-rev20261229-08-'));
+  const trustedDir = path.join(tmpDir, 'ws-main');
+  await fs.mkdir(trustedDir, { recursive: true });
+  const settingsPath = path.join(tmpDir, 'settings.json');
+  await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [trustedDir] }), 'utf8');
+
+  const config: ServerConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'rev20261229-08-test-token-1234567890',
+    authTokenFile: path.join(tmpDir, '.token'),
+    authTokenGenerated: false,
+    authTokenWeak: false,
+    agyBin: 'agy',
+    agySettingsPath: settingsPath,
+    applyCliPermissions: false,
+    extraWorkspaces: [],
+    extraLogDirs: [],
+    processPerSession: false,
+    quotaCacheTtlMs: 300_000,
+    updateCheckCacheTtlMs: 1_800_000,
+    enableSelfUpdate: false,
+    selfUpdateRestartMode: 'exit',
+    projectRoot: tmpDir,
+    childEnv: process.env,
+    proxySummary: 'direct',
+    allowedOrigins: [],
+    trustProxy: 'off',
+    authGlobalMaxFailures: 60,
+    authGlobalWindowMs: 60_000,
+  };
+  const wsService = new WorkspaceService(config);
+  const metaStore = new SessionMetaStore({ filePath: path.join(tmpDir, 'session-meta.json') });
+  const attachments = new AttachmentStore();
+
+  const runRawAcpCloseFrame = async (
+    sessionId: string,
+    frameBody: Record<string, unknown>
+  ): Promise<unknown> => {
+    const client = new AcpClient({ agyBin: 'agy' });
+    const fakeStdin = {
+      writable: true,
+      write: (chunk: string) => {
+        const parsed = JSON.parse(chunk.trim()) as { id: number };
+        queueMicrotask(() => {
+          (client as unknown as { handleStdoutLine: (line: string) => void }).handleStdoutLine(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, ...frameBody })
+          );
+        });
+        return true;
+      },
+    };
+    (client as unknown as { proc: unknown; connected: boolean }).proc = { stdin: fakeStdin, killed: false };
+    (client as unknown as { connected: boolean }).connected = true;
+    return client.request('session/close', { sessionId }, 5_000);
+  };
+
+  const conflictUuidB = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const diagUuidR = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const makeUuid = (idx: number) => `cdcdcdcd-cdcd-4cdc-8cdc-${String(idx).padStart(12, '0')}`;
+
+  const acpSessions = new Map<string, { sessionId: string; cwd: string; title: string; updatedAt: string }>();
+  const registerSession = (sid: string) => {
+    acpSessions.set(sid, {
+      sessionId: sid,
+      cwd: trustedDir,
+      title: `Session ${sid.slice(-4)}`,
+      updatedAt: '2026-12-29T00:00:00Z',
+    });
+  };
+  const closeQueueBySid = new Map<string, Array<Record<string, unknown>>>();
+  const closeCountBySid = new Map<string, number>();
+
+  class MockAcpR8 extends EventEmitter {
+    getStatus() {
+      return { connected: true, version: '1.6.4' };
+    }
+    getSessionCapabilities() {
+      return { additionalDirectories: true, resume: true, fork: true };
+    }
+    notifyIfConnected() {
+      return true;
+    }
+    async recycle() {}
+    async request(method: string, params: Record<string, unknown> = {}) {
+      if (method === 'session/list') {
+        return { sessions: Array.from(acpSessions.values()).map((s) => ({ ...s })) };
+      }
+      if (method === 'session/load') {
+        return {
+          sessionId: String(params.sessionId || ''),
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] },
+          configOptions: [],
+        };
+      }
+      if (method === 'session/close') {
+        const sid = String(params.sessionId || '');
+        closeCountBySid.set(sid, (closeCountBySid.get(sid) ?? 0) + 1);
+        const queue = closeQueueBySid.get(sid);
+        const frame = queue && queue.length > 0 ? (queue.length > 1 ? queue.shift()! : queue[0]) : { result: {} };
+        return runRawAcpCloseFrame(sid, frame);
+      }
+      return {};
+    }
+  }
+
+  const acp = new MockAcpR8();
+  const realCliBridge = new CliBridge(config);
+  const cliDeleteCalls: string[] = [];
+  (realCliBridge as unknown as { execAgy: (args: string[]) => Promise<{ stdout: string; stderr: string }> }).execAgy =
+    async (args: string[]) => {
+      const sid = args[args.length - 1];
+      cliDeleteCalls.push(sid);
+      acpSessions.delete(sid);
+      return { stdout: '', stderr: '' };
+    };
+
+  const mgr = new SessionManager(acp as unknown as AcpClient, wsService, {
+    initialMetaWaitMs: 0,
+    attachments,
+    sessionMeta: metaStore,
+    deleteConversationFn: (sid) => realCliBridge.deleteConversation(sid),
+    bootId: 'boot-rev-29-08',
+  });
+
+  const wsMsgs: ServerWsMessage[] = [];
+  const fakeWs = {
+    OPEN: 1,
+    readyState: 1,
+    send(raw: string) {
+      wsMsgs.push(JSON.parse(raw) as ServerWsMessage);
+    },
+    on() {},
+  } as unknown as WebSocket;
+  mgr.registerSocket(fakeWs);
+
+  const auth = new AuthService(config.authToken, 'off');
+  const authHeaders = { Authorization: `Bearer ${config.authToken}`, 'Content-Type': 'application/json' };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config,
+      auth,
+      acp: acp as unknown as AcpClient,
+      cli: {
+        getConversationSizes: async () => new Map<string, string>(),
+        isMaintenanceBlocked: () => false,
+      } as unknown as CliBridge,
+      workspaces: wsService,
+      sessions: mgr,
+      attachments,
+      updates: { isUpdating: () => false, isCliMaintenanceActive: () => false } as never,
+      bootId: 'boot-rev-29-08',
+    })
+  );
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}/api`;
+
+  try {
+    let nextIdx = 1;
+
+    // 1) Direct permanent delete: "with ID" / "for ID" / "by ID" pointing to B (with or without matching data.sessionId) -> 503, then recover -> 200
+    const directConflictCases: Array<[(sidA: string) => Record<string, unknown>, string]> = [
+      [() => ({ error: { code: -32002, message: `Session with ID ${conflictUuidB} not found` } }), 'Session with ID B not found (no data)'],
+      [() => ({ error: { code: -32002, message: `No session found with ID ${conflictUuidB}` } }), 'No session found with ID B (no data)'],
+      [
+        () => ({ error: { code: -32002, message: `Session with ID "${conflictUuidB}" not found. Request ID: ${diagUuidR}` } }),
+        'Session with ID "B" not found. Request ID: R (no data)',
+      ],
+      [
+        (sidA) => ({
+          error: { code: -32002, message: `Session with ID ${conflictUuidB} not found`, data: { sessionId: sidA } },
+        }),
+        'Session with ID B not found + matching data.sessionId A',
+      ],
+      [
+        (sidA) => ({
+          error: { code: -32002, message: `No session found with ID ${conflictUuidB}`, data: { sessionId: sidA } },
+        }),
+        'No session found with ID B + matching data.sessionId A',
+      ],
+      [
+        () => ({ error: { code: -32002, message: `Session with ID '${conflictUuidB}' is not active.` } }),
+        'single-quoted Session with ID B is not active.',
+      ],
+      [
+        () => ({ error: { code: -32002, message: `No session found by ID "${conflictUuidB}". Trace ID: ${diagUuidR}` } }),
+        'No session found by ID "B". Trace ID: R',
+      ],
+      [() => ({ error: { code: -32002, message: `Session not found for ID ${conflictUuidB}` } }), 'Session not found for ID B'],
+    ];
+
+    for (const [buildFrame, label] of directConflictCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `Keep ${label}`, pinned: true });
+      const att = attachments.saveTextSync('keep', 'r8.txt', 'text/plain', { workspacePath: trustedDir, sessionId: sidA });
+      assert.ok(att);
+      closeQueueBySid.set(sidA, [buildFrame(sidA), { result: {} }]);
+      wsMsgs.length = 0;
+
+      const blocked = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(blocked.status, 503, `R8 direct (${label}): must fail closed with 503`);
+      assert.equal(cliDeleteCalls.filter((id) => id === sidA).length, 0);
+      assert.notEqual(attachments.get(att.attachmentId), undefined);
+      assert.equal(metaStore.get(sidA)?.title, `Keep ${label}`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+
+      // Once conflict clears, permanent delete runs exactly once
+      const recovered = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(recovered.status, 200, `R8 direct (${label}): recovery must succeed`);
+      assert.equal(cliDeleteCalls.filter((id) => id === sidA).length, 1);
+    }
+
+    // 2) Normal close followed by permanent delete: close failure flag persisted -> retry -> 503 -> recover 200
+    const closeThenDeleteMessages: Array<[string, string]> = [
+      [`Session with ID ${conflictUuidB} not found`, 'Session with ID B not found'],
+      [`No session found with ID ${conflictUuidB}`, 'No session found with ID B'],
+      [`Session with ID "${conflictUuidB}" not found. Request ID: ${diagUuidR}`, 'Session with ID "B" + Request ID: R'],
+    ];
+
+    for (const [message, label] of closeThenDeleteMessages) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      await mgr.updateSessionMeta(sidA, { title: `CloseKeep ${label}`, pinned: true });
+      const errFrame = { error: { code: -32002, message } };
+      closeQueueBySid.set(sidA, [errFrame, errFrame, { result: {} }]);
+
+      const normalCloseRes = await fetch(`${baseUrl}/sessions/${sidA}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      assert.equal(normalCloseRes.status, 200);
+      assert.equal(closeCountBySid.get(sidA), 1);
+
+      wsMsgs.length = 0;
+      const permBlocked = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(permBlocked.status, 503, `R8 close-then-del (${label}): must retry close and return 503`);
+      assert.equal(closeCountBySid.get(sidA), 2, `R8 close-then-del (${label}): must NOT skip session/close retry`);
+      assert.equal(cliDeleteCalls.filter((id) => id === sidA).length, 0);
+      assert.equal(metaStore.get(sidA)?.title, `CloseKeep ${label}`);
+      assert.equal(wsMsgs.some((m) => m.type === 'session_deleted' && m.sessionId === sidA), false);
+
+      const permRecovered = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(permRecovered.status, 200);
+      assert.equal(closeCountBySid.get(sidA), 3);
+      assert.equal(cliDeleteCalls.filter((id) => id === sidA).length, 1);
+    }
+
+    // 3) Positive controls: matching A with "with ID" / "by ID" and unrelated "with Request ID: R" -> ALWAYS 200
+    const positiveCases: Array<[(sidA: string) => string, string]> = [
+      [(sidA) => `Session with ID ${sidA} not found`, 'Session with ID A not found'],
+      [(sidA) => `No session found with ID ${sidA}`, 'No session found with ID A'],
+      [(sidA) => `Session with ID "${sidA}" not found. Request ID: ${diagUuidR}`, 'Session with ID "A" + Request ID: R'],
+      [(sidA) => `No session found by ID "${sidA}". Trace ID: ${diagUuidR}`, 'No session found by ID "A" + Trace ID: R'],
+      [() => `Session is not active with Request ID: ${diagUuidR}`, 'Session is not active with Request ID: R'],
+    ];
+
+    for (const [buildMsg, label] of positiveCases) {
+      const sidA = makeUuid(nextIdx++);
+      registerSession(sidA);
+      await mgr.loadOrGetSession(sidA, trustedDir, false);
+      closeQueueBySid.set(sidA, [{ error: { code: -32002, message: buildMsg(sidA) } }]);
+      const res = await fetch(`${baseUrl}/sessions/${sidA}/permanent`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        body: JSON.stringify({ confirmSessionId: sidA }),
+      });
+      assert.equal(res.status, 200, `R8 positive (${label}): matching target A or diagnostic suffix must succeed`);
+      assert.equal(cliDeleteCalls.filter((id) => id === sidA).length, 1);
+    }
+  } finally {
+    attachments.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
